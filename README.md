@@ -51,7 +51,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
-| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: load traps, [#529](../../issues/529) | **Unsupported**: same load path, [#529](../../issues/529) |
+| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
 | Q4_K (Q4_K_M) | Experimental ¹³ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
 | F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
 | Q4_1, Q5_0, Q5_1, Q8_1, Q2_K–Q6_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
@@ -98,7 +98,10 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
     was recorded in April 2026 ([BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md)).
     That run predates the Q/K layout fix (#539). No reference comparison exists.
 14. The browser loader keeps raw quantized layer weights. Only Q8_0 is
-    exercised in browser CI, and Q4_0 is known to fail on this path ([#529](../../issues/529)).
+    exercised in browser CI. SDK preflight accepts F16 and Q4_K as supported,
+    marks other formats experimental, and refuses Q4_0 before downloading,
+    because its layer weights trap during CPU warmup ([#529](../../issues/529)).
+    This matrix counts only tested paths, so preflight acceptance alone is not "Tested".
 
 ### Browsers and platforms
 
@@ -148,7 +151,7 @@ recorded run in this repository, so both were removed.
 
 - **Privacy**: prompts and outputs stay on the user's device.
 - **Cost**: no inference servers to run.
-- **Offline**: after the first download, model bytes can come from Cache Storage. Fully offline app startup is not yet covered by tests ([#532](../../issues/532)).
+- **Offline**: after the first download, model bytes can come from the browser cache (OPFS or Cache Storage). Fully offline app startup is not yet covered by tests ([#532](../../issues/532)).
 
 ## Features
 
@@ -179,10 +182,14 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - Worker SDK (`Flare.init`, `loadModel`, `generate`, `chat`, `cancel`, `reset`, `dispose`) that keeps inference off the UI thread.
 - Download progress. The whole GGUF is buffered before parsing; weights are not streamed into the engine.
 - Model caching:
-  - **Cache Storage**: the SDK's `cache: true` stores model bytes. Tokenizer JSON and WASM are fetched online.
-  - **OPFS**: low-level helpers (`cache_model`, `load_cached_model`,
+  - **SDK cache**: `cache: true` stores model bytes in OPFS through
+    `ModelManager` (resumable, verified, atomically published). Where OPFS is
+    unavailable, it falls back to Cache Storage. Tokenizer JSON and WASM are fetched online.
+  - **Low-level OPFS helpers** (`cache_model`, `load_cached_model`,
     `is_model_cached`, `list_cached_models`, `delete_cached_model`,
-    `storage_estimate`) work in windows and workers. The SDK does not use them yet.
+    `storage_estimate`) remain in the WASM API. They work in windows and workers.
+- GGUF preflight (`Flare.inspectModel`) reads only the header before download.
+  See [Model inspection and downloads](#model-inspection-and-downloads).
 - **Capability detection only**: `supports_webnn()`,
   `supports_webtransport()` and the speech API checks report browser features.
   No WebNN execution backend or AudioWorklet voice pipeline exists. A
@@ -222,7 +229,7 @@ import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
   backend: 'cpu',                       // or 'webgpu' (async GPU decode; Llama-family only)
-  cache: true,                          // store model bytes in Cache Storage
+  cache: true,                          // persist model bytes (OPFS, else Cache Storage)
   tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
   onProgress: (loaded, total) => console.log(loaded, total),
 });
@@ -251,6 +258,41 @@ the model. Entry points:
 See the [browser SDK guide](flare-web/README.md) for sampling options, errors,
 cancellation semantics, CSP/CORS requirements and tokenizer limits. For a
 Qwen3 example with pinned model URLs, see [QWEN3.md](QWEN3.md).
+
+### Model inspection and downloads
+
+Before downloading, `Flare.inspectModel(url)` reads only the GGUF header
+(with an HTTP Range request, or by cancelling the stream). It runs in a
+temporary worker and creates no engine. An instance method `flare.inspectModel(url)` also exists.
+
+```js
+import { Flare, ModelManager } from '@sauravpanda/flare';
+
+const report = await Flare.inspectModel('/models/model.gguf');
+console.log(report.architecture, report.quantization.dominant,
+            report.compatibility.cpu.status, report.memory, report.recommendation);
+
+const flare = await Flare.init({
+  contextLength: report.recommendation?.contextLength ?? undefined, // cap the KV cache
+  preflight: true,   // default: refuse models the backend cannot run (e.g. browser Q4_0, #529)
+  manifest: { size: 138_000_000, sha256: '…' }, // optional: verified before caching
+  cache: true,
+  evict: true,       // evict least-recently-used cached models when quota is short
+});
+await flare.loadModel('/models/model.gguf');
+
+const models = new ModelManager();   // OPFS-backed by default
+console.log(await models.list(), await models.estimate());
+await models.delete('/models/model.gguf');
+```
+
+The report covers architecture, quantization mix, trained and engine context,
+tokenizer requirements, CPU/WebGPU support level (`supported`,
+`experimental` or `unsupported`) and an estimated peak memory. The memory
+figure is an **estimate**, not a measurement. `ModelManager` also provides
+`download`, `get`, `has`, `evict` and `clear`. Downloads resume with
+Range plus ETag/Last-Modified, check the manifest size and SHA-256, and are
+published atomically. See the [browser SDK guide](flare-web/README.md) for details.
 
 ### Low-level WASM API
 
@@ -378,7 +420,8 @@ alone does not mean a feature is supported.
 - [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths
 - [x] N-gram speculative decoding and KIVI 2-bit KV cache
 - [x] LoRA **merge** (permanent, in place) ([#390](../../issues/390))
-- [x] OPFS caching helpers in the low-level API ([#394](../../issues/394)). The SDK uses Cache Storage
+- [x] OPFS model caching: the SDK's `ModelManager` and the low-level helpers ([#394](../../issues/394), [#523](../../issues/523))
+- [x] GGUF preflight inspection, memory estimate and resumable verified downloads ([#523](../../issues/523), #547)
 
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
@@ -387,7 +430,6 @@ alone does not mean a feature is supported.
 - [ ] Qwen2, Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Non-Q8_0 quantizations end to end, especially browser Q4_0 ([#529](../../issues/529), [#441](../../issues/441))
 - [ ] Fully offline browser startup, and measured browser performance on named hardware ([#532](../../issues/532))
-- [ ] GGUF compatibility inspection, memory preflight and resilient downloads ([#523](../../issues/523))
 - [ ] Publish the SDK in an npm release ([#447](../../issues/447))
 
 ### Not implemented
