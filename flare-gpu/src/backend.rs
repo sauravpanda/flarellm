@@ -4171,9 +4171,7 @@ impl WebGpuBackend {
                 label: Some("forward_gpu"),
             });
 
-        for layer_idx in 0..num_layers {
-            let layer = &weights.layers[layer_idx];
-
+        for (layer_idx, layer) in weights.layers.iter().enumerate().take(num_layers) {
             // --- Attention block (merged into one compute pass) ---
             // All attention ops (rmsnorm, Q/K/V projections, RoPE) share
             // a single compute pass, reducing per-pass overhead.
