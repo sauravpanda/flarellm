@@ -4,8 +4,12 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 // Run the compiled worker protocol against a controlled engine. Real bindings
 // and model inference are covered separately by the installed browser consumer.
-const source = (await readFile(new URL('../dist/worker.js', import.meta.url), 'utf8')).replace(/^import .*;$/m, '');
-function worker(overrides = {}) {
+const source = (await readFile(new URL('../dist/worker.js', import.meta.url), 'utf8')).replace(/^import .*;$/gm, '');
+const models = await import('../dist/models.js');
+const { FlareError } = await import('../dist/errors.js');
+const report = (overrides = {}) => ({ status: 'complete', report: { name: 'fake', architecture: 'llama', loadable: true,
+  compatibility: { cpu: { status: 'supported', reasons: [] }, webgpu: { status: 'supported', reasons: [] } }, ...overrides } });
+function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   const messages = [], calls = [];
   let freed = 0, reset = 0, cursor = 0;
   const engine = {
@@ -25,7 +29,11 @@ function worker(overrides = {}) {
   const context = {
     self, TextDecoder, Uint8Array, Uint32Array, Response, JSON,
     init: async () => {}, device_info: () => '{"webgpu":true}',
-    FlareEngine: { load: () => engine },
+    FlareEngine: { load: bytes => { loads.push(['load', bytes]); return engine; },
+      load_with_context: (bytes, context) => { loads.push(['load_with_context', bytes, context]); return engine; } },
+    FlareError, ModelManager: models.ModelManager, assertLoadable: models.assertLoadable,
+    inspectGguf: models.inspectGguf, opfsAvailable: () => false,
+    inspect_gguf_header: () => JSON.stringify(header),
     FlareTokenizer: { from_json: () => ({ free() {}, encode: () => new Uint32Array([2]), decode_bytes: ids => new Uint8Array([[0xe2], [0x82], [0xac]][ids[0]]) }) },
     fetch: async () => new Response(new Uint8Array([1, 2])),
     caches: { open: async () => ({ match: async () => undefined, put: async () => {} }) },
@@ -76,4 +84,33 @@ test('invalid sampling and context limits reject before prefill', async () => {
     assert.equal(w.messages.at(-1).code, 'GENERATE');
   }
   assert.equal(w.calls.some(c => c[0] === 'prefill'), false);
+});
+test('preflight refuses an unsupported model before downloading its weights', async () => {
+  const fetched = [];
+  const w = worker({}, { header: report({ loadable: false, compatibility: {
+    cpu: { status: 'unsupported', reasons: ['Q4_0 layer weights trap during browser CPU warmup (issue #529)'] },
+    webgpu: { status: 'unsupported', reasons: ['same'] } } }) });
+  w.context.fetch = async (url, init) => { fetched.push(init?.headers?.Range); return new Response(new Uint8Array([1, 2])); };
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  const error = w.messages.at(-1);
+  assert.equal(error.code, 'LOAD'); assert.equal(error.reason, 'UNSUPPORTED_MODEL');
+  assert.match(error.message, /#529/);
+  assert.deepEqual(fetched, ['bytes=0-262143'], 'only the header range was requested');
+});
+test('preflight can be skipped and contextLength reaches the engine', async () => {
+  const loads = [];
+  const w = worker({}, { header: { status: 'need_more_data', minBytes: 1 << 30 }, loads });
+  await w.send('init'); await w.send('load', { modelUrl: '/model', preflight: false, contextLength: 256 });
+  assert.equal(w.messages.at(-1).type, 'result');
+  assert.equal(loads[0][0], 'load_with_context'); assert.equal(loads[0][2], 256);
+  await w.send('load', { modelUrl: '/model', contextLength: 0, preflight: false });
+  assert.match(w.messages.at(-1).message, /contextLength/);
+});
+test('inspect reports specific error codes', async () => {
+  const w = worker({}, { header: report({ architecture: 'qwen3' }) });
+  await w.send('init'); await w.send('inspect', { modelUrl: '/model' });
+  assert.equal(w.messages.at(-1).value.architecture, 'qwen3');
+  w.context.inspect_gguf_header = () => { throw new Error('Malformed GGUF: bad magic'); };
+  await w.send('inspect', { modelUrl: '/model' });
+  assert.equal(w.messages.at(-1).code, 'MALFORMED_GGUF');
 });

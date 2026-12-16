@@ -29,7 +29,7 @@ concurrency:
 jobs:
   benchmark:
     name: E2E benchmark — SmolLM2-135M Q8_0
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
       pull-requests: write
