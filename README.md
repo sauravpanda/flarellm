@@ -7,20 +7,134 @@
 
 A WASM-first LLM inference engine with WebGPU acceleration, built in pure Rust.
 
-Run large language models directly in the browser with zero server costs. Single codebase compiles to both native and WebAssembly — same WGSL shaders, same quantization kernels, same inference pipeline.
+One codebase compiles to native binaries and to WebAssembly for the browser.
+Both targets share the WGSL shaders, quantization kernels and inference pipeline.
 
 **[→ Try the live browser demo](https://sauravpanda.github.io/flarellm/)** · **[npm: @sauravpanda/flare](https://www.npmjs.com/package/@sauravpanda/flare)**
 
+> **Status.** The worker-based browser SDK described below is on `main` but is
+> **not yet in a published npm release**. `@sauravpanda/flare@0.2.21` on npm
+> exports only the low-level WASM bindings. Build the package from source (see
+> [Quick start](#quick-start)) until the next release ([#447](../../issues/447)).
+> See the [support matrix](#support-matrix) for what is tested, and
+> [`docs/release-status.md`](docs/release-status.md) for release tracking.
+
+## Support matrix
+
+Every cell is based on tests or CI in this repository. Cell meanings:
+
+- **Tested**: an automated test compares output with an independent reference
+  (pinned llama.cpp logits or Hugging Face tokenizer IDs) or with the CPU
+  path on this backend, and runs in CI. Footnotes name the test and its limits.
+- **Experimental**: code exists and parts are covered (kernels, loading or
+  manual runs), but no end-to-end reference test runs in CI. It may work. It is
+  not certified.
+- **Unsupported**: rejected with an error, falls back to CPU, or is known to fail.
+
+"WASM CPU" is the browser build without WebGPU. "WebGPU" means browser WebGPU
+via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
+
+### Architectures (best-covered quantization)
+
+| Architecture | Native CPU | Native GPU | WASM CPU | WebGPU |
+|---|---|---|---|---|
+| Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
+| Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Unsupported: CPU fallback ⁶ | Tested ⁵ | Unsupported: rejected ⁶ |
+| Qwen2, Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
+| Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
+| MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
+| BitNet b1.58 ternary | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ |
+
+### Quantization (Llama family)
+
+| Weight format | Native CPU | Native GPU | WASM CPU | WebGPU |
+|---|---|---|---|---|
+| Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
+| F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
+| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: load traps, [#529](../../issues/529) | **Unsupported**: same load path, [#529](../../issues/529) |
+| Q4_K (Q4_K_M) | Experimental ¹³ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K–Q6_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+
+Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
+
+1. `flare-loader/tests/gguf_rope.rs` checks a checksum-pinned GQA fixture
+   (F32 embeddings/norms/output, Q8_0 projections) against 16 steps of pinned
+   llama.cpp logits, across every load path. Runs in `CI / Test`.
+2. `flare-gpu` ignored tests run every week in `GPU correctness (software Vulkan)`
+   on Mesa llvmpipe. They compare individual kernels (dequant-matvec,
+   attention, norms) with CPU, and check that GPU decode failures fall back to
+   CPU (`decode_errors.rs`). No native full-model GPU-vs-reference decode test
+   exists. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
+   Metal runs record one known SiLU tolerance failure
+   ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
+3. `CI / WASM build` installs the packed npm tarball into a consumer, then runs
+   real worker inference in Chromium 145 with GPU disabled. It checks the same
+   llama.cpp reference fixture and a lifecycle fixture. A real SmolLM2-360M
+   Q8_0 run (ten decisions match llama.cpp) is a manual, opt-in check
+   ([tests/browser/README.md](flare-web/tests/browser/README.md)).
+4. The weekly SwiftShader job compares WebGPU decode logits with CPU (f16 and
+   forced-f32 KV) and runs fault regressions. **Prefill runs on CPU.** WebGPU
+   prefill parity, other quantizations, physical GPUs, Firefox and Safari are
+   not covered.
+5. Native and WASM CPU match a pinned llama.cpp reference on a small
+   redistributable fixture in CI (`flare-loader/tests/qwen3.rs`, browser runner).
+   The full Qwen3-0.6B Q8_0 model is an opt-in test (`QWEN3_GGUF`). The browser
+   caps context at 512 tokens. See [QWEN3.md](QWEN3.md).
+6. Qwen3 Q/K normalization is not implemented on GPU. `init_gpu()` returns false,
+   SDK `backend: 'webgpu'` rejects loading, and native code falls back to CPU.
+7. Forward pass, config and chat-template code exist. The only test is
+   `other_gguf_architectures_keep_source_order`, which checks GGUF loading.
+   No reference-output test exists.
+8. Gemma 2 logit soft-capping has no WGSL implementation, so that step falls back to CPU.
+9. GGUF expert metadata and an MoE forward pass exist. No real MoE model is tested.
+   On-demand expert loading ([#387](../../issues/387)) is **not** implemented.
+10. Ternary CPU and WGSL kernels exist. No end-to-end BitNet model is tested in CI.
+11. CPU dequantization/matvec unit tests in `flare-loader`/`flare-core`. No
+    end-to-end model reference test.
+12. Each format has a WGSL dequant-matvec kernel compared with CPU in the weekly
+    software-Vulkan job. No full-model GPU run.
+13. A real Q4_K block is unit-tested (`q4k_real_model.rs`), and a Llama-3.2-1B Q4_K_M run
+    was recorded in April 2026 ([BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md)).
+    That run predates the Q/K layout fix (#539). No reference comparison exists.
+14. The browser loader keeps raw quantized layer weights. Only Q8_0 is
+    exercised in browser CI, and Q4_0 is known to fail on this path ([#529](../../issues/529)).
+
+### Browsers and platforms
+
+| Environment | Status |
+|---|---|
+| Chromium 145 (Playwright, Linux and macOS), WASM CPU | Tested in CI (Linux) and manually (macOS) |
+| Chromium + SwiftShader WebGPU | Tested weekly in CI. Software adapter only |
+| Chrome with a physical GPU (Metal) | Manual runs only. Not in CI |
+| Firefox, Safari / WebKit | Not tested |
+| Mobile browsers | Not tested |
+| iOS / macOS native (FlareKit, Qwen3 Q8_0 CPU) | Tested on macOS and the iOS simulator in CI. Physical iPhone not qualified ([apple/README.md](apple/README.md)) |
+
 ## Performance
 
-Benchmarked on Apple M5 Pro, April 2026:
+### Measured
 
-| Model | Flare (native) | llama.cpp | Gap | Browser (est.) |
+| Target | Model | Hardware / runtime | Result | Source |
 |---|---|---|---|---|
-| SmolLM2-135M Q8_0 | **224 tok/s** | 390 tok/s | 1.7x | ~80 tok/s |
-| Llama 3.2 1B Q8_0 | **38 tok/s** | 124 tok/s | 3.2x | ~15 tok/s |
+| Native CPU | SmolLM2-135M Q8_0 | Apple M5 Pro, NEON, commit `1c2dd6c` (2026-04-14) | 224 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
+| Native CPU | Llama 3.2 1B Q8_0 | Apple M5 Pro, NEON (2026-04-14) | 38 tok/s decode (16–64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
+| Native CPU | SmolLM2-135M Q8_0 | ARM64 dev machine, Qwen3 branch (2026-10-02) | 57 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
+| WASM CPU (SDK) | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6, macOS, localhost | load 1.3–1.4 s, TTFT 4.5–4.8 s, 3.1–3.2 tok/s decode | [QWEN3.md](QWEN3.md) / [VALIDATION.md](flare-web/tests/browser/VALIDATION.md) |
 
-See [`BENCHMARK_HISTORY.md`](BENCHMARK_HISTORY.md) for the full performance log.
+These are single-host observations, not regression gates. The April native
+numbers predate the correctness fixes in #533 and #539. Hardware and load
+differ between the April and October rows, so they are not directly comparable.
+`benchmarks/baseline.json` still holds placeholder values, and the PR benchmark
+job is informational only. Browser WebGPU throughput on physical hardware has
+not been measured. Reproduce native numbers with
+`cargo run --release -p flarellm-server --example e2e_bench`.
+
+### Estimates
+
+No browser throughput estimates are published. Earlier versions of this README
+listed estimates such as "~80 tok/s" and a llama.cpp comparison. Neither had a
+recorded run in this repository, so both were removed.
 
 ## Why Flare?
 
@@ -31,96 +145,149 @@ See [`BENCHMARK_HISTORY.md`](BENCHMARK_HISTORY.md) for the full performance log.
 | Single codebase | **Yes** | No | No | No |
 | Standard GGUF files | **Yes** | Yes | No (TVM) | No (ONNX) |
 | Pure Rust/WASM | **Yes** | C/C++ | C++ (emscripten) | C++ (ONNX RT) |
-| Progressive loading | **Yes** | No | No | No |
-| Speculative decoding | **Yes** | Yes | No | No |
-| BitNet ternary | **Yes** | Partial | No | No |
 
-### The Browser Advantage
-
-- **Privacy**: Data never leaves the user's device — no server to breach
-- **Cost**: No GPU bills. Your "inference cluster" is every user's device
-- **Latency**: Zero network round trips. Tokens start immediately
-- **Offline**: Works without internet after first model download
-- **Scale**: Millions of concurrent users at CDN cost (~$500/mo vs $50K-500K/mo GPU)
+- **Privacy**: prompts and outputs stay on the user's device.
+- **Cost**: no inference servers to run.
+- **Offline**: after the first download, model bytes can come from Cache Storage. Fully offline app startup is not yet covered by tests ([#532](../../issues/532)).
 
 ## Features
 
-### Inference Engine
-- 22+ quantization formats: Q4_0–Q8_1, Q2K–Q6K, IQ1S–IQ4XS, BF16, F16, F32, **BitNet ternary**
-- Fused QKV and gate/up projections (43% fewer matvec calls per layer)
-- Online softmax attention (Flash Attention style, single-pass)
-- N-gram speculative decoding (zero memory overhead)
-- KIVI 2-bit KV cache quantization (8x memory savings)
-- Progressive inference — generate with partial model load
-- Greedy fused argmax (skips logits buffer for temperature=0)
-- Zero-allocation forward pass with pre-allocated buffers
+Each item states its level of verification. See the [support matrix](#support-matrix) for details.
 
-### Compute Backends
-- **Apple Accelerate** (macOS) — AMX hardware via `cblas_sgemv`
-- **ARM NEON SIMD** — Q8_0 int8 dot product with inline `sdot` assembly
-- **x86 AVX2/FMA** — auto-detected at runtime
-- **WebGPU** — 37 WGSL shaders, GPU-resident forward pass, fused kernels
-- **WASM SIMD128** — browser CPU fallback
-- **Multi-worker WASM** — parallel matmul via SharedArrayBuffer (opt-in)
+### Inference engine
+- Formats: GGUF (primary) and SafeTensors. Qwen3 SafeTensors auto-inference is rejected.
+- 22+ weight formats have CPU dequantization and WGSL kernels. End-to-end
+  coverage is listed in the matrix.
+- Fused QKV and gate/up projections, online-softmax attention, a zero-allocation
+  forward pass, and greedy fused argmax.
+- N-gram speculative decoding (`e2e_bench --speculative`).
+- Ring-buffer KV cache with Q8 and KIVI-style 2-bit options.
+- Progressive inference with a partially loaded model (native core API).
+- Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md)).
+- Chat templates: Llama3, ChatML, Qwen3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- [Experimental bounded decisions](DECISIONS.md): scores 2–8 choices with one Qwen3 CPU prefill.
 
-### Model Support
-- GGUF and SafeTensors formats
-- Llama, Qwen2, Mistral, Phi-3, Gemma 2 architectures
-- [Qwen3-0.6B Q8_0](QWEN3.md): native/browser CPU, non-thinking text chat
-- [Experimental bounded decisions](DECISIONS.md): score 2–8 choices with one Qwen3 CPU prefill
-- Grouped-query attention (GQA)
-- Ring-buffer KV cache with Q8 and Q2 quantization options
-- Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md))
-- Chat templates: Llama3, ChatML, Qwen3 non-thinking, Phi3, Gemma, Alpaca, Raw
+### Compute backends
+- **Apple Accelerate** (macOS), **ARM NEON** (incl. `sdot` Q8_0 and Qwen3 f32-activation paths), **x86 AVX2/FMA**: native CPU.
+- **WebGPU / wgpu**: GPU-resident decode. Prefill runs on CPU in every validated path.
+- **WebGPU subgroups**: subgroup attention/matmul shaders are selected when the
+  adapter reports `subgroups`. Not validated: the CI adapters lack the feature,
+  and wgpu 24 fails to parse native f16/subgroup shaders ([#386](../../issues/386)).
+- **WASM SIMD128**: browser CPU path. Multi-worker matmul via SharedArrayBuffer is opt-in (`wasm_threads`) and not tested in CI.
 
 ### Browser / WASM
-- Progressive model loading with download progress
-- Cache API integration for offline model persistence
-- Streaming token generation with callbacks
-- WebGPU auto-detection with SIMD fallback
-- COOP/COEP headers for SharedArrayBuffer multi-threading
-- Full chat demo with system prompts and performance metrics
+- Worker SDK (`Flare.init`, `loadModel`, `generate`, `chat`, `cancel`, `reset`, `dispose`) that keeps inference off the UI thread.
+- Download progress. The whole GGUF is buffered before parsing; weights are not streamed into the engine.
+- Model caching:
+  - **Cache Storage**: the SDK's `cache: true` stores model bytes. Tokenizer JSON and WASM are fetched online.
+  - **OPFS**: low-level helpers (`cache_model`, `load_cached_model`,
+    `is_model_cached`, `list_cached_models`, `delete_cached_model`,
+    `storage_estimate`) work in windows and workers. The SDK does not use them yet.
+- **Capability detection only**: `supports_webnn()`,
+  `supports_webtransport()` and the speech API checks report browser features.
+  No WebNN execution backend or AudioWorklet voice pipeline exists. A
+  WebTransport loader (`flare-web/js/webtransport-loader.js`) falls back to `fetch`.
+  No WebTransport server ships, and the loader is not in the npm package.
 
-## Quick Start
+### Native, server and edge
+- `flare-server`: OpenAI-compatible HTTP server. SSE tokens are buffered, not
+  incremental ([#519](../../issues/519)).
+- `flare-edge`: synchronous `EdgeEngine` (`from_gguf_bytes`,
+  `chat_completion`, `chat_completion_stream`) with JSON handlers for edge
+  runtimes. Its streaming call returns all chunks only after generation finishes.
+  No Cloudflare Workers / Spin deployment is built or tested in CI.
+- [FlareKit](apple/README.md): iOS 18+/macOS Swift package with verified model
+  download, persistent cache and Qwen3 Q8_0 CPU generation. Build the
+  XCFramework from source. Qwen3 Metal is not implemented.
 
-### Browser SDK
+## Quick start
+
+### Browser SDK (build from source)
+
+```bash
+git clone https://github.com/sauravpanda/flarellm
+cd flarellm/flare-web
+npm ci
+npm run build          # wasm-pack build + TypeScript SDK (dist/ and pkg/)
+python3 -m http.server 8000
+# open http://localhost:8000/demo/
+```
+
+Requires Rust with the `wasm32-unknown-unknown` target, `wasm-pack` and Node 18+.
+To use the SDK from your own app, run `npm pack` in `flare-web` and install the
+tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 
 ```js
 import { Flare } from '@sauravpanda/flare';
 
-const flare = await Flare.init({ cache: true });
-await flare.loadModel('/models/model.gguf');
-await flare.chat({
+const flare = await Flare.init({
+  backend: 'cpu',                       // or 'webgpu' (async GPU decode; Llama-family only)
+  cache: true,                          // store model bytes in Cache Storage
+  tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
+  onProgress: (loaded, total) => console.log(loaded, total),
+});
+await flare.loadModel('/models/model.gguf');   // Q8_0 recommended; see the matrix
+
+const result = await flare.chat({
   message: 'Hello!',
   maxTokens: 64,
   onToken: text => { document.querySelector('#output').textContent += text; },
 });
+console.log(result.text, result.stopReason);
 flare.dispose();
 ```
 
-Inference runs in a module worker. Use `flare.cancel()` or an `AbortSignal` to
-stop work; the next request reloads the model. See the [browser SDK guide](flare-web/README.md)
-for packaging, sampling, tokenizer options, and current model compatibility limits.
+`generate({ prompt, ... })` takes a rendered prompt. `chat({ messages, ... })`
+or `chat({ message, system, ... })` applies the model's detected template.
+`cancel()` or an `AbortSignal` terminates the worker. The next request reloads
+the model. Entry points:
+
+| Import | Contents |
+|---|---|
+| `@sauravpanda/flare` | `Flare`, `FlareError`, plus all low-level WASM exports |
+| `@sauravpanda/flare/wasm` | Low-level wasm-bindgen API only (`FlareEngine`, `FlareTokenizer`, …) |
+| `@sauravpanda/flare/worker` | The compiled module worker used by `Flare` |
+
+See the [browser SDK guide](flare-web/README.md) for sampling options, errors,
+cancellation semantics, CSP/CORS requirements and tokenizer limits. For a
+Qwen3 example with pinned model URLs, see [QWEN3.md](QWEN3.md).
+
+### Low-level WASM API
+
+Use this only if you need direct control. The SDK handles workers and tokenization for you.
+
+```js
+import init, { FlareEngine } from '@sauravpanda/flare/wasm';
+
+await init();
+const bytes = new Uint8Array(await (await fetch('/models/model.gguf')).arrayBuffer());
+const engine = FlareEngine.load(bytes);
+const useGpu = await engine.init_gpu();   // false → stays on CPU
+
+const prompt = engine.encode_text(engine.apply_chat_template('Hello!', ''));
+// Browser WebGPU decode must use the async API.
+await engine.begin_stream_with_params_async(prompt, 64, 0.7, 0.9, 40, 1.1, 0.0);
+while (!engine.stream_done()) {
+  const id = await engine.next_token_async();
+  if (id === undefined) break;
+  output.textContent += engine.decode_token_chunk(id);
+}
+```
+
+`encode_text` uses the embedded GGUF tokenizer. GPT-2 BPE models need
+`FlareTokenizer.from_json(...)` with the original `tokenizer.json`, as the SDK does.
 
 ### Native
 
 ```bash
-# Clone and build
 git clone https://github.com/sauravpanda/flarellm
 cd flarellm
 cargo build --release
 
-# Download a small model
-bash scripts/download_baseline_model.sh
-
-# Run benchmark
-cargo run --release --example e2e_bench
-
-# Run with GPU acceleration
-cargo run --release --example e2e_bench -- --gpu
-
-# Run speculative decoding comparison
-cargo run --release --example e2e_bench -- --speculative
+bash scripts/download_baseline_model.sh                                   # SmolLM2-135M Q8_0
+cargo run --release -p flarellm-server --example e2e_bench                  # CPU benchmark
+cargo run --release -p flarellm-server --example e2e_bench -- --gpu         # GPU decode
+cargo run --release -p flarellm-server --example e2e_bench -- --speculative # n-gram speculative A/B
 ```
 
 ### Rust API
@@ -131,175 +298,122 @@ use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_loader::gguf::GgufFile;
 use flare_loader::weights::load_model_weights;
-use std::io::BufReader;
 use std::fs::File;
+use std::io::BufReader;
 
-let mut reader = BufReader::new(File::open("model.gguf").unwrap());
-let gguf = GgufFile::parse_header(&mut reader).unwrap();
-let config = gguf.to_model_config().unwrap();
-let weights = load_model_weights(&gguf, &mut reader).unwrap();
+let mut reader = BufReader::new(File::open("model.gguf")?);
+let gguf = GgufFile::parse_header(&mut reader)?;
+let config = gguf.to_model_config()?;
+let weights = load_model_weights(&gguf, &mut reader)?;
 let mut model = Model::new(config, weights);
 
-let params = SamplingParams {
-    temperature: 0.7,
-    top_p: 0.9,
-    ..Default::default()
-};
-
+let params = SamplingParams { temperature: 0.7, top_p: 0.9, ..Default::default() };
 let mut gen = Generator::new(&mut model, params);
 let tokens = gen.generate(
-    &prompt_tokens, 128, eos_id,
+    &prompt_tokens, 128, Some(eos_id),
     || rand::random::<f32>(),
     |token, _| { print!("{}", decode(token)); true },
 );
 ```
 
-### Browser
+### LoRA adapters (merge only)
 
-```bash
-# Build WASM
-wasm-pack build flare-web --target web
+`FlareEngine.merge_lora(bytes)` / `merge_lora_with_alpha(bytes, alpha)` (and
+`Model::merge_lora` in Rust) apply SafeTensors LoRA A/B matrices **into the
+base weights in place**. The merge is permanent for that engine instance. To
+remove an adapter, reload the model. **Reversible hot-swapping is not
+implemented**, and the SDK does not expose LoRA.
 
-# Open the demo
-open flare-web/demo/index.html
-```
+### P2P inference primitives (no orchestration)
 
-```javascript
-import init, { FlareEngine } from '@sauravpanda/flare';
-
-await init();
-const buffer = await fetch('model.gguf').then(r => r.arrayBuffer());
-const engine = FlareEngine.load(new Uint8Array(buffer));
-
-// Initialize WebGPU (falls back to CPU SIMD if unavailable)
-await engine.init_gpu();
-
-// Stream tokens
-engine.begin_stream(promptTokens, 128);
-while (!engine.stream_done()) {
-    const token = engine.next_token();
-    document.body.textContent += engine.decode_token(token);
-}
-```
-
-### P2P collaborative inference primitives
-
-For experiments in splitting inference across multiple peers (e.g. a
-WebRTC mesh), `FlareEngine` exposes the "head" and "tail" of a forward
-pass. A coordinator peer can embed a token, hand the hidden state off
-through a chain of peers running some subset of transformer layers, and
-then run the final RMSNorm + output projection locally to recover
-logits:
-
-```javascript
-// Coordinator peer: embed the next input token.
-const hidden = engine.embed_token(tokenId); // Float32Array, hidden_dim
-
-// ... ship `hidden` through the peer mesh; each peer runs some layers
-// on its local `FlareEngine` and forwards the updated hidden state ...
-
-// Coordinator peer: project the final hidden state to logits.
-const logits = engine.output_projection(finalHidden); // Float32Array, vocab_size
-```
-
-The full WebRTC orchestration layer lives in JavaScript; these two
-primitives plus the existing `forward*` methods are the minimum Rust
-surface needed to start P2P experimentation ([#389](../../issues/389)).
+`FlareEngine.embed_token(id)` returns a token's hidden state.
+`FlareEngine.output_projection(hidden)` applies the final norm and output head
+to produce logits. These are the **only** split-inference primitives. No public
+API runs a sub-range of transformer layers, and no WebRTC peer discovery,
+transport or scheduling exists. P2P collaborative inference ([#389](../../issues/389))
+is a starting point for experiments, not a working feature.
 
 ## Architecture
 
 ```
-flare-core        Core inference (tensor, model, KV cache, sampling, tokenizer)
+flare-core        Core inference (tensor, model, KV cache, sampling, tokenizer, LoRA merge)
 flare-loader      Model loading (GGUF, SafeTensors, quantization, progressive)
-flare-gpu         WebGPU/wgpu compute backend + 37 WGSL shaders
+flare-gpu         wgpu compute backend + WGSL shaders
 flare-simd        WASM SIMD128 CPU fallback
-flare-web         Browser integration (wasm-bindgen, WebGPU, Cache API)
+flare-web         Browser SDK + wasm-bindgen API (npm: @sauravpanda/flare)
 flare-server      Native server with OpenAI-compatible API
+flare-edge        Synchronous engine + JSON API for serverless/edge runtimes
+flare-native      C bridge used by the Apple FlareKit package
+apple/            FlareKit Swift package (iOS/macOS)
 ```
 
-### Compute Path Selection
+Crates are published under the `flarellm-*` names (for example `flarellm-core`)
+and imported as `flare_core` and so on.
 
-| Platform | Condition | Compute Path |
-|---|---|---|
-| macOS | Always | Apple Accelerate (AMX) + Q8_0 int8 for large models |
-| Linux/Windows ARM | Always | ARM NEON SIMD with rayon parallelism |
-| Linux/Windows x86 | AVX2+FMA detected | AVX2 SIMD with rayon parallelism |
-| Chrome/Edge/Firefox | WebGPU available | WGSL compute shaders via wgpu |
-| Any browser | Fallback | WASM SIMD128 (+ multi-worker if SharedArrayBuffer available) |
+### Memory requirements (estimates)
 
-### Quantization Support
+Approximate weight sizes, not measurements. Browser loading needs extra memory
+for download buffers and dequantized embeddings. The measured Qwen3-0.6B WASM
+heap reached 2.04 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
 
-| Format | Bits/weight | GPU shader | CPU direct matvec | Notes |
-|---|---|---|---|---|
-| Q4_0, Q4_1 | 4.5 | Yes | Yes | Standard 4-bit |
-| Q5_0, Q5_1 | 5.5 | Yes | — | Standard 5-bit |
-| Q8_0, Q8_1 | 8.5 | Yes | Yes (NEON sdot) | Best quality/speed tradeoff |
-| Q2K–Q6K | 2.5–6.5 | Yes | Q4K direct | K-quant family |
-| IQ1S–IQ4XS | 1.5–4.5 | Yes | — | Importance-matrix quants |
-| BF16, F16 | 16 | Yes | — | Half precision |
-| **Ternary** | **1.58** | **Yes** | **Yes (NEON)** | **BitNet b1.58 — add/sub only** |
-
-### Memory Requirements
-
-| Model | Q8_0 | Q4_K | Ternary | KV Cache (2K) | Total (Q8_0) |
-|---|---|---|---|---|---|
-| 135M | 138MB | ~75MB | ~32MB | ~8MB | ~150MB |
-| 1B | 1.2GB | ~600MB | ~250MB | ~32MB | ~1.2GB |
-| 3B | 3.5GB | ~1.8GB | ~750MB | ~96MB | ~3.6GB |
-| 7B | 7.5GB | ~3.8GB | ~1.6GB | ~256MB | ~7.8GB |
+| Model | Q8_0 | Q4_K | KV cache (2K) |
+|---|---|---|---|
+| 135M | ~140 MB | ~75 MB | ~8 MB |
+| 1B | ~1.2 GB | ~600 MB | ~32 MB |
+| 3B | ~3.5 GB | ~1.8 GB | ~96 MB |
 
 ## Roadmap
 
-### Shipped (v1.0–v1.1)
-- [x] CPU inference: GGUF parser, Llama forward pass, sampling, tokenizer
-- [x] WebGPU acceleration with GPU-resident forward pass
-- [x] Browser demo with streaming chat, progressive loading, WebGPU
-- [x] Native server with OpenAI-compatible API
-- [x] Apple Accelerate AMX integration
-- [x] Q8_0 int8 dot product with ARM sdot
-- [x] Fused projections, online softmax attention, zero-alloc forward
-- [x] N-gram speculative decoding
-- [x] BitNet ternary weight support
-- [x] Progressive inference (partial model generation)
-- [x] KIVI 2-bit KV cache quantization
+Statuses below describe what is delivered and tested on `main`. A closed issue
+alone does not mean a feature is supported.
 
-### In Progress
-- [ ] WebGPU subgroups for attention/matmul speedup ([#386](../../issues/386))
-- [ ] WebNN backend for NPU acceleration ([#388](../../issues/388))
-- [ ] OPFS model caching for instant offline start ([#394](../../issues/394))
+### Delivered
+- [x] CPU inference with GGUF parser, sampling and tokenizer. Llama family and Qwen3 are reference-tested
+- [x] Worker-based browser SDK with cancellation, errors and disposal ([#520](../../issues/520), #535)
+- [x] Packaged browser CI: real WASM inference in Chromium, plus weekly SwiftShader WebGPU and software-Vulkan jobs (#537)
+- [x] Correctness fixes: final prompt token (#533), GGUF Q/K RoPE layout (#539), SmolLM2 tokenizer boundaries (#538), WebGPU attention limits (#536), generated JS syntax (#534)
+- [x] Qwen3-0.6B Q8_0 on native and WASM CPU (#540)
+- [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
+- [x] Native server with an OpenAI-compatible API
+- [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths
+- [x] N-gram speculative decoding and KIVI 2-bit KV cache
+- [x] LoRA **merge** (permanent, in place) ([#390](../../issues/390))
+- [x] OPFS caching helpers in the low-level API ([#394](../../issues/394)). The SDK uses Cache Storage
 
-### Planned
+### Partial / experimental
+- [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
+- [ ] WebGPU subgroup shaders. Implemented but not validated ([#386](../../issues/386))
+- [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
+- [ ] Qwen2, Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
+- [ ] Non-Q8_0 quantizations end to end, especially browser Q4_0 ([#529](../../issues/529), [#441](../../issues/441))
+- [ ] Fully offline browser startup, and measured browser performance on named hardware ([#532](../../issues/532))
+- [ ] GGUF compatibility inspection, memory preflight and resilient downloads ([#523](../../issues/523))
+- [ ] Publish the SDK in an npm release ([#447](../../issues/447))
+
+### Not implemented
+- [ ] LoRA hot-swapping (reversible adapter switching)
+- [ ] WebNN execution backend. Only detection exists ([#388](../../issues/388))
+- [ ] P2P orchestration over WebRTC. Only embed/output primitives exist ([#389](../../issues/389))
 - [ ] MoE on-demand expert loading from OPFS ([#387](../../issues/387))
-- [ ] P2P collaborative inference via WebRTC ([#389](../../issues/389))
-- [ ] LoRA adapter hot-swapping ([#390](../../issues/390))
-- [ ] Edge runtime for Cloudflare Workers / Fermyon Spin ([#392](../../issues/392))
-- [ ] WebTransport for parallel weight streaming ([#397](../../issues/397))
-- [ ] AudioWorklet voice pipeline ([#395](../../issues/395))
+- [ ] WebTransport weight streaming with a server ([#397](../../issues/397))
+- [ ] AudioWorklet voice pipeline. Only speech API detection exists ([#395](../../issues/395))
+- [ ] Qwen3 on GPU (WebGPU or native)
 
-See all [open issues](../../issues) for the full roadmap.
+See all [open issues](../../issues) for the full backlog.
 
 ## Building
 
 ```bash
-# Native build
-cargo build --release
-
-# Run all tests (550+)
-cargo test --workspace
-
-# Lint
-cargo clippy --workspace --all-targets -- -D warnings
-
-# WASM build
-wasm-pack build flare-web --target web
-
-# WASM with multi-threading support
-wasm-pack build flare-web --target web --features wasm_threads
-
-# Profile-guided optimization (PGO) build — squeezes ~5-10% on top of LTO.
-# Requires `rustup component add llvm-tools-preview`.
-./scripts/build_pgo.sh
+cargo build --release                                   # native
+cargo test --workspace                                  # Rust tests (GPU tests are #[ignore]d)
+cargo clippy --workspace --all-targets -- -D warnings   # lint
+wasm-pack build flare-web --target web                  # WASM bindings only
+(cd flare-web && npm ci && npm run build && npm run test:sdk)  # SDK + tests
+wasm-pack build flare-web --target web --features wasm_threads # multi-worker WASM (experimental)
+./scripts/build_pgo.sh                                  # PGO build (needs llvm-tools-preview)
 ```
+
+To run the browser CI checks locally, see [flare-web/tests/browser/README.md](flare-web/tests/browser/README.md).
 
 ## Contributing
 
@@ -308,10 +422,3 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 ## License
 
 MIT OR Apache-2.0
-
-## Native Apple preview
-
-[FlareKit](apple/README.md) provides an iOS/macOS Swift package for verified model
-downloads, persistent offline caching, and native Qwen3 Q8 CPU generation. Build
-the XCFramework from source. Physical-iPhone performance and Qwen3 Metal support
-remain unqualified; see the supported scope and tests before integrating.
