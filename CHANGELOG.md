@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- GGUF preflight: `Flare.inspectModel(url)` reads only the GGUF header (HTTP Range, or a cancelled stream without Range) and reports architecture, quantization, context, tokenizer, CPU/WebGPU compatibility and a peak-memory estimate with recommendations; `load` refuses unsupported models (e.g. browser Q4_0, #529) before downloading (#523)
+- `ModelManager` download/cache: resumable downloads (Range + ETag/Last-Modified), manifest size/SHA-256 verification, atomic publish, quota checks, LRU eviction and delete controls; `contextLength`, `manifest`, `evict` and `preflight` SDK options; `FlareEngine.load_with_context` (#523)
+
+### Security
+- GGUF header parsing caps preallocation from untrusted counts, bounds metadata array elements and tensor dimensions, rejects element-count overflow, and honours `general.alignment` (#523)
 - `@aspect/flare` npm package: automated publishing workflow triggered on GitHub releases; `npm pack --dry-run` validation added to WASM CI job (#52)
 - `FlareProgressiveLoader` WASM export: fetch a GGUF model from a URL with streaming byte-level download progress (#50)
 - `load_model_weights_with_progress` in `flare-loader` for layer-by-layer parse callbacks (#50)

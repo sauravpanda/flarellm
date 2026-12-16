@@ -1,0 +1,484 @@
+use super::*;
+
+const QWEN3_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/qwen3/gqa.gguf");
+
+/// Minimal GGUF writer for header-only fixtures.
+struct Builder {
+    meta: Vec<u8>,
+    meta_count: u64,
+    tensors: Vec<(String, Vec<u64>, u32)>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            meta: Vec::new(),
+            meta_count: 0,
+            tensors: Vec::new(),
+        }
+    }
+    fn key(&mut self, key: &str, ty: u32) -> &mut Vec<u8> {
+        self.meta_count += 1;
+        put_str(&mut self.meta, key);
+        self.meta.extend_from_slice(&ty.to_le_bytes());
+        &mut self.meta
+    }
+    fn u32(mut self, key: &str, v: u32) -> Self {
+        self.key(key, 4).extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn string(mut self, key: &str, v: &str) -> Self {
+        put_str(self.key(key, 8), v);
+        self
+    }
+    fn strings(mut self, key: &str, values: &[&str]) -> Self {
+        let buf = self.key(key, 9);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for v in values {
+            put_str(buf, v);
+        }
+        self
+    }
+    fn tensor(mut self, name: &str, dims: &[u64], ty: u32) -> Self {
+        self.tensors.push((name.into(), dims.to_vec(), ty));
+        self
+    }
+    /// Returns (header bytes padded to alignment, total file size).
+    fn build(&self) -> (Vec<u8>, u64) {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.meta_count.to_le_bytes());
+        out.extend_from_slice(&self.meta);
+        let mut offset = 0u64;
+        for (name, dims, ty) in &self.tensors {
+            put_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            let info = TensorInfo {
+                name: name.clone(),
+                dimensions: dims.clone(),
+                dtype: QuantFormat::from_gguf_type(*ty),
+                offset,
+            };
+            offset += tensor_bytes(&info).unwrap_or(0).next_multiple_of(32);
+        }
+        out.resize(out.len().next_multiple_of(32), 0);
+        let size = out.len() as u64 + offset;
+        (out, size)
+    }
+}
+
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+const F32: u32 = 0;
+const Q4_0: u32 = 2;
+const Q8_0: u32 = 8;
+const Q4_K: u32 = 12;
+
+/// Tiny Llama: hidden 64, 2 layers, 4 heads (2 KV), vocab 32.
+fn llama(layer_type: u32) -> Builder {
+    let tokens: Vec<String> = (0..32).map(|i| format!("t{i}")).collect();
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let mut b = Builder::new()
+        .string("general.architecture", "llama")
+        .string("general.name", "tiny")
+        .u32("general.file_type", 7)
+        .u32("llama.embedding_length", 64)
+        .u32("llama.block_count", 2)
+        .u32("llama.attention.head_count", 4)
+        .u32("llama.attention.head_count_kv", 2)
+        .u32("llama.feed_forward_length", 128)
+        .u32("llama.context_length", 4096)
+        .string("tokenizer.ggml.model", "llama")
+        .strings("tokenizer.ggml.tokens", &tokens)
+        .u32("tokenizer.ggml.bos_token_id", 1)
+        .string("tokenizer.chat_template", "{{ messages }}")
+        .tensor("token_embd.weight", &[64, 32], F32)
+        .tensor("output_norm.weight", &[64], F32);
+    for i in 0..2 {
+        for (name, dims) in [
+            ("attn_q", [64u64, 64]),
+            ("attn_k", [64, 32]),
+            ("attn_v", [64, 32]),
+            ("attn_output", [64, 64]),
+            ("ffn_gate", [64, 128]),
+            ("ffn_up", [64, 128]),
+            ("ffn_down", [128, 64]),
+        ] {
+            b = b.tensor(&format!("blk.{i}.{name}.weight"), &dims, layer_type);
+        }
+        b = b
+            .tensor(&format!("blk.{i}.attn_norm.weight"), &[64], F32)
+            .tensor(&format!("blk.{i}.ffn_norm.weight"), &[64], F32);
+    }
+    b
+}
+
+fn complete(prefix: &[u8], size: Option<u64>, options: &InspectOptions) -> ModelReport {
+    match inspect_gguf_prefix(prefix, size, options) {
+        Ok(InspectStatus::Complete { report }) => *report,
+        other => panic!("expected a report, got {other:?}"),
+    }
+}
+
+#[test]
+fn reports_supported_q8_model() {
+    let (header, size) = llama(Q8_0).build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
+    assert_eq!(r.architecture.as_deref(), Some("llama"));
+    assert!(r.architecture_supported);
+    assert_eq!(r.name.as_deref(), Some("tiny"));
+    assert_eq!(r.header_bytes, header.len() as u64);
+    assert_eq!(r.expected_file_bytes, size);
+    assert_eq!(r.quantization.dominant, "Q8_0");
+    assert_eq!(r.quantization.file_type.as_deref(), Some("Q8_0"));
+    assert!(!r.quantization.mixed);
+    assert!((r.quantization.bits_per_weight - 8.5).abs() < 1e-9);
+    assert_eq!(r.context.trained, Some(4096));
+    assert_eq!(r.context.estimated, 4096);
+    assert!(r.tokenizer.embedded_usable);
+    assert!(r.tokenizer.chat_template);
+    assert_eq!(r.tokenizer.vocab_size, Some(32));
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Supported);
+    assert!(r.loadable);
+    let dims = r.dimensions.as_ref().expect("dimensions");
+    assert_eq!((dims.layers, dims.kv_heads, dims.head_dim), (2, 2, 16));
+    let mem = r.memory.as_ref().expect("memory estimate");
+    assert_eq!(mem.kv_dtype, KvDtype::F32);
+    // 2 layers * K/V * 2 heads * 16 dims * 4096 tokens * 4 bytes
+    assert_eq!(mem.kv_cache_bytes, 2 * 2 * 2 * 16 * 4096 * 4);
+    assert!(mem.fits);
+    assert!(r.recommendation.is_none());
+}
+
+#[test]
+fn header_only_prefix_is_enough_and_short_prefixes_ask_for_more() {
+    let (header, size) = llama(Q8_0).build();
+    for len in 0..header.len() {
+        match inspect_gguf_prefix(&header[..len], Some(size), &InspectOptions::default()) {
+            Ok(InspectStatus::NeedMoreData { min_bytes }) => {
+                assert!(min_bytes > len as u64 && min_bytes <= size)
+            }
+            // The final padding bytes are not part of the parsed header.
+            Ok(InspectStatus::Complete { .. }) => assert!(len >= header.len() - 32),
+            Err(e) => panic!("prefix {len}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn growth_loop_converges_on_real_fixture() {
+    let size = QWEN3_FIXTURE.len() as u64;
+    let mut have = 16usize;
+    let report = loop {
+        match inspect_gguf_prefix(
+            &QWEN3_FIXTURE[..have],
+            Some(size),
+            &InspectOptions::default(),
+        )
+        .expect("valid fixture")
+        {
+            InspectStatus::NeedMoreData { min_bytes } => {
+                assert!(min_bytes as usize > have);
+                have = min_bytes as usize;
+            }
+            InspectStatus::Complete { report } => break report,
+        }
+    };
+    assert!(
+        have < QWEN3_FIXTURE.len(),
+        "header must not need the weights"
+    );
+    assert_eq!(report.architecture.as_deref(), Some("qwen3"));
+    assert_eq!(report.expected_file_bytes, size);
+    assert_eq!(
+        report.context.engine_default.min(512),
+        report.context.engine_default
+    );
+    assert_eq!(
+        report.compatibility.webgpu.status,
+        SupportLevel::Unsupported
+    );
+    assert_ne!(report.compatibility.cpu.status, SupportLevel::Unsupported);
+}
+
+#[test]
+fn browser_q4_0_is_unsupported_but_native_is_not() {
+    let (header, size) = llama(Q4_0).build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Unsupported);
+    assert!(r.compatibility.cpu.reasons[0].contains("#529"));
+    assert!(!r.loadable);
+    let native = InspectOptions {
+        target: Target::Native,
+        ..Default::default()
+    };
+    let r = complete(&header, Some(size), &native);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+}
+
+#[test]
+fn mixed_quantization_is_reported() {
+    let (header, size) = llama(Q4_K)
+        .tensor("blk.9.ffn_down.weight", &[256, 64], 14) // Q6_K
+        .build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
+    assert!(r.quantization.mixed);
+    assert_eq!(r.quantization.dominant, "Q4_K");
+    assert!(r.quantization.formats.iter().any(|f| f.format == "Q6_K"));
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    assert!(!r.warnings.is_empty());
+}
+
+#[test]
+fn byte_level_bpe_requires_tokenizer_json() {
+    let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
+    // The later key wins in the metadata map.
+    assert!(r.tokenizer.requires_tokenizer_json);
+    assert!(!r.tokenizer.embedded_usable);
+}
+
+#[test]
+fn unsupported_architecture_is_not_loadable() {
+    let (header, size) = Builder::new()
+        .string("general.architecture", "mamba")
+        .tensor("token_embd.weight", &[8, 8], F32)
+        .build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
+    assert!(!r.architecture_supported);
+    assert!(!r.loadable);
+    assert!(r.memory.is_none());
+    assert!(r.tokenizer.vocab_size.is_none());
+}
+
+#[test]
+fn truncated_file_is_unsupported() {
+    let (header, size) = llama(Q8_0).build();
+    let r = complete(&header, Some(size - 1), &InspectOptions::default());
+    assert!(!r.loadable);
+    assert!(r.compatibility.cpu.reasons[0].contains("truncated"));
+}
+
+#[test]
+fn whole_file_ending_inside_header_is_malformed() {
+    let (header, _) = llama(Q8_0).build();
+    let cut = &header[..100];
+    assert!(inspect_gguf_prefix(cut, Some(100), &InspectOptions::default()).is_err());
+    assert!(inspect_gguf_prefix(&header, Some(10), &InspectOptions::default()).is_err());
+}
+
+#[test]
+fn over_budget_recommends_context_then_quantization() {
+    let (header, size) = llama(Q8_0).build();
+    let base = complete(&header, Some(size), &InspectOptions::default());
+    let peak = base.memory.as_ref().map(|m| m.peak_bytes).unwrap_or(0);
+    let kv = base.memory.as_ref().map(|m| m.kv_cache_bytes).unwrap_or(0);
+    // Budget with room for weights but only part of the KV cache.
+    let options = InspectOptions {
+        budget_bytes: Some(peak - kv / 2),
+        ..Default::default()
+    };
+    let r = complete(&header, Some(size), &options);
+    let rec = r.recommendation.expect("recommendation");
+    let ctx = rec.context_length.expect("context");
+    assert!((1024..4096).contains(&ctx), "{ctx}");
+    assert!(rec.quantization.is_none());
+
+    // No useful (1024-token) context fits, but Q4_K_M weights would.
+    let at_1024 = InspectOptions {
+        context_length: Some(1024),
+        ..Default::default()
+    };
+    let peak_1024 = complete(&header, Some(size), &at_1024)
+        .memory
+        .map(|m| m.peak_bytes)
+        .unwrap_or(0);
+    let options = InspectOptions {
+        budget_bytes: Some(peak_1024 - 10_000),
+        ..at_1024
+    };
+    let r = complete(&header, Some(size), &options);
+    let rec = r.recommendation.expect("recommendation");
+    assert_eq!(rec.quantization.as_deref(), Some("Q4_K_M"));
+
+    let options = InspectOptions {
+        budget_bytes: Some(1),
+        ..Default::default()
+    };
+    let r = complete(&header, Some(size), &options);
+    let rec = r.recommendation.expect("recommendation");
+    assert!(rec.quantization.is_none() && rec.context_length.is_none());
+}
+
+#[test]
+fn gpu_limits_downgrade_webgpu() {
+    let (header, size) = llama(Q8_0).build();
+    let options = InspectOptions {
+        gpu_max_binding_bytes: Some(16),
+        ..Default::default()
+    };
+    let r = complete(&header, Some(size), &options);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Experimental);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    let options = InspectOptions {
+        webgpu_available: Some(false),
+        ..Default::default()
+    };
+    let r = complete(&header, Some(size), &options);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+}
+
+fn header_with(tensor_count: u64, metadata_count: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&tensor_count.to_le_bytes());
+    out.extend_from_slice(&metadata_count.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn assert_malformed(bytes: &[u8]) {
+    let result = inspect_gguf_prefix(bytes, Some(bytes.len() as u64), &InspectOptions::default());
+    assert!(result.is_err(), "expected rejection, got {result:?}");
+}
+
+#[test]
+fn rejects_malformed_headers() {
+    assert_malformed(b"GGUX\x03\0\0\0");
+    // Unsupported version.
+    let mut v = header_with(0, 0, &[]);
+    v[4] = 9;
+    assert_malformed(&v);
+    // Absurd counts.
+    assert_malformed(&header_with(u64::MAX, 0, &[]));
+    assert_malformed(&header_with(0, u64::MAX, &[]));
+
+    // Array claiming 2^60 elements must fail without reserving memory.
+    let mut body = Vec::new();
+    put_str(&mut body, "tokenizer.ggml.tokens");
+    body.extend_from_slice(&9u32.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&(1u64 << 60).to_le_bytes());
+    assert_malformed(&header_with(0, 1, &body));
+
+    // Huge string length.
+    let mut body = Vec::new();
+    body.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert_malformed(&header_with(0, 1, &body));
+
+    // Bad value type.
+    let mut body = Vec::new();
+    put_str(&mut body, "k");
+    body.extend_from_slice(&99u32.to_le_bytes());
+    assert_malformed(&header_with(0, 1, &body));
+
+    // Too many dimensions.
+    let mut body = Vec::new();
+    put_str(&mut body, "t");
+    body.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_malformed(&header_with(1, 0, &body));
+
+    // Overflowing element count.
+    let mut body = Vec::new();
+    put_str(&mut body, "t");
+    body.extend_from_slice(&2u32.to_le_bytes());
+    body.extend_from_slice(&u64::MAX.to_le_bytes());
+    body.extend_from_slice(&3u64.to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u64.to_le_bytes());
+    assert_malformed(&header_with(1, 0, &body));
+
+    // Bad alignment.
+    let (header, _) = Builder::new().u32("general.alignment", 3).build();
+    assert_malformed(&header);
+}
+
+#[test]
+fn rejects_duplicate_and_overflowing_tensors() {
+    let (header, size) = Builder::new()
+        .string("general.architecture", "llama")
+        .tensor("a", &[4], F32)
+        .tensor("a", &[4], F32)
+        .build();
+    assert!(inspect_gguf_prefix(&header, Some(size), &InspectOptions::default()).is_err());
+
+    // Offset near u64::MAX.
+    let mut body = Vec::new();
+    put_str(&mut body, "t");
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&1024u64.to_le_bytes());
+    body.extend_from_slice(&F32.to_le_bytes());
+    body.extend_from_slice(&(u64::MAX - 8).to_le_bytes());
+    let bytes = header_with(1, 0, &body);
+    assert!(inspect_gguf_prefix(&bytes, None, &InspectOptions::default()).is_err());
+}
+
+#[test]
+fn honours_general_alignment() {
+    let (header, _) = Builder::new().u32("general.alignment", 256).build();
+    let Ok(InspectStatus::Complete { report }) =
+        inspect_gguf_prefix(&header, None, &InspectOptions::default())
+    else {
+        panic!("expected a report")
+    };
+    assert_eq!(report.header_bytes % 256, 0);
+}
+
+#[test]
+fn random_corruption_never_panics() {
+    let (header, size) = llama(Q8_0).build();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..3000 {
+        let mut bytes = header.clone();
+        for _ in 0..(next() % 4 + 1) {
+            let i = (next() as usize) % bytes.len();
+            bytes[i] = next() as u8;
+        }
+        let len = (next() as usize) % (bytes.len() + 1);
+        let _ = inspect_gguf_prefix(&bytes[..len], Some(size), &InspectOptions::default());
+        let _ = inspect_gguf_prefix(&bytes[..len], None, &InspectOptions::default());
+    }
+}
+
+#[test]
+fn report_serializes_with_camel_case_keys() {
+    let (header, size) = llama(Q8_0).build();
+    let status =
+        inspect_gguf_prefix(&header, Some(size), &InspectOptions::default()).expect("valid header");
+    let json = serde_json::to_value(&status).expect("serializable");
+    assert_eq!(json["status"], "complete");
+    assert_eq!(
+        json["report"]["compatibility"]["cpu"]["status"],
+        "supported"
+    );
+    assert!(json["report"]["memory"]["kvCacheBytes"].is_u64());
+    let need =
+        serde_json::to_value(InspectStatus::NeedMoreData { min_bytes: 7 }).expect("serializable");
+    assert_eq!(
+        need,
+        serde_json::json!({"status": "need_more_data", "minBytes": 7})
+    );
+    let options: InspectOptions =
+        serde_json::from_str(r#"{"contextLength": 512, "kvDtype": "f16", "target": "native"}"#)
+            .expect("options parse");
+    assert_eq!(options.context_length, Some(512));
+    assert_eq!(options.kv_dtype, Some(KvDtype::F16));
+}

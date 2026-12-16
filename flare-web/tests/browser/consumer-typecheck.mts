@@ -1,4 +1,4 @@
-import init, { Flare, FlareError, FlareEngine, type ChatMessage } from '@sauravpanda/flare';
+import init, { Flare, FlareError, FlareEngine, ModelManager, assertLoadable, type ChatMessage, type CachedModel, type ModelInspection, type SupportLevel } from '@sauravpanda/flare';
 import { FlareTokenizer } from '@sauravpanda/flare/wasm';
 import '@sauravpanda/flare/worker';
 
@@ -24,3 +24,17 @@ await flare.decide({state:{ticket:'x'},question:'Queue?',choices:['a','b']});
 
 }
 void decisionTypes;
+
+async function preflightTypes() {
+  const report = await Flare.inspectModel('/model.gguf', { contextLength: 2048, budgetBytes: 2 ** 31 });
+  const cpu: SupportLevel = report.compatibility.cpu.status;
+  const context: number | undefined = report.recommendation?.contextLength ?? undefined;
+  const peak: number | undefined = report.memory?.peakBytes;
+  const models = new ModelManager();
+  const { blob, model, fromCache } = await models.download('/model.gguf', { sha256: 'a'.repeat(64), size: 1, evict: true });
+  const cached: CachedModel = model;
+  await models.evict({ maxBytes: 0 }); await models.delete('/model.gguf');
+  const error = new FlareError('LOAD', 'x', 'QUOTA');
+  return { cpu, context, peak, blob, cached, fromCache, error, assertLoadable, report: report satisfies ModelInspection };
+}
+void preflightTypes;

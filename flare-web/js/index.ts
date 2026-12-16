@@ -1,5 +1,9 @@
 /** Browser SDK. Low-level generated bindings remain available at /wasm. */
 import type { WorkerRequest, WorkerResponse } from './protocol.js';
+import { FlareError } from './errors.js';
+import type { InspectOptions, ModelInspection, ModelManifest } from './models.js';
+export * from './models.js';
+export { Sha256, sha256Hex } from './sha256.js';
 
 export * from '../pkg/flare_web.js';
 export { default } from '../pkg/flare_web.js';
@@ -9,8 +13,28 @@ export interface FlareConfig {
   /** Optional original Hugging Face tokenizer.json; otherwise uses embedded GGUF vocabulary. */
   tokenizerUrl?: string;
   backend?: 'cpu' | 'webgpu';
+  /** Persist downloaded models. Uses OPFS (resumable, verified, atomically
+   * published, see ModelManager) when available, else the Cache API. */
   cache?: boolean;
   onProgress?: (loaded: number, total: number) => void;
+  /** Allocate the KV cache for at most this many tokens (default: the
+   * model's context). Use `inspectModel(...).recommendation.contextLength`
+   * when the default does not fit. */
+  contextLength?: number;
+  /** Inspect the GGUF header before downloading and refuse models the
+   * selected backend cannot run (default true). */
+  preflight?: boolean;
+  /** Expected size/SHA-256 of the model file; verified before it is cached. */
+  manifest?: ModelManifest;
+  /** Evict least-recently-used cached models when storage is short. */
+  evict?: boolean;
+}
+export interface InspectModelOptions extends InspectOptions {
+  signal?: AbortSignal;
+  /** Read the header from the persistent cache when present (default true). */
+  cache?: boolean;
+  /** WASM URL for the temporary worker used by the static method. */
+  wasmUrl?: string;
 }
 export interface GenerateOptions {
   prompt: string;
@@ -52,9 +76,7 @@ export interface DecisionResult<C extends string = string> {
   /** Worker wall time for validation, tokenization and one CPU prefill. */
   decisionMs: number;
 }
-export class FlareError extends Error {
-  constructor(public code: string, message: string) { super(message); this.name = 'FlareError'; }
-}
+export { FlareError };
 interface Pending {
   id: number;
   resolve: (value: unknown) => void;
@@ -118,7 +140,7 @@ export class Flare {
         else {
           this.pending = undefined;
           if (data.type === 'error') {
-            const error = new FlareError(data.code, data.message);
+            const error = new FlareError(data.code, data.message, data.reason);
             this.destroy(error);
             pending.reject(error);
           }
@@ -141,7 +163,8 @@ export class Flare {
   }
   private async load(): Promise<void> {
     if (!this.config.modelUrl) throw new FlareError('NO_MODEL', 'Call loadModel first');
-    await this.request('load', { modelUrl: this.config.modelUrl, cache: this.config.cache, backend: this.config.backend, tokenizerUrl: this.config.tokenizerUrl });
+    const { cache, backend, tokenizerUrl, contextLength, preflight, manifest, evict } = this.config;
+    await this.request('load', { modelUrl: this.config.modelUrl, cache, backend, tokenizerUrl, contextLength, preflight, manifest, evict });
     this.checkInterrupted();
     this.loaded = true;
   }
@@ -151,6 +174,23 @@ export class Flare {
       this.loaded = false;
       await this.connect(); await this.load();
     }, options.signal);
+  }
+  /** Report architecture, quantization, context, tokenizer, backend
+   * compatibility and a peak-memory estimate for a GGUF model, reading only
+   * its header (HTTP Range when supported). Does not load the model.
+   * Rejects with `MALFORMED_GGUF`, `HTTP`, `NETWORK` or `HEADER_TOO_LARGE`. */
+  async inspectModel(modelUrl: string, options: InspectModelOptions = {}): Promise<ModelInspection> {
+    return this.exclusive(async () => {
+      const { signal, wasmUrl, ...args } = options;
+      await this.connect();
+      return this.request<ModelInspection>('inspect', { ...args, modelUrl: new URL(modelUrl, globalThis.location.href).href });
+    }, options.signal);
+  }
+  /** `inspectModel` in a temporary worker, without creating an engine. */
+  static async inspectModel(modelUrl: string, options: InspectModelOptions = {}): Promise<ModelInspection> {
+    const flare = await Flare.init({ wasmUrl: options.wasmUrl });
+    try { return await flare.inspectModel(modelUrl, options); }
+    finally { flare.dispose(); }
   }
   async generate(options: GenerateOptions): Promise<GenerationResult> { return this.generateRequest(options); }
   async chat(options: ChatOptions): Promise<GenerationResult> { return this.generateRequest(options); }

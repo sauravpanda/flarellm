@@ -14,6 +14,15 @@ use flare_core::model::{RawLayerWeights, RawWeight, WeightFormat};
 use flare_core::tensor::Tensor;
 
 const GGUF_MAGIC: u32 = 0x46554747; // "GGUF" as little-endian u32 (bytes: 47 47 55 46)
+/// Default tensor-data alignment when `general.alignment` is absent.
+const DEFAULT_ALIGNMENT: u64 = 32;
+/// GGML tensors have at most four dimensions; allow some headroom.
+const MAX_TENSOR_DIMS: usize = 8;
+/// Total array elements across all metadata values. A 256k-token vocabulary
+/// with scores, types and merges needs about 1M.
+const MAX_METADATA_ARRAY_ELEMENTS: u64 = 8_000_000;
+/// Upper bound on any capacity reserved from an untrusted count.
+const PREALLOC_LIMIT: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum GgufError {
@@ -160,22 +169,39 @@ impl GgufFile {
             )));
         }
 
-        // Parse metadata
+        // Parse metadata. Array elements share one budget so a small header
+        // cannot expand into a huge in-memory value tree.
         let mut metadata = HashMap::new();
+        let mut array_budget = MAX_METADATA_ARRAY_ELEMENTS;
         for _ in 0..metadata_count {
             let key = read_gguf_string(reader)?;
-            let value = read_metadata_value(reader)?;
+            let value = read_metadata_value(reader, &mut array_budget)?;
             metadata.insert(key, value);
         }
 
-        // Parse tensor infos (capacity is now safe due to MAX_TENSORS check)
-        let mut tensors = Vec::with_capacity(tensor_count as usize);
+        // Parse tensor infos. Preallocation is capped: the count is untrusted
+        // and each entry must still be backed by input bytes.
+        let mut tensors = Vec::with_capacity((tensor_count as usize).min(PREALLOC_LIMIT));
         for _ in 0..tensor_count {
             let name = read_gguf_string(reader)?;
             let n_dims = reader.read_u32::<LittleEndian>()?;
+            if n_dims as usize > MAX_TENSOR_DIMS {
+                return Err(GgufError::InvalidFormat(format!(
+                    "tensor {name} has {n_dims} dimensions (maximum {MAX_TENSOR_DIMS})"
+                )));
+            }
             let mut dimensions = Vec::with_capacity(n_dims as usize);
             for _ in 0..n_dims {
                 dimensions.push(reader.read_u64::<LittleEndian>()?);
+            }
+            if dimensions
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                .is_none()
+            {
+                return Err(GgufError::InvalidFormat(format!(
+                    "tensor {name} element count overflows"
+                )));
             }
             let dtype_raw = reader.read_u32::<LittleEndian>()?;
             let dtype = QuantFormat::from_gguf_type(dtype_raw);
@@ -191,8 +217,18 @@ impl GgufFile {
 
         // Tensor data starts at the next alignment boundary after the header
         let header_end = reader.stream_position()?;
-        let alignment = 32u64;
-        let tensor_data_offset = header_end.div_ceil(alignment) * alignment;
+        let alignment = match metadata.get("general.alignment") {
+            None => DEFAULT_ALIGNMENT,
+            Some(MetadataValue::Uint32(a)) if a.is_power_of_two() => u64::from(*a),
+            Some(_) => {
+                return Err(GgufError::InvalidFormat(
+                    "general.alignment must be a non-zero power-of-two u32".into(),
+                ))
+            }
+        };
+        let tensor_data_offset = header_end
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(|| GgufError::InvalidFormat("header end overflows".into()))?;
 
         Ok(Self {
             version,
@@ -984,7 +1020,10 @@ fn read_gguf_string<R: Read>(reader: &mut R) -> Result<String, GgufError> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_metadata_value<R: Read>(reader: &mut R) -> Result<MetadataValue, GgufError> {
+fn read_metadata_value<R: Read>(
+    reader: &mut R,
+    array_budget: &mut u64,
+) -> Result<MetadataValue, GgufError> {
     let value_type = reader.read_u32::<LittleEndian>()?;
     match value_type {
         0 => Ok(MetadataValue::Uint8(reader.read_u8()?)),
@@ -999,8 +1038,13 @@ fn read_metadata_value<R: Read>(reader: &mut R) -> Result<MetadataValue, GgufErr
         9 => {
             // Array
             let element_type = reader.read_u32::<LittleEndian>()?;
-            let count = reader.read_u64::<LittleEndian>()? as usize;
-            let mut values = Vec::with_capacity(count);
+            let count = reader.read_u64::<LittleEndian>()?;
+            *array_budget = array_budget.checked_sub(count).ok_or_else(|| {
+                GgufError::InvalidFormat(format!(
+                    "metadata arrays exceed {MAX_METADATA_ARRAY_ELEMENTS} total elements"
+                ))
+            })?;
+            let mut values = Vec::with_capacity((count as usize).min(PREALLOC_LIMIT));
             for _ in 0..count {
                 // Read raw values of the element type
                 let val = read_typed_value(reader, element_type)?;

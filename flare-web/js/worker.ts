@@ -1,10 +1,22 @@
-import init, { FlareEngine, FlareTokenizer, device_info } from '../pkg/flare_web.js';
+import init, { FlareEngine, FlareTokenizer, device_info, inspect_gguf_header } from '../pkg/flare_web.js';
+import { FlareError } from './errors.js';
+import { ModelManager, assertLoadable, inspectGguf, opfsAvailable } from './models.js';
 import type { WorkerRequest, WorkerResponse } from './protocol.js';
 
 let engine: FlareEngine | undefined;
 let tokenizer: FlareTokenizer | undefined;
 let busy = false;
 let initialized = false;
+let manager: ModelManager | undefined;
+/** OPFS-backed manager, or undefined when OPFS is missing or refuses access
+ * (e.g. some private-browsing modes), in which case the Cache API is used. */
+const usableManager = async () => {
+  if (!opfsAvailable()) return undefined;
+  const candidate = new ModelManager();
+  try { await candidate.store.list(); return candidate; } catch { return undefined; }
+};
+const globalFetch: typeof fetch = (input, init) => fetch(input, init);
+const gpuPresent = () => typeof navigator !== 'undefined' && 'gpu' in navigator && !!(navigator as { gpu?: unknown }).gpu;
 const post = (message: WorkerResponse) => self.postMessage(message);
 self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest>) => {
   if (busy) { post({ id, type: 'error', code: 'BUSY', message: 'Worker is busy' }); return; }
@@ -17,31 +29,65 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
       value = JSON.parse(device_info());
     } else {
       if (!initialized) throw new Error('Worker is not initialized');
-      if (type === 'load') {
+      if (type === 'inspect') {
+        const manager = args.cache !== false ? await usableManager() : undefined;
+        const { modelUrl, cache: _cache, ...options } = args;
+        const cached = await manager?.get(modelUrl);
+        value = await inspectGguf(cached ?? modelUrl, inspect_gguf_header, { fetch: globalFetch, webgpuAvailable: gpuPresent(), ...options });
+      } else if (type === 'load') {
         engine?.free(); engine = undefined;
         tokenizer?.free(); tokenizer = undefined;
-        const cache = args.cache ? await caches.open('flare-models-v1') : undefined;
+        if (args.backend !== undefined && args.backend !== 'cpu' && args.backend !== 'webgpu') throw new Error('Unknown backend');
+        if (args.contextLength !== undefined && (!Number.isInteger(args.contextLength) || args.contextLength < 1)) throw new Error('Invalid contextLength');
+        // OPFS gives resumable, verified, atomically published downloads.
+        // Without it, fall back to the Cache API (cached after a successful parse).
+        manager = args.cache ? await usableManager() : undefined;
+        const cache = args.cache && !manager ? await caches.open('flare-models-v1') : undefined;
         let response = await cache?.match(args.modelUrl);
-        if (!response) {
-          response = await fetch(args.modelUrl);
-          if (!response.ok) throw new Error(`Model HTTP ${response.status}`);
+        // Preflight reads only the header (from the cache when present) and
+        // refuses models the selected backend cannot run before downloading.
+        // Legacy Cache API entries were validated when they were stored.
+        if (args.preflight !== false && !response) {
+          const cachedBlob = await manager?.get(args.modelUrl, args.manifest);
+          const report = await inspectGguf(cachedBlob ?? args.modelUrl, inspect_gguf_header,
+            { fetch: globalFetch, contextLength: args.contextLength, webgpuAvailable: gpuPresent() });
+          assertLoadable(report, args.backend ?? 'cpu');
         }
-        const total = Number(response.headers.get('content-length') || 0);
-        const reader = response.body!.getReader();
-        const chunks: Uint8Array[] = [];
-        let loaded = 0;
-        try {
-          while (true) {
-            const part = await reader.read(); if (part.done) break;
-            chunks.push(part.value); loaded += part.value.length;
-            post({ id, type: 'progress', loaded, total });
+        let bytes: Uint8Array<ArrayBuffer>;
+        if (manager) {
+          const result = await manager.download(args.modelUrl, { ...args.manifest, evict: args.evict,
+            onProgress: (loaded, total) => post({ id, type: 'progress', loaded, total }) });
+          bytes = new Uint8Array(await result.blob.arrayBuffer());
+        } else {
+          if (!response) {
+            response = await fetch(args.modelUrl);
+            if (!response.ok) throw new Error(`Model HTTP ${response.status}`);
           }
-        } finally { reader.releaseLock(); }
-        const bytes = new Uint8Array(loaded);
-        let offset = 0;
-        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-        chunks.length = 0;
-        engine = FlareEngine.load(bytes);
+          const total = Number(response.headers.get('content-length') || 0);
+          const reader = response.body!.getReader();
+          const chunks: Uint8Array[] = [];
+          let loaded = 0;
+          try {
+            while (true) {
+              const part = await reader.read(); if (part.done) break;
+              chunks.push(part.value); loaded += part.value.length;
+              post({ id, type: 'progress', loaded, total });
+            }
+          } finally { reader.releaseLock(); }
+          bytes = new Uint8Array(loaded);
+          let offset = 0;
+          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+          chunks.length = 0;
+        }
+        try {
+          engine = args.contextLength ? FlareEngine.load_with_context(bytes, args.contextLength) : FlareEngine.load(bytes);
+        } catch (error) {
+          // A cached file that no longer parses is corrupt: drop it so the next load re-downloads.
+          if (manager && /GGUF parse error|Weight load error|Model config error/.test(String(error instanceof Error ? error.message : error))) {
+            await manager.delete(args.modelUrl).catch(() => {});
+          }
+          throw error;
+        }
         if (args.tokenizerUrl) {
           const response = await fetch(args.tokenizerUrl);
           if (!response.ok) throw new Error(`Tokenizer HTTP ${response.status}`);
@@ -50,7 +96,6 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         if (!tokenizer && JSON.parse(engine.metadata_json)['tokenizer.ggml.model'] === 'gpt2') {
           throw new Error('This GGUF uses byte-level BPE; provide its original tokenizerUrl');
         }
-        if (args.backend !== undefined && args.backend !== 'cpu' && args.backend !== 'webgpu') throw new Error('Unknown backend');
         if (args.backend === 'webgpu' && !await engine.init_gpu()) {
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
           throw new Error(architecture === 'qwen3'
@@ -113,6 +158,10 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
       try { engine?.free(); tokenizer?.free(); } catch { /* Worker termination remains available. */ }
       engine = undefined; tokenizer = undefined;
     }
-    post({ id, type: 'error', code: type.toUpperCase(), message: error instanceof Error ? error.message : String(error) });
+    // Inspection is a new API and reports specific codes; other operations keep
+    // their operation code and carry the specific code as `reason`.
+    const reason = error instanceof FlareError ? error.code : undefined;
+    const code = type === 'inspect' && reason ? reason : type.toUpperCase();
+    post({ id, type: 'error', code, message: error instanceof Error ? error.message : String(error), reason });
   } finally { busy = false; }
 };

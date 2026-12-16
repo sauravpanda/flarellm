@@ -16,6 +16,7 @@
 //! ```
 
 pub mod gguf;
+pub mod inspect;
 pub mod lora;
 pub mod progressive;
 pub mod quantize;

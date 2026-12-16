@@ -723,6 +723,22 @@ impl FlareEngine {
     /// Load a GGUF model from a Uint8Array of bytes (e.g. from `fetch`).
     #[wasm_bindgen]
     pub fn load(gguf_bytes: &[u8]) -> Result<FlareEngine, JsError> {
+        Self::load_inner(gguf_bytes, None)
+    }
+
+    /// Like [`FlareEngine::load`], but allocate the KV cache for at most
+    /// `max_context` tokens. Use the context recommended by
+    /// `inspect_gguf_header` when the default does not fit the memory budget.
+    /// Values above the model's own limit are ignored.
+    #[wasm_bindgen]
+    pub fn load_with_context(gguf_bytes: &[u8], max_context: u32) -> Result<FlareEngine, JsError> {
+        if max_context == 0 {
+            return Err(JsError::new("max_context must be at least 1"));
+        }
+        Self::load_inner(gguf_bytes, Some(max_context as usize))
+    }
+
+    fn load_inner(gguf_bytes: &[u8], max_context: Option<usize>) -> Result<FlareEngine, JsError> {
         let mut reader = Cursor::new(gguf_bytes);
         let gguf = GgufFile::parse_header(&mut reader)
             .map_err(|e| JsError::new(&format!("GGUF parse error: {e}")))?;
@@ -758,6 +774,9 @@ impl FlareEngine {
             .to_model_config()
             .map_err(|e| JsError::new(&format!("Model config error: {e}")))?;
         limit_browser_context(&mut config);
+        if let Some(limit) = max_context {
+            config.max_seq_len = config.max_seq_len.min(limit);
+        }
         // Single-pass load with deferred f32 matmul dequant.
         //
         // For per-layer matmul weights (wq/wk/wv/wo/w_gate/w_up/w_down) we keep
@@ -3124,6 +3143,36 @@ impl FlareTokenizer {
     pub fn vocab_size(&self) -> u32 {
         self.inner.vocab_size() as u32
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-download inspection
+// ---------------------------------------------------------------------------
+
+/// Inspect a GGUF model from a prefix of its bytes, before downloading its
+/// weights.
+///
+/// `file_size` is the total file size, or a negative number when unknown.
+/// `options_json` is a JSON `InspectOptions` object (`"{}"` for defaults).
+/// Returns JSON: `{"status":"need_more_data","minBytes":n}` when the header
+/// continues past the prefix, or `{"status":"complete","report":{...}}`.
+/// Throws on malformed headers.
+#[wasm_bindgen]
+pub fn inspect_gguf_header(
+    prefix: &[u8],
+    file_size: f64,
+    options_json: &str,
+) -> Result<String, JsError> {
+    let file_size = (file_size.is_finite() && file_size >= 0.0).then_some(file_size as u64);
+    let options: flare_loader::inspect::InspectOptions = if options_json.trim().is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_str(options_json)
+            .map_err(|e| JsError::new(&format!("invalid inspect options: {e}")))?
+    };
+    let status = flare_loader::inspect::inspect_gguf_prefix(prefix, file_size, &options)
+        .map_err(|e| JsError::new(&format!("Malformed GGUF: {e}")))?;
+    serde_json::to_string(&status).map_err(|e| JsError::new(&e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
