@@ -1,0 +1,83 @@
+# Browser release status (#520, #532)
+
+Audit of the acceptance checkboxes in [#520](https://github.com/sauravpanda/flarellm/issues/520)
+and [#532](https://github.com/sauravpanda/flarellm/issues/532) against `main`
+at `8465bf9` (2026-12-16, after #547). **Done** means code and tests on `main` satisfy the
+box. **Partial** means some of it is delivered and the rest is named. **Open**
+means not started or not delivered. The audit edits no issues.
+
+## #520: Worker-backed browser SDK
+
+| Acceptance box | Status | Evidence |
+|---|---|---|
+| ESM entry for a high-level engine, packaged worker entry, low-level WASM preserved | Done | #535. `flare-web/package.json` exports `.`, `./wasm`, `./worker`. `js/index.ts` re-exports the WASM bindings |
+| Real GGUF load, tokenization, chat templates, generation, UTF-8-safe streaming in the worker | Done | #535 `js/worker.ts` (`FlareEngine.load`, `FlareTokenizer.from_json`, `decode_token_chunk`). Correctness fixes #533/#538/#539. Real-model parity: SmolLM2-360M and Qwen3-0.6B ([VALIDATION.md](../flare-web/tests/browser/VALIDATION.md)) |
+| Progress, sampling options, cancellation, errors, explicit disposal | Done | #535. `onProgress`, sampling fields, `cancel()`/`AbortSignal`, `FlareError` codes, `dispose()`. Tests in `tests/sdk.test.mjs`, `tests/worker.test.mjs` |
+| Request correlation; concurrent requests; cancellation during load/prefill/decode | Done | #535. Request IDs, `BUSY` rejection, cancellation terminates the worker. Long-prefill cancellation was checked manually (~21 ms). CI uses a tiny model and does not certify long-prefill cancellation |
+| Capability detection and cache access inside workers | Done | #535. OPFS/capability helpers use `js_sys::global()` (`flare-web/src/lib.rs`). The SDK cache uses OPFS (`ModelManager`, #547), falling back to Cache Storage |
+| Compile/typecheck wrapper, remove handwritten declarations, derive binding types | Done | #535. `npm run build:sdk` (strict `tsc` against generated `pkg/`). `tests/browser/consumer-typecheck.mts` |
+| npm tarball in a browser consumer: load → real streamed answer → cancel → dispose | Done | CI uses a synthetic model (#537, `CI / WASM build`). The real-model check is manual and opt-in (#539, #540; VALIDATION.md) |
+| Quick start and demo use the supported SDK, UI responsive | Done | #535 `demo/index.html` imports `Flare`. This branch corrects the README quick start (#522), which must be built from source until a release |
+
+**Can #520 be closed?** Yes. Every box has an implementation and tests on
+`main`. Known model and format limits are tracked elsewhere: #529 (browser
+Q4_0), GPU prefill (#510) and publication (#447). One caveat: the real-answer
+end-to-end check is manual, not CI. If the box requires CI with a real model,
+keep #520 open or move that requirement into #532 §3.
+
+## #532: Reliable browser release
+
+### 1. Establish correct generation
+
+| Box | Status | Evidence |
+|---|---|---|
+| #518 duplicate final prompt token | Done | #533 (issue closed) |
+| Triage #526, #527, #528, #530 | Done | #539 (Q/K RoPE), #536 (attention limits), #534 (JS syntax), #538 (tokenizer). All four issues closed |
+| Pinned baseline model/tokenizer + reference; token IDs, first-token logits with tolerances, short greedy generation | Done | SmolLM2-360M Q8_0 and Qwen3-0.6B Q8_0 against pinned llama.cpp `f3f1a8f`. HF tokenizers 0.22.2 IDs. Tolerances in `flare-loader/tests/fixtures/{rope,qwen3}/README.md`. Small fixtures run in CI; full models are opt-in |
+
+### 2. Ship the browser SDK and migrate the demo
+
+| Box | Status | Evidence |
+|---|---|---|
+| #520 | Done | See the table above (#520 is still open) |
+| Route WebGPU decoding through the async API | Done | `worker.ts` uses `begin_stream_with_params_async` / `next_token_async`. `demo/advanced.html` keeps the old low-level path |
+| Cancellation during load, prefill and decode | Done | Worker termination (#535). CI covers decode cancellation and download abort. Long-prefill cancellation was checked manually |
+| Demo and quick start use the same SDK | Done | #535 demo. README quick start corrected on this branch (#522) |
+
+### 3. Make browser correctness and performance observable
+
+| Box | Status | Evidence / remaining |
+|---|---|---|
+| #521 actual browser inference and GPU checks with pass/skip reporting | Done (issue closed) | #537. Remaining gaps documented in `tests/browser/README.md`: Firefox/WebKit, physical GPU, GPU prefill, more quantizations |
+| Verify fresh install, load, first output, cancel, second request, reset/dispose, **cached offline reload** | Partial | All steps except offline reload are in CI. Cache tests block only the model download; **WASM and tokenizer still load online**. Fully offline startup is untested |
+| Cold/cached load, TTFT, decode throughput, peak memory | Partial | Load/TTFT/tok/s for tiny models in CI artifacts. Qwen3 manual numbers in QWEN3.md. **Peak memory not measured** (only WASM heap capacity) |
+| Replace placeholders in `benchmarks/baseline.json`; establish variance | Open | File still states its numbers are placeholders |
+| Correctness and task quality as release gates | Partial | Correctness fixtures gate CI. Task-quality gates depend on #531 |
+
+### 4. Prove usefulness with one application
+
+| Box | Status | Evidence |
+|---|---|---|
+| #531 private text assistant with scored evaluation set | Open | Issue open. Separate work in progress. The decision demo (#541–#543) is related but is not #531 |
+| Record task quality, latency, failures, acceptance/retry | Open | Depends on #531. #541–#543 recorded routing accuracy and latency for decisions only |
+
+### 5. Align loading behavior and support documentation
+
+| Box | Status | Evidence |
+|---|---|---|
+| #523 compatibility inspection, memory preflight, resilient loading, cache integrity | Done | #547: `Flare.inspectModel`, the `preflight`/`contextLength`/`manifest`/`evict` options, and `ModelManager` (resumable, SHA-256 verified, atomic OPFS cache) |
+| Fetch/cache in workers; document actual loading and the incremental API | Partial | Worker access done (#535, `FlareProgressiveLoader` uses `js_sys::global`). Docs now state that the full GGUF is buffered before parsing (flare-web/README.md, README). **No API supports incremental loading into the engine** |
+| #522 tested model/quant/backend/browser matrix and executable setup | Done on this branch, pending merge | README support matrix and build-from-source quick start. The quick start uses `npm pack`, because the published 0.2.21 package lacks the SDK (#447) |
+| Account for #529 before advertising browser Q4_0 | Done | Preflight refuses browser Q4_0 before downloading (#547), and the README matrix marks it **Unsupported**. The underlying fix is still open in #529 (external author) |
+
+### Release acceptance (summary)
+
+Still needed before #532 can close:
+
+1. An npm release containing the SDK (#447). Today a new consumer cannot
+   install it from npm.
+2. Fully offline reload, with WASM, tokenizer and model all served from cache.
+3. Reproducible measurements on named hardware: replace `baseline.json`, add
+   peak memory, and measure physical-GPU WebGPU.
+4. #531 text assistant with task-quality results.
+5. A decision on #529: fix it, or keep refusing Q4_0 at preflight.
