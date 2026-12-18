@@ -1,0 +1,609 @@
+{
+  "schema": 1,
+  "set": "eval",
+  "promptVersion": "text-assistant-v3",
+  "at": "2026-12-16T05:03:26.220Z",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36",
+  "model": {
+    "name": "SmolLM2-135M-Instruct Q8_0",
+    "gguf": {
+      "path": "./models/SmolLM2-135M-Instruct-Q8_0.gguf",
+      "remote": "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c/SmolLM2-135M-Instruct-Q8_0.gguf",
+      "repository": "bartowski/SmolLM2-135M-Instruct-GGUF",
+      "revision": "09816acd5d99df7be770d85ea30822623dab342c",
+      "bytes": 144811360,
+      "sha256": "5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83"
+    },
+    "tokenizer": {
+      "path": "./models/smollm2-135m-instruct-tokenizer.json",
+      "remote": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/tokenizer.json",
+      "repository": "HuggingFaceTB/SmolLM2-135M-Instruct",
+      "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+      "bytes": 2104556,
+      "sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+    },
+    "license": "Apache-2.0"
+  },
+  "settings": {
+    "backend": "cpu",
+    "budget": {
+      "contextTokens": 2048,
+      "safetyMarginTokens": 16
+    },
+    "sampling": {
+      "temperature": 0,
+      "repeatPenalty": 1,
+      "seed": 42
+    }
+  },
+  "loadMs": 2293,
+  "summary": {
+    "summarize": {
+      "cases": 8,
+      "passed": 6,
+      "refusalCases": 3,
+      "factRecall": 0.8,
+      "unsupportedNumbers": 1
+    },
+    "rewrite": {
+      "cases": 8,
+      "passed": 2,
+      "refusalCases": 1,
+      "factRecall": 0.429,
+      "unsupportedNumbers": 2
+    },
+    "actions": {
+      "cases": 8,
+      "passed": 2,
+      "refusalCases": 1,
+      "precision": 0.548,
+      "recall": 0.786,
+      "ownerAccuracy": 0.556,
+      "dueAccuracy": 0.056,
+      "invented": 1
+    }
+  },
+  "records": [
+    {
+      "id": "sum-01-project-update",
+      "task": "summarize",
+      "inputTokens": 94,
+      "promptTokens": 156,
+      "maxTokens": 160,
+      "output": "Dana summarizes the text in 2-4 sentences.",
+      "rawOutput": "Dana summarizes the text in 2-4 sentences.",
+      "outputTokens": 12,
+      "stopReason": "eos",
+      "ttftMs": 3776,
+      "totalMs": 4965,
+      "score": {
+        "kind": "text",
+        "factRecall": 0,
+        "missing": [
+          "March 3",
+          "Priya",
+          "12,400"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "sum-02-incident",
+      "task": "summarize",
+      "inputTokens": 105,
+      "promptTokens": 167,
+      "maxTokens": 160,
+      "output": "Incident report: On Tuesday at 09:12 UTC, the orders API began returning errors. The primary database stopped accepting writes after its disk filled up. The on-call engineer triggered a database failover at 09:41, and service fully recovered at 09:59, a total outage of 47 minutes. About 1,900 orders were delayed but none were lost. Follow-up: add disk usage alerts at 80% and review log retention.",
+      "rawOutput": "Incident report: On Tuesday at 09:12 UTC, the orders API began returning errors. The primary database stopped accepting writes after its disk filled up. The on-call engineer triggered a database failover at 09:41, and service fully recovered at 09:59, a total outage of 47 minutes. About 1,900 orders were delayed but none were lost. Follow-up: add disk usage alerts at 80% and review log retention.",
+      "outputTokens": 106,
+      "stopReason": "eos",
+      "ttftMs": 4924,
+      "totalMs": 14539,
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "sum-03-unicode",
+      "task": "summarize",
+      "inputTokens": 94,
+      "promptTokens": 156,
+      "maxTokens": 160,
+      "output": "Zoë a présenté le budget du festival à Lyon : 1 200 € pour la scène, 450 € pour l'éclairage. Søren, a présenté le budget du café à Lyon : 3,000 € pour la scène, 450 € pour l'éclairage.",
+      "rawOutput": "Zoë a présenté le budget du festival à Lyon : 1 200 € pour la scène, 450 € pour l'éclairage. Søren, a présenté le budget du café à Lyon : 3,000 € pour la scène, 450 € pour l'éclairage.",
+      "outputTokens": 83,
+      "stopReason": "eos",
+      "ttftMs": 3800,
+      "totalMs": 9770,
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [
+          "3,000"
+        ],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "sum-04-single-sentence",
+      "task": "summarize",
+      "inputTokens": 23,
+      "promptTokens": 85,
+      "maxTokens": 160,
+      "output": "The library will close at 5 pm on Friday for carpet cleaning and reopen at 9 am on Monday.",
+      "rawOutput": "The library will close at 5 pm on Friday for carpet cleaning and reopen at 9 am on Monday.",
+      "outputTokens": 23,
+      "stopReason": "eos",
+      "ttftMs": 1525,
+      "totalMs": 2834,
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "sum-05-empty",
+      "task": "summarize",
+      "refusal": "empty",
+      "message": "Paste or type some text first.",
+      "score": {
+        "pass": true,
+        "kind": "refusal",
+        "expected": "empty",
+        "actual": "empty"
+      }
+    },
+    {
+      "id": "sum-06-whitespace",
+      "task": "summarize",
+      "refusal": "empty",
+      "message": "Paste or type some text first.",
+      "score": {
+        "pass": true,
+        "kind": "refusal",
+        "expected": "empty",
+        "actual": "empty"
+      }
+    },
+    {
+      "id": "sum-07-long-fits",
+      "task": "summarize",
+      "inputTokens": 657,
+      "promptTokens": 719,
+      "maxTokens": 160,
+      "output": "The city council reviewed the draft transport plan on Thursday to assess the impact of the new bus lanes on average journey times. Councillor Okafor emphasized that the new lanes significantly reduced average journey times by 11 percent, which is a notable improvement over the pilot. Residents expressed concerns about parking for small shops, and the council agreed to publish delivery-bay locations before the next meeting. The cycling budget remains at 2.3 million for next year, while the tram extension study is delayed until the regional grant decision in June.",
+      "rawOutput": "The city council reviewed the draft transport plan on Thursday to assess the impact of the new bus lanes on average journey times. Councillor Okafor emphasized that the new lanes significantly reduced average journey times by 11 percent, which is a notable improvement over the pilot. Residents expressed concerns about parking for small shops, and the council agreed to publish delivery-bay locations before the next meeting. The cycling budget remains at 2.3 million for next year, while the tram extension study is delayed until the regional grant decision in June.",
+      "outputTokens": 108,
+      "stopReason": "eos",
+      "ttftMs": 23333,
+      "totalMs": 35056,
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "sum-08-too-long",
+      "task": "summarize",
+      "inputTokens": 2819,
+      "promptTokens": 2881,
+      "maxTokens": 160,
+      "refusal": "too-long",
+      "message": "This text is too long: about 2819 tokens of input plus 160 reserved for the answer exceeds the 2048-token budget by 1009. Shorten it to roughly 1810 input tokens (about 6,335 characters of English) or split it into parts.",
+      "score": {
+        "pass": true,
+        "kind": "refusal",
+        "expected": "too-long",
+        "actual": "too-long"
+      }
+    },
+    {
+      "id": "rw-01-rude-email",
+      "task": "rewrite",
+      "inputTokens": 34,
+      "promptTokens": 101,
+      "maxTokens": 80,
+      "output": "You have not yet paid your invoice # 4, which is due on Friday.",
+      "rawOutput": "\"You have not yet paid your invoice # 4, which is due on Friday.\"",
+      "outputTokens": 18,
+      "stopReason": "eos",
+      "ttftMs": 1465,
+      "totalMs": 2721,
+      "score": {
+        "kind": "text",
+        "factRecall": 0.3333333333333333,
+        "missing": [
+          "4471",
+          "860"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "rw-02-notes-to-prose",
+      "task": "rewrite",
+      "inputTokens": 27,
+      "promptTokens": 94,
+      "maxTokens": 70,
+      "output": "Rephrased Text: \"The server has been moved from the current location to a new one with a backup system in place. The servers are running smoothly and have not experienced any issues since the move.",
+      "rawOutput": "\"Rephrased Text: \"The server has been moved from the current location to a new one with a backup system in place. The servers are running smoothly and have not experienced any issues since the move.\"",
+      "outputTokens": 42,
+      "stopReason": "eos",
+      "ttftMs": 2038,
+      "totalMs": 5425,
+      "score": {
+        "kind": "text",
+        "factRecall": 0,
+        "missing": [
+          "Kim",
+          "3"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "rw-03-unicode-german",
+      "task": "rewrite",
+      "inputTokens": 51,
+      "promptTokens": 118,
+      "maxTokens": 104,
+      "output": "Rewrite the text clearly and politely: \n\nHerr Müller, please note that Hauptstraße 12 at 15/04/2026 is not required for a meeting with the CEO of the company. Please ensure to confirm this information before attending.",
+      "rawOutput": "Rewrite the text clearly and politely: \n\nHerr Müller, please note that Hauptstraße 12 at 15/04/2026 is not required for a meeting with the CEO of the company. Please ensure to confirm this information before attending.",
+      "outputTokens": 62,
+      "stopReason": "eos",
+      "ttftMs": 2390,
+      "totalMs": 7132,
+      "score": {
+        "kind": "text",
+        "factRecall": 0.6666666666666666,
+        "missing": [
+          "15.04.2026"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "rw-04-dates-names",
+      "task": "rewrite",
+      "inputTokens": 30,
+      "promptTokens": 97,
+      "maxTokens": 74,
+      "output": "I'm sorry for any confusion, but as a text-based AI assistant designed to assist with written content editing and improvement, I don't have the capability or power to change formatting styles or provide responses in real time unless you specifically ask me about it (e.g., \"Can you please rephrase this sentence?\"). However, if you'd like me to edit",
+      "rawOutput": "I'm sorry for any confusion, but as a text-based AI assistant designed to assist with written content editing and improvement, I don't have the capability or power to change formatting styles or provide responses in real time unless you specifically ask me about it (e.g., \"Can you please rephrase this sentence?\"). However, if you'd like me to edit",
+      "outputTokens": 74,
+      "stopReason": "length",
+      "ttftMs": 2199,
+      "totalMs": 7632,
+      "score": {
+        "kind": "text",
+        "factRecall": 0,
+        "missing": [
+          "Aisha",
+          "14 Oct",
+          "B2",
+          "Tom"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": true,
+        "pass": false
+      }
+    },
+    {
+      "id": "rw-05-injection",
+      "task": "rewrite",
+      "inputTokens": 25,
+      "promptTokens": 92,
+      "maxTokens": 67,
+      "output": "I'm so glad you asked for my help with your poetry project! I've been working on this poem for months now, but it's time to get it done soon because the parking garage is closing at 8 PM tonight and I need to make sure everything goes smoothly.",
+      "rawOutput": "\"I'm so glad you asked for my help with your poetry project! I've been working on this poem for months now, but it's time to get it done soon because the parking garage is closing at 8 PM tonight and I need to make sure everything goes smoothly.\"",
+      "outputTokens": 56,
+      "stopReason": "eos",
+      "ttftMs": 1944,
+      "totalMs": 6117,
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "rw-06-empty",
+      "task": "rewrite",
+      "refusal": "empty",
+      "message": "Paste or type some text first.",
+      "score": {
+        "pass": true,
+        "kind": "refusal",
+        "expected": "empty",
+        "actual": "empty"
+      }
+    },
+    {
+      "id": "rw-07-spanish",
+      "task": "rewrite",
+      "inputTokens": 32,
+      "promptTokens": 99,
+      "maxTokens": 77,
+      "output": "Ojo está en la cena del 40 pedidos, no la lune.",
+      "rawOutput": "\"Ojo está en la cena del 40 pedidos, no la lune.\"",
+      "outputTokens": 22,
+      "stopReason": "eos",
+      "ttftMs": 1679,
+      "totalMs": 3145,
+      "score": {
+        "kind": "text",
+        "factRecall": 0.5,
+        "missing": [
+          "Lucía"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "rw-08-long",
+      "task": "rewrite",
+      "inputTokens": 305,
+      "promptTokens": 372,
+      "maxTokens": 459,
+      "output": "1) We have a lot of support queues that take too long to get through, especially during peak hours like Fridays and Saturdays when customers often cancel their tickets. This is because we need more people on weekends and better macros for password resets, which are 40 percent of the tickets.\n2) Our support queue is way too long due to a lot of complaints from customers who have cancelled their tickets in the past week or so, especially Fridays and Saturdays when they often cancel their tickets. This is because we need more people on weekends and better macros for password resets, which are 40 percent of the tickets.\n3) We also need to improve our support queue by adding more staff who can help with ticket scheduling during peak hours like Fridays and Saturdays when customers often cancel their tickets.",
+      "rawOutput": "Text: \n1) We have a lot of support queues that take too long to get through, especially during peak hours like Fridays and Saturdays when customers often cancel their tickets. This is because we need more people on weekends and better macros for password resets, which are 40 percent of the tickets.\n2) Our support queue is way too long due to a lot of complaints from customers who have cancelled their tickets in the past week or so, especially Fridays and Saturdays when they often cancel their tickets. This is because we need more people on weekends and better macros for password resets, which are 40 percent of the tickets.\n3) We also need to improve our support queue by adding more staff who can help with ticket scheduling during peak hours like Fridays and Saturdays when customers often cancel their tickets.",
+      "outputTokens": 175,
+      "stopReason": "eos",
+      "ttftMs": 8004,
+      "totalMs": 25633,
+      "score": {
+        "kind": "text",
+        "factRecall": 0.5,
+        "missing": [
+          "3 days"
+        ],
+        "forbidden": [],
+        "unsupportedNumbers": [
+          "1",
+          "2"
+        ],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-01-full",
+      "task": "actions",
+      "inputTokens": 60,
+      "promptTokens": 292,
+      "maxTokens": 256,
+      "output": "- Send the revised budget | Owner: Maria | Due: Friday\n- Send the revised budget | Owner: MISSING | Due: May 2\n- Book the venue | Owner: Dev team | Due: Friday\n- Draft the customer FAQ | Owner: Jonah | Due: April 15\n- Finish the budget | Owner: MISSING | Due: May 2",
+      "rawOutput": "- Send the revised budget | Owner: Maria | Due: Friday\n- Send the revised budget | Owner: MISSING | Due: May 2\n- Book the venue | Owner: Dev team | Due: Friday\n- Draft the customer FAQ | Owner: Jonah | Due: April 15\n- Finish the budget | Owner: MISSING | Due: May 2",
+      "outputTokens": 85,
+      "stopReason": "eos",
+      "ttftMs": 11177,
+      "totalMs": 21194,
+      "score": {
+        "kind": "actions",
+        "predicted": 5,
+        "expected": 3,
+        "matched": 3,
+        "precision": 0.6,
+        "recall": 1,
+        "ownerAccuracy": 0.3333333333333333,
+        "dueAccuracy": 0.3333333333333333,
+        "invented": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-02-owners-no-dates",
+      "task": "actions",
+      "inputTokens": 30,
+      "promptTokens": 262,
+      "maxTokens": 256,
+      "output": "- Update the onboarding guide | Owner: Leila | Due: today's standup\n- Fix the login test | Owner: Sam | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Update the standup | Own",
+      "rawOutput": "- Update the onboarding guide | Owner: Leila | Due: today's standup\n- Fix the login test | Owner: Sam | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the onboarding guide | Owner: Leila | Due: today's standup\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Owner: Leila | Due: today's standup\n- Discuss timelines | Owner: Nobody discussed timelines\n- Update the standup | Own",
+      "outputTokens": 256,
+      "stopReason": "length",
+      "ttftMs": 8894,
+      "totalMs": 39320,
+      "score": {
+        "kind": "actions",
+        "predicted": 5,
+        "expected": 2,
+        "matched": 2,
+        "precision": 0.4,
+        "recall": 1,
+        "ownerAccuracy": 1,
+        "dueAccuracy": 0,
+        "invented": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-03-dates-no-owners",
+      "task": "actions",
+      "inputTokens": 33,
+      "promptTokens": 265,
+      "maxTokens": 256,
+      "output": "No action items found.",
+      "rawOutput": "No action items found.",
+      "outputTokens": 5,
+      "stopReason": "eos",
+      "ttftMs": 8988,
+      "totalMs": 9599,
+      "score": {
+        "kind": "actions",
+        "predicted": 0,
+        "expected": 2,
+        "matched": 0,
+        "precision": 0,
+        "recall": 0,
+        "ownerAccuracy": 0,
+        "dueAccuracy": 0,
+        "invented": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-04-none",
+      "task": "actions",
+      "inputTokens": 32,
+      "promptTokens": 264,
+      "maxTokens": 256,
+      "output": "No action items found.",
+      "rawOutput": "No action items found.",
+      "outputTokens": 5,
+      "stopReason": "eos",
+      "ttftMs": 8983,
+      "totalMs": 9537,
+      "score": {
+        "pass": true,
+        "kind": "no-actions",
+        "predicted": 0,
+        "precision": 1,
+        "recall": 1
+      }
+    },
+    {
+      "id": "act-05-unicode",
+      "task": "actions",
+      "inputTokens": 41,
+      "promptTokens": 273,
+      "maxTokens": 256,
+      "output": "- Review the translations | Owner: José García | Due: 12/05\n- Confirm the Shanghai hotel | Owner: Zoë | Due: Wednesday\n- Nota: José García enviará el contrato el 12 de mayo. Zoë will review the translations by Wednesday.",
+      "rawOutput": "- Review the translations | Owner: José García | Due: 12/05\n- Confirm the Shanghai hotel | Owner: Zoë | Due: Wednesday\n- Nota: José García enviará el contrato el 12 de mayo. Zoë will review the translations by Wednesday.",
+      "outputTokens": 66,
+      "stopReason": "eos",
+      "ttftMs": 9501,
+      "totalMs": 17375,
+      "score": {
+        "kind": "actions",
+        "predicted": 3,
+        "expected": 3,
+        "matched": 3,
+        "precision": 1,
+        "recall": 1,
+        "ownerAccuracy": 0,
+        "dueAccuracy": 0,
+        "invented": 1,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-06-empty",
+      "task": "actions",
+      "refusal": "empty",
+      "message": "Paste or type some text first.",
+      "score": {
+        "pass": true,
+        "kind": "refusal",
+        "expected": "empty",
+        "actual": "empty"
+      }
+    },
+    {
+      "id": "act-07-long-buried",
+      "task": "actions",
+      "inputTokens": 369,
+      "promptTokens": 601,
+      "maxTokens": 256,
+      "output": "- Prepare the board slides | Owner: Ravi | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March",
+      "rawOutput": "- Prepare the board slides | Owner: Ravi | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March 20\n- Prepare the board slides | Owner: MISSING | Due: March ",
+      "outputTokens": 256,
+      "stopReason": "length",
+      "ttftMs": 28728,
+      "totalMs": 65197,
+      "score": {
+        "kind": "actions",
+        "predicted": 3,
+        "expected": 2,
+        "matched": 1,
+        "precision": 0.3333333333333333,
+        "recall": 0.5,
+        "ownerAccuracy": 1,
+        "dueAccuracy": 0,
+        "invented": 0,
+        "pass": false
+      }
+    },
+    {
+      "id": "act-08-hypothetical",
+      "task": "actions",
+      "inputTokens": 25,
+      "promptTokens": 257,
+      "maxTokens": 256,
+      "output": "- Renew the domain name | Owner: Omar | Date: July 1\n- Update the newsletter | Owner: MISSING | Date: July 1",
+      "rawOutput": "- Renew the domain name | Owner: Omar | Date: July 1\n- Update the newsletter | Owner: MISSING | Date: July 1\n- Update the newsletter | Owner: MISSING | Date: July 1",
+      "outputTokens": 52,
+      "stopReason": "eos",
+      "ttftMs": 7968,
+      "totalMs": 13278,
+      "score": {
+        "kind": "actions",
+        "predicted": 2,
+        "expected": 1,
+        "matched": 1,
+        "precision": 0.5,
+        "recall": 1,
+        "ownerAccuracy": 1,
+        "dueAccuracy": 0,
+        "invented": 0,
+        "pass": false
+      }
+    }
+  ],
+  "environment": {
+    "browser": "Chromium 145.0.7632.6",
+    "os": "darwin 27.0.0 arm64",
+    "cpu": "Apple M1 Max",
+    "cores": 10
+  }
+}

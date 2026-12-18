@@ -1,0 +1,15 @@
+{
+  "name": "flare-text-assistant-example",
+  "private": true,
+  "type": "module",
+  "description": "Private in-browser text assistant (summarize, rewrite, extract action items) on the Flare worker SDK",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "setup": "node scripts/install-local-sdk.mjs",
+    "fetch-model": "node scripts/fetch-model.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "node --test evals/tasks.test.mjs",
+    "score": "node evals/score.mjs"
+  },
+  "engines": { "node": ">=18" }
+}

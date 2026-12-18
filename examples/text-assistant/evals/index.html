@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-gfhzF5U9yCnKd/oIw9adV+PfH1yQ6ypRbxWEJe1Qymg='; worker-src 'self'; connect-src 'self'; style-src 'self'; base-uri 'none'">
+  <title>Text assistant evaluation runner</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../styles.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "@sauravpanda/flare": "../node_modules/@sauravpanda/flare/dist/index.js",
+      "@sauravpanda/flare/wasm": "../node_modules/@sauravpanda/flare/pkg/flare_web.js"
+    }
+  }
+  </script>
+  <script type="module" src="./runner.js"></script>
+</head>
+<body>
+  <main>
+    <section class="panel">
+      <h1>Text assistant evaluation runner</h1>
+      <p class="muted">Runs evals/cases.jsonl locally with the app's prompts and settings. Add <code>?backend=webgpu</code> to test WebGPU.
+        Results stay in this page until you download them.</p>
+      <div class="row"><button id="run" type="button">Run all cases</button>
+        <button id="download" type="button" class="secondary" disabled>Download results JSON</button></div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+</body>
+</html>

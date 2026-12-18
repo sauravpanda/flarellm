@@ -1,0 +1,4 @@
+participant,session_date,browser_device,task,attempt,accepted_yes_no,retries_before_accept,time_to_accept_s,stopped_early_yes_no,error_seen,notes_about_experience_no_pasted_text
+P01,,,summarize,1,,,,,,
+P01,,,rewrite,1,,,,,,
+P01,,,actions,1,,,,,,
