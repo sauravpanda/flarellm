@@ -69,7 +69,8 @@ action-item guard.
   header set `connect-src 'self'`. The app makes only GET requests; prompts and outputs
   are never sent. Verified below.
 - **Offline.** `sw.js` caches the app shell, SDK, WASM and tokenizer. The SDK's own
-  `cache: true` keeps the GGUF in Cache Storage (`flare-models-v1`), so the service
+  `cache: true` keeps the GGUF in OPFS, verified against the pinned size and SHA-256
+  (`manifest`), so the service
   worker passes `.gguf` requests through instead of storing 145 MB twice. After one
   successful load, the page reloads and generates with the network off.
 - **Trial log.** After each result, **Accept** / **Reject** records task, decision, retry
@@ -112,7 +113,7 @@ during runs 2–3, so the table gives run 1, with the three-run range in bracket
 | Measurement | Run 1 | Range (3 runs) |
 |---|---|---|
 | Cold load: fresh profile, 144.8 MB from localhost, parse | 2.68 s | 2.68–3.96 s |
-| Cached load: page reload, model from Cache Storage | 1.44 s | 1.44–2.53 s |
+| Cached load: page reload, model from Cache Storage (pre-#547 SDK) | 1.44 s | 1.44–2.53 s |
 | Offline reload: service worker app + cached model | 1.79 s | 1.77–2.39 s |
 | Reload after Stop (fresh worker, from cache) | 1.57 s | 1.57–3.03 s |
 | Summarize, 156 prompt tokens: TTFT / completion (12 tokens) | 1.21 s / 1.53 s | 1.19–3.60 s / 1.51–4.41 s |
@@ -122,6 +123,14 @@ during runs 2–3, so the table gives run 1, with the three-run range in bracket
 | Decode rate (quiet run) | 32–38 tok/s | 10–38 tok/s |
 | Stop → settled | 22 ms | 21–25 ms |
 | Failures | none | none |
+
+**After the SDK moved its model cache to OPFS (#547).** Rerun on the current SDK,
+with the size/SHA-256 manifest and `contextLength: 2048`, at load average ~100
+([`measurements-cpu-sdk-opfs.json`](evals/results/measurements-cpu-sdk-opfs.json)):
+cold load 3.65 s (it now preflights the header and hashes the download), cached
+load **0.31 s**, offline reload 0.32 s, reload after Stop 0.31 s. Generation times
+and outputs were unchanged (summarize 1.23/1.56 s, rewrite 0.75/1.22 s, action items
+2.77/5.45 s, long 9.92/14.4 s), and every behaviour check below passed again.
 
 Prefill dominates: about 270 tokens/s, so TTFT grows linearly with input. That is
 why the budget is 2,048 tokens rather than 8,192. WebGPU was not measured for this
@@ -137,7 +146,7 @@ load (load average above 150) and are not performance data.
 | Stop mid-stream | `ABORTED` within 21–25 ms, partial output kept |
 | Retry after Stop | Model reloaded from cache (1.6 s), full answer generated |
 | Copy | Clipboard equals the output |
-| Cached reload | Model from Cache Storage; page controlled by the service worker |
+| Cached reload | Model from the SDK cache; page controlled by the service worker |
 | Offline reload + generation | `context.setOffline(true)`, reload, load model, extract action items: works |
 | Network | 0 non-GET requests, 0 request bodies, 0 other-origin requests, no URL containing input text, in each of the three measurement runs (88–91 requests each). Every request was one of 14 static paths (app files, SDK, WASM, model, tokenizer, `sw.js`). The eval run added only the eval page's own files |
 | UI responsiveness | Max frame gap 9–17 ms in every generation; 17–150 ms during model loads (WASM compile and model parse handoff) |
@@ -190,9 +199,9 @@ baseline.
    reparses the model from cache (1.6–3.0 s for 145 MB, more for larger models). A
    cooperative stop between decode steps would avoid it.
 4. **Only the model is cached.** `cache: true` stores the GGUF, but not the tokenizer or
-   WASM, so offline use needs an app service worker. There is no checksum check of
-   cached bytes (tracked by #523), and no way to evict or query the cache short of
-   opening `flare-models-v1` by name.
+   WASM, so offline use needs an app service worker. (Since #547 the model download is
+   checked against a size/SHA-256 `manifest`, and `ModelManager.has()` can query the
+   cache; the app uses both.)
 5. **Progress has no phase.** `onProgress` reports bytes, but a cached load and a
    download look the same, and parse/GPU init after 100% shows nothing. The app checks
    the cache itself to tell them apart.

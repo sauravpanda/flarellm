@@ -1,10 +1,13 @@
-import { Flare } from '@sauravpanda/flare';
+import { Flare, ModelManager } from '@sauravpanda/flare';
 import initWasm, { FlareTokenizer } from '@sauravpanda/flare/wasm';
 import { MODEL, BUDGET, SAMPLING, DEFAULT_BACKEND } from './config.js';
 import { TASKS, buildMessages, checkBudget, checkActionItems, formatActionItems, cleanOutput, samplingFor } from './tasks.js';
 
-// The SDK's model cache (Cache Storage, written by its worker when cache: true).
-const MODEL_CACHE = 'flare-models-v1';
+// The SDK caches models in OPFS (ModelManager) and falls back to this Cache
+// Storage bucket when OPFS is unavailable.
+const LEGACY_MODEL_CACHE = 'flare-models-v1';
+// Expected size and SHA-256: the SDK verifies the download before caching it.
+const manifest = { size: MODEL.gguf.bytes, sha256: MODEL.gguf.sha256 };
 const TRIAL_KEY = 'text-assistant-trials-v1';
 
 const $ = id => document.getElementById(id);
@@ -57,7 +60,11 @@ function showError(message) { els.error.hidden = !message; els.error.textContent
 function explain(error) {
   const code = error?.code;
   const message = String(error?.message || error);
-  if (code === 'ABORTED') return 'Stopped.';
+  const reason = error?.reason;
+  if (code === 'ABORTED' || reason === 'ABORTED') return 'Stopped.';
+  if (reason === 'CHECKSUM' || reason === 'SIZE_MISMATCH') return `The downloaded model does not match the pinned file (${message}). It was not cached. Run "npm run fetch-model" to re-download and verify it, then reload.`;
+  if (reason === 'QUOTA' || reason === 'STORAGE_UNAVAILABLE') return `The browser has no room to store the model (${message}). Free some site storage or leave private browsing, then try again.`;
+  if (reason === 'UNSUPPORTED_MODEL' || reason === 'MALFORMED_GGUF' || reason === 'HEADER_TOO_LARGE') return `The model file was rejected before download (${message}). Check that models/ holds the pinned file from "npm run fetch-model".`;
   if (!navigator.onLine && !state.loaded) {
     return 'You are offline and the model is not cached yet. Connect once and load the model; after that the app works offline.';
   }
@@ -86,13 +93,16 @@ function setBusy(busy) {
 
 // ---------- model ----------
 async function isModelCached() {
-  try { return Boolean(await (await caches.open(MODEL_CACHE)).match(modelUrl)); } catch { return false; }
+  try { if (await new ModelManager().has(modelUrl, manifest)) return true; } catch { /* OPFS unavailable */ }
+  try { return Boolean(await (await caches.open(LEGACY_MODEL_CACHE)).match(modelUrl)); } catch { return false; }
 }
 
 async function ensureEngine() {
   if (state.flare) return state.flare;
   state.flare = await Flare.init({
-    backend, tokenizerUrl, cache: true,
+    backend, tokenizerUrl, cache: true, manifest,
+    // Size the KV cache for the app's budget instead of the model's 8,192 tokens.
+    contextLength: BUDGET.contextTokens,
     onProgress: (loaded, total) => {
       els.progressWrap.hidden = false;
       const expected = total || MODEL.gguf.bytes;

@@ -1,8 +1,8 @@
 // Offline cache for the application shell, SDK, WASM and tokenizer.
-// The ~145 MB GGUF is NOT stored here: the SDK caches it itself (Cache Storage
-// "flare-models-v1", written by its worker after a successful parse), so the
-// service worker passes model requests straight through instead of duplicating them.
-const VERSION = 'text-assistant-v1';
+// The ~145 MB GGUF is NOT stored here: the SDK caches it itself (OPFS, verified
+// against the pinned size and SHA-256), so the service worker passes model
+// requests straight through instead of duplicating them.
+const VERSION = 'text-assistant-v2';
 const SHELL = [
   './',
   './index.html',
@@ -13,6 +13,9 @@ const SHELL = [
   './node_modules/@sauravpanda/flare/dist/index.js',
   './node_modules/@sauravpanda/flare/dist/worker.js',
   './node_modules/@sauravpanda/flare/dist/protocol.js',
+  './node_modules/@sauravpanda/flare/dist/errors.js',
+  './node_modules/@sauravpanda/flare/dist/models.js',
+  './node_modules/@sauravpanda/flare/dist/sha256.js',
   './node_modules/@sauravpanda/flare/pkg/flare_web.js',
   './node_modules/@sauravpanda/flare/pkg/flare_web_bg.wasm',
   './models/smollm2-135m-instruct-tokenizer.json',
