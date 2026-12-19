@@ -111,6 +111,31 @@ try {
     await page.screenshot({ path: resolve(output, 'routing-demo.png'), fullPage: true });
     await page.locator('#dispose').click();
   }
+  // Fully offline start (#532): warm the SDK caches online, then stop the
+  // server and take the browser offline. The page and SDK modules come from
+  // an app-shell service worker; WASM, tokenizer and model must come from
+  // the SDK's own OPFS cache.
+  await page.goto(`${url}/offline.html`);
+  await page.waitForFunction(() => typeof window.prepareOffline === 'function');
+  report.offlineWarmup = await page.evaluate(() => window.prepareOffline());
+  assert(report.offlineWarmup.controlled, 'Offline page is not controlled by its service worker');
+  assert(!report.offlineWarmup.wasmInShell, 'The app shell must not hold the WASM for this check');
+  const exited = new Promise(resolve => server.once('exit', resolve));
+  server.kill();
+  await exited;
+  await context.setOffline(true);
+  const network = [];
+  context.on('requestfinished', async request => {
+    const response = await request.response().catch(() => null);
+    if (!response?.fromServiceWorker()) network.push(request.url());
+  });
+  await page.reload();
+  await page.waitForFunction(() => typeof window.runOffline === 'function');
+  report.offline = await page.evaluate(() => window.runOffline());
+  report.offline.networkRequests = network;
+  assert(report.offline.passed, JSON.stringify(report.offline.error));
+  assert.equal(report.offline.online, false, 'Browser context is not offline');
+  assert.deepEqual(network, [], 'Requests reached the network while offline');
   if (!gpu) {
     const adapter = await page.evaluate(async () => Boolean(await navigator.gpu?.requestAdapter()));
     assert.equal(adapter, false, 'CPU fallback job unexpectedly has a GPU adapter');

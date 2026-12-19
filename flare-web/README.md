@@ -8,11 +8,12 @@ import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
   backend: 'cpu', // or 'webgpu' to request async GPU decode
-  cache: true,   // opt in to browser Cache Storage
-  onProgress: (loaded, total) => console.log(loaded, total),
+  cache: true,   // keep WASM, tokenizer and model in OPFS (see "Offline start")
+  onProgress: (loaded, total, { asset, source }) => console.log(asset, source, loaded, total),
   // tokenizerUrl: '/models/tokenizer.json', // optional original HF tokenizer
 });
-await flare.loadModel('/models/model.gguf');
+const { contextLength } = await flare.loadModel('/models/model.gguf');
+const promptTokens = await flare.countTokens({ message: 'Hello!', system: 'Answer briefly.' });
 const controller = new AbortController();
 const result = await flare.chat({
   message: 'Hello!',
@@ -25,7 +26,7 @@ const result = await flare.chat({
   signal: controller.signal,
   onToken: text => { document.querySelector('#output').textContent += text; },
 });
-console.log(result.text, result.tokenIds, result.stopReason);
+console.log(result.text, result.tokenIds, result.stopReason, result.timings);
 flare.dispose();
 ```
 
@@ -41,18 +42,31 @@ Empty text chunks are possible while a multi-byte character is buffered.
 ## Lifecycle and cancellation
 
 Downloads report incremental byte progress, but the complete GGUF is buffered
-before parsing. Cache Storage retains model bytes; tokenizer JSON is fetched
-on each load. This is not a complete offline asset cache.
+before parsing. `onProgress(loaded, total, { asset, source })` names the file
+(`'wasm'`, `'tokenizer'` or `'model'`) and whether the bytes came from the
+persistent cache (`source: 'cache'`, reported once and complete) or a network
+download (`'network'`, one event per chunk). `loadModel` resolves to
+`{ contextLength, loadMs, source }`.
 
 Only one operation can run at a time; a concurrent call rejects with
 `FlareError.code === 'BUSY'`. All worker responses carry a request ID. Progress
 callbacks are local to the instance. Download, parsing, prefill and decode all
-run in a module worker. CPU prefill is synchronous WASM, even through the async
-binding. `cancel()` or an AbortSignal **terminates that worker immediately**,
-rejects the active operation with `ABORTED`, and releases its WASM/GPU resources.
-The next generation creates a worker and reloads the last model URL (from cache
-when enabled). Cancellation discards partial output from the returned result;
-already delivered callback chunks remain with the application.
+run in a module worker.
+
+**Cancellation keeps the model loaded.** `cancel()` or an AbortSignal rejects the
+active operation with `ABORTED`. During generation the worker stops
+cooperatively: prefill runs in chunks of about 100 ms, decode one token at a time,
+and the worker yields to its message loop between them to read the cancel
+message. The model stays loaded, so the next request starts at once. `cancel()`
+returns a promise that resolves when the instance accepts a new request
+(`await flare.cancel(); await flare.generate(...)` works). If the worker does not
+stop within `cancelTimeoutMs` (default 2000 ms, e.g. inside one long WASM call),
+it is terminated as a fallback and the next request reloads the model (from
+cache when enabled). Cancelling `loadModel`, `init` or `inspectModel` terminates
+the worker at once, because there is no loaded state to keep. Calling `cancel()`
+while idle does nothing. Tokens produced after the cancel request are not
+delivered; chunks already delivered to `onToken` remain with the application.
+`flare.modelLoaded` reports whether a model is currently loaded.
 
 `loadModel(url, {signal})` supports cancellation. Use `Flare.init()` followed by
 `loadModel` when you need to cancel loading; `init({modelUrl})` is a convenience
@@ -60,8 +74,69 @@ for uncancellable initialization. URLs resolve relative to the consumer page.
 `dispose()` is idempotent, terminates outstanding work with `DISPOSED`, and
 permanently closes the instance. Worker crashes reject with `WORKER`, decoding
 message failures with `PROTOCOL`, and worker operation failures with `INIT`,
-`LOAD`, `GENERATE`, or `RESET`. Failed operations discard the worker, so retries
-can initialize cleanly. Callbacks that throw reject their operation too.
+`LOAD`, `GENERATE`, `COUNT` or `RESET`. Most failed operations discard the worker,
+so retries initialize cleanly. Errors raised before the engine runs keep it: invalid
+options (`reason: 'INVALID_OPTIONS'`), a prompt that does not fit
+(`reason: 'CONTEXT_OVERFLOW'`) and `countTokens` failures. Callbacks that throw
+reject their operation too.
+
+## Token counting, limits and timings
+
+`flare.contextLength` is the context window the engine allocated (prompt plus
+output tokens; `contextLength` in the config lowers it). `countTokens(input)`
+counts in the worker with the loaded model's tokenizer, so applications need no
+second tokenizer on the main thread:
+
+- `countTokens('raw text')` counts the text alone (no BOS, no template).
+- `countTokens({ prompt })`, `countTokens({ message, system })` and
+  `countTokens({ messages })` count exactly what `generate`/`chat` would send,
+  including the chat template and BOS. A request fits when this count plus
+  `maxTokens` is at most `contextLength`.
+
+Every `GenerationResult` has `timings` (milliseconds, measured in the worker):
+`loadMs` (a load this call had to do first, otherwise 0), `ttftMs` (request start
+to first token: tokenization, prefill and first sample), `prefillMs`,
+`prefillTokens`, `prefillTokensPerSecond`, `decodeMs` (first to last token),
+`decodeTokens`, `decodeTokensPerSecond` (tokens after the first per second of
+`decodeMs`) and `totalMs`.
+
+## Offline start
+
+With `cache: true` and OPFS (Chromium, Firefox, Safari 17+, in workers), the SDK
+stores the WASM binary and the tokenizer JSON next to the model: models in the
+OPFS directory `flare-models-v2` (see `ModelManager`), the WASM and tokenizer in
+`flare-assets-v1`. Every file is read cache-first:
+
+- The WASM is verified against the size and SHA-256 recorded when the SDK was
+  built (`pkg/flare_web_manifest.js`). A copy that does not match is discarded
+  and fetched again; a download that does not match fails with
+  `reason: 'CHECKSUM'`, because the binary must match the JS glue.
+- The tokenizer is hashed when downloaded and re-hashed on every read; pass
+  `tokenizerSha256` to pin it. The model is verified against `manifest` when
+  one is given.
+
+The SDK cannot cache the page or its own JavaScript modules; the application's
+service worker must. `Flare.assetUrls()` returns `{ modules, wasm }`, the URLs
+of the SDK modules to precache (the WASM URL is only needed when OPFS is
+unavailable):
+
+```js
+// In the page, after registering your service worker:
+const shell = ['./', './index.html', './app.js', ...Flare.assetUrls().modules];
+await (await caches.open('my-app-v1')).addAll(shell);
+// The service worker answers GET requests from that cache first.
+```
+
+After one online load, start with `Flare.init({ ..., cache: true, offline: true })`
+(or `offline: !navigator.onLine`). Offline mode never touches the network: a file
+that is not cached fails at once with `reason: 'OFFLINE'` instead of a network
+error. Without OPFS, `cache: true` falls back to Cache Storage for the model only;
+the WASM and tokenizer are then fetched normally, so a service worker must
+cache them too. Browser CI (`tests/browser/run.mjs`) checks the offline start:
+after one online load it stops the HTTP server and takes the browser context
+offline, then runs init → load → generate. The page and the SDK modules come
+from a service worker, and the WASM, tokenizer and model from the SDK cache. It
+asserts that no request reached the network.
 
 ## Packaging and browser requirements
 
@@ -88,6 +163,11 @@ retain legacy whole-chunk BPE. Encoding does not insert BOS/EOS automatically.
 See [tokenizer support and fixture provenance](../flare-core/tests/fixtures/tokenizer/README.md).
 The embedded GGUF tokenizer is unchanged. Known engine/model issues (#526 Q/K layout, #527 GPU attention,
 #529 Q4 loading) can affect real answers. This SDK does not repair those issues.
+
+The generated bindings contain no `eval`. Earlier builds imported `eval`
+because `FlareEngine.load` logged layer progress with `js_sys::eval`; it now uses
+`console.debug` through `web-sys`, so a CSP without `'unsafe-eval'` works (WASM
+still needs `'wasm-unsafe-eval'`).
 
 Serve the package directory to try `demo/`. `demo/advanced.html` retains the
 previous low-level experimental demo. Run `npm run test:sdk` after building.

@@ -36,7 +36,7 @@ $('load').onclick=async()=>{
   active(true);
   try {
     flare?.dispose(); flare=undefined;
-    flare=await Flare.init({backend:$('backend').value,tokenizerUrl:$('tokenizer').value || undefined,cache:true,onProgress:(n,total)=>{$('status').textContent=`Downloaded ${(n/1048576).toFixed(1)} MB${total ? ' / '+(total/1048576).toFixed(1)+' MB' : ''}`;}});
+    flare=await Flare.init({backend:$('backend').value,tokenizerUrl:$('tokenizer').value || undefined,cache:true,onProgress:(n,total,{asset,source})=>{if(asset!=='model')return;$('status').textContent=`${source==='cache'?'Read from cache':'Downloaded'} ${(n/1048576).toFixed(1)} MB${total ? ' / '+(total/1048576).toFixed(1)+' MB' : ''}`;}});
     $('dispose').disabled=false;
     await flare.loadModel($('model').value);
     $('status').textContent='Model ready.';

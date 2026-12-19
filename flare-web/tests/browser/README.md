@@ -15,8 +15,9 @@ async GPU decode. A running UI tick counter checks main-thread responsiveness.
 The model stays local. No automated model download or browser launch is involved.
 
 Coverage: failed initialization and load, download progress, actual inference
-chunks/result equality, cancellation after a decoded token, a follow-up request,
-reset, cancellation while a long prompt prefills, BUSY rejection, slow download
+chunks/result equality, cooperative cancellation after a decoded token, a follow-up
+request without a model reload, reset, cancellation while a long prompt prefills
+(also without a reload), BUSY rejection, slow download
 abort, reload, disposal, and Unicode bytes from the installed WASM binding.
 The fixture defaults to `/tokenizer.json`; pass a second argument
 `null` to `run('cpu', null)` for a supported embedded SentencePiece vocabulary.
@@ -107,13 +108,26 @@ first three generated tokens to the three bytes of `€`; actual WASM worker
 inference must stream two empty chunks then the complete character.
 
 Assertions cover worker init/load errors, download progress, actual CPU generation,
-stream/result equality, token-boundary Unicode, cancellation, automatic reload,
-reset, BUSY rejection, download abort, disposal, and 27 prompt + 5 generated tokens
-at the 32-token context boundary. The CPU CI job disables GPU and verifies no
-adapter exists. Cache coverage constructs a fresh worker with the model download
-returning HTTP 503. **WASM and tokenizer still load online**; fully offline app
-startup is not covered. Tiny-model cancellation does not certify cancellation
-during a long-running prefill; the original manual real-model check remains.
+stream/result equality, token-boundary Unicode, `countTokens`, `contextLength`,
+generation timings, progress sources (cache vs network), cooperative cancellation
+with no model reload afterwards, reset, BUSY rejection, download abort, disposal,
+and 27 prompt + 5 generated tokens at the 32-token context boundary. The CPU CI job
+disables GPU and verifies no adapter exists. Cache coverage constructs a fresh
+worker with the model download returning HTTP 503.
+
+**Offline start.** After the main run, `run.mjs` opens `offline.html`, which
+registers an app-shell service worker (`offline-sw.js`) and precaches only the
+page and `Flare.assetUrls().modules`. It then loads and generates once online so
+the SDK stores the WASM, tokenizer and model in OPFS. The driver then kills the
+HTTP server, calls `context.setOffline(true)` and reloads. `Flare.init({ offline:
+true })` → `loadModel` → `generate` must reproduce the pinned tokens, with every
+progress event from the cache. An uncached model must fail with reason `OFFLINE`,
+and no request may reach the network.
+
+The fixture's 32-token context is too short to exercise multi-chunk prefill
+cancellation in the browser. Chunked prefill is covered by native tests
+(`forward_prefill_chunk`, `prefill_step`) and the worker protocol tests; the
+manual real-model check (`consumer.mjs`) cancels a long prefill.
 
 These are synthetic regression expectations from Flare, **not an independent
 trusted generation reference**. `referenceImplementation` is explicitly null.
@@ -169,7 +183,7 @@ physical GPU performance gates. Gather repeated baselines on a stable physical
 runner before adding thresholds. No speed threshold is enforced.
 
 Remaining #521 work: independent generation reference fixtures, additional tokenizer
-configurations, GPU prefill/more quantization/context coverage, fully offline startup,
+configurations, GPU prefill/more quantization/context coverage,
 other browser/platform configurations, physical adapters and stable performance
 baselines. This change deliberately references rather than closes #521.
 

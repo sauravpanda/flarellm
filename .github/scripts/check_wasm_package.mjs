@@ -35,6 +35,9 @@ try {
   await cp(join(source, 'tests/browser/fixture.json'), join(consumer, 'fixture.json'));
   await cp(join(source, 'tests/browser/gpu-regression.mjs'), join(consumer, 'gpu-regression.mjs'));
   await cp(join(source, 'tests/browser/probe-worker.mjs'), join(consumer, 'probe-worker.mjs'));
+  for (const name of ['offline.html', 'offline.mjs', 'offline-sw.js']) {
+    await cp(join(source, 'tests/browser', name), join(consumer, name));
+  }
   await cp(join(source, 'tests/browser/consumer-typecheck.mts'), join(consumer, 'consumer-typecheck.mts'));
   execFileSync(process.execPath, [join(source, 'node_modules/typescript/bin/tsc'),
     '--noEmit', '--strict', '--target', 'ES2022', '--module', 'NodeNext',

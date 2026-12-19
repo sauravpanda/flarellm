@@ -8,6 +8,7 @@
 #![allow(clippy::type_complexity)]
 
 use crate::config::{Architecture, ModelConfig};
+use crate::error::ModelError;
 use crate::kv_cache::{KvCache, QuantizedKvCache};
 use crate::tensor::Tensor;
 
@@ -2748,7 +2749,47 @@ impl Model {
             !tokens.is_empty(),
             "forward_prefill requires at least one token"
         );
+        self.forward_prefill_at(tokens, 0)
+    }
 
+    /// Batched prefill of the next part of a prompt, continuing from the
+    /// current KV-cache position.
+    ///
+    /// The first chunk of a fresh context behaves exactly like
+    /// [`Self::forward_prefill`]. Later chunks apply RoPE from the cached
+    /// position and attend to every cached token plus the chunk itself
+    /// (causally), so splitting a prompt into chunks gives the same KV cache
+    /// and last-token logits as one batched prefill. Callers can therefore
+    /// return to an event loop between chunks, e.g. to process cancellation.
+    ///
+    /// Returns logits for the last token of the chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidConfig`] for an empty chunk and
+    /// [`ModelError::ContextLengthExceeded`] when the chunk would wrap the
+    /// KV ring buffer (chunked prefill needs the whole prefix in the cache).
+    pub fn forward_prefill_chunk(&mut self, tokens: &[u32]) -> Result<Tensor, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "forward_prefill_chunk requires at least one token".into(),
+            ));
+        }
+        let start = self.kv_cache.len();
+        let max = self.config.max_seq_len;
+        if self.kv_cache.position() != start || start + tokens.len() > max {
+            return Err(ModelError::ContextLengthExceeded {
+                current: start + tokens.len(),
+                max,
+            });
+        }
+        Ok(self.forward_prefill_at(tokens, start))
+    }
+
+    /// Shared prefill body. `start_pos` is 0 for a whole-prompt prefill (the
+    /// historical behaviour, which ignores any cached context) or the cached
+    /// length for a continuation chunk.
+    fn forward_prefill_at(&mut self, tokens: &[u32], start_pos: usize) -> Tensor {
         let t_total = self.tick();
 
         let config = self.config.clone();
@@ -2938,7 +2979,7 @@ impl Model {
                     num_heads,
                     head_dim,
                     seq_len,
-                    0,
+                    start_pos,
                     config.rope_theta,
                 );
                 let k_roped = self.backend.batched_rope(
@@ -2946,7 +2987,7 @@ impl Model {
                     num_kv_heads,
                     head_dim,
                     seq_len,
-                    0,
+                    start_pos,
                     config.rope_theta,
                 );
                 record_phase!(self, t_rope, rope_ms);
@@ -2962,16 +3003,44 @@ impl Model {
 
             // Causal self-attention: dispatch to GPU (if available) or CPU fallback.
             let t_attn = self.tick();
-            let attn_out_batch = self.backend.prefill_attention_gpu(
-                &q_batch,
-                &k_all[layer_idx],
-                &v_all[layer_idx],
-                seq_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                config.attn_logit_softcap,
-            );
+            let attn_out_batch = if start_pos == 0 {
+                self.backend.prefill_attention_gpu(
+                    &q_batch,
+                    &k_all[layer_idx],
+                    &v_all[layer_idx],
+                    seq_len,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    config.attn_logit_softcap,
+                )
+            } else {
+                // Continuation chunk: attend to the cached prefix, then to
+                // the chunk's own tokens causally (CPU, like the fallback).
+                let prefix = start_pos * kv_dim;
+                let mut k_ctx = Vec::with_capacity(prefix + seq_len * kv_dim);
+                k_ctx.extend_from_slice(&self.kv_cache.keys(layer_idx).data()[..prefix]);
+                k_ctx.extend_from_slice(&k_all[layer_idx]);
+                let mut v_ctx = Vec::with_capacity(prefix + seq_len * kv_dim);
+                v_ctx.extend_from_slice(&self.kv_cache.values(layer_idx).data()[..prefix]);
+                v_ctx.extend_from_slice(&v_all[layer_idx]);
+                let mut out = vec![0.0f32; seq_len * q_dim];
+                for t in 0..seq_len {
+                    let visible = start_pos + t + 1;
+                    cpu_grouped_query_attention_into(
+                        &q_batch[t * q_dim..(t + 1) * q_dim],
+                        &k_ctx[..visible * kv_dim],
+                        &v_ctx[..visible * kv_dim],
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        visible,
+                        config.attn_logit_softcap,
+                        &mut out[t * q_dim..(t + 1) * q_dim],
+                    );
+                }
+                out
+            };
             record_phase!(self, t_attn, attention_ms);
 
             // Output projection + optional post-attention norm + residual
@@ -11751,6 +11820,42 @@ mod tests {
         };
 
         Model::new(config, weights)
+    }
+
+    #[test]
+    fn test_forward_prefill_chunk_matches_single_prefill() {
+        let prompt = [1u32, 5, 2, 7, 3, 0, 6, 4, 2, 1, 7];
+        let mut whole = tiny_multi_layer_model(3);
+        let expected = whole.forward_prefill(&prompt);
+        let expected_next = whole.forward(4, prompt.len());
+
+        for chunk in [1usize, 2, 3, 5, 11] {
+            let mut chunked = tiny_multi_layer_model(3);
+            let mut logits = None;
+            for part in prompt.chunks(chunk) {
+                logits = Some(chunked.forward_prefill_chunk(part).expect("chunk fits"));
+            }
+            let logits = logits.expect("at least one chunk");
+            assert_eq!(chunked.kv_cache().len(), prompt.len());
+            for (a, b) in logits.data().iter().zip(expected.data()) {
+                assert!((a - b).abs() < 1e-4, "chunk {chunk}: {a} vs {b}");
+            }
+            // The cache is equivalent too: the next decode step matches.
+            let next = chunked.forward(4, prompt.len());
+            for (a, b) in next.data().iter().zip(expected_next.data()) {
+                assert!((a - b).abs() < 1e-4, "chunk {chunk} decode: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_forward_prefill_chunk_rejects_empty_and_overflow() {
+        let mut model = tiny_multi_layer_model(2);
+        assert!(model.forward_prefill_chunk(&[]).is_err());
+        assert!(model.forward_prefill_chunk(&[1; 33]).is_err());
+        assert!(model.forward_prefill_chunk(&[1; 30]).is_ok());
+        assert!(model.forward_prefill_chunk(&[1; 3]).is_err());
+        assert!(model.forward_prefill_chunk(&[1; 2]).is_ok());
     }
 
     #[test]

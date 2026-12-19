@@ -95,10 +95,13 @@ try {
   await page.click('#stop');
   await waitRuns(runsBefore + 1);
   report.checks.stop = { ...(await lastRun()), settleMs: Date.now() - stopAt, note: await page.textContent('#note') };
+  const loadsBeforeRetry = (await state()).loads;
   await page.click('#retry');
   await waitRuns(runsBefore + 2);
   report.checks.retryAfterStop = await lastRun();
-  report.checks.reloadAfterStop = await lastLoad();
+  // Stop is cooperative: the retry must reuse the loaded model.
+  report.checks.reloadedAfterStop = (await state()).loads !== loadsBeforeRetry;
+  report.checks.retryLoadMs = report.checks.retryAfterStop.timings?.loadMs;
   await page.click('#copy');
   report.checks.copyMatchesOutput = (await page.evaluate(() => navigator.clipboard.readText())) === (await page.textContent('#output'));
 

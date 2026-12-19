@@ -12,7 +12,10 @@ window.run = async (backend = 'cpu', tokenizerUrl = '/tokenizer.json') => {
   const log = [];
   const record = (stage, value) => { log.push({ stage, value }); result.textContent = JSON.stringify(log, null, 2); };
   const before = ticks;
-  const flare = await Flare.init({ backend, tokenizerUrl, cache: true, onProgress: (loaded, total) => { window.progress = { loaded, total }; } });
+  let modelEvents = 0;
+  const flare = await Flare.init({ backend, tokenizerUrl, cache: true, onProgress: (loaded, total, info) => {
+    window.progress = { loaded, total, ...info }; if (info.asset === 'model') modelEvents++;
+  } });
   window.flare = flare;
   try {
     await rejects(Flare.init({ wasmUrl: '/missing.wasm' }), 'INIT');
@@ -31,17 +34,22 @@ window.run = async (backend = 'cpu', tokenizerUrl = '/tokenizer.json') => {
     let tokenCount = 0;
     await rejects(flare.generate({ prompt: 'Hello', maxTokens: 128, onToken: () => { if (++tokenCount === 1) flare.cancel(); } }), 'ABORTED');
     record('decode cancel', { tokenCount });
+    const loadEvents = modelEvents;
     const next = await flare.generate({ prompt: 'Hello', maxTokens: 3 });
     assert(next.tokenIds.length > 0, 'Cannot generate after cancel');
-    record('reload and another request', next);
+    assert(modelEvents === loadEvents && next.timings.loadMs === 0, 'Cancel reloaded the model');
+    record('another request without reload', next);
     await flare.reset();
-    // A long prompt keeps synchronous WASM prefill busy while the main thread cancels.
+    // A long prompt keeps chunked WASM prefill busy while the main thread cancels.
     const pending = flare.generate({ prompt: 'Hello '.repeat(128), maxTokens: 3 });
     await rejects(flare.generate({ prompt: 'concurrent' }), 'BUSY');
     const start = performance.now();
     setTimeout(() => flare.cancel(), 20);
     await rejects(pending, 'ABORTED');
     assert(performance.now() - start < 2000, 'Cancellation waited for prefill');
+    assert(flare.modelLoaded, 'Prefill cancellation unloaded the model');
+    const afterPrefillCancel = await flare.generate({ prompt: 'Hello', maxTokens: 2 });
+    assert(afterPrefillCancel.timings.loadMs === 0 && modelEvents === loadEvents, 'Prefill cancellation reloaded the model');
     record('prefill cancellation and concurrency', { ms: performance.now() - start });
     const controller = new AbortController();
     const download = flare.loadModel('/slow-model.gguf', { signal: controller.signal });

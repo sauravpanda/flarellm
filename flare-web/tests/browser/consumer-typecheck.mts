@@ -38,3 +38,19 @@ async function preflightTypes() {
   return { cpu, context, peak, blob, cached, fromCache, error, assertLoadable, report: report satisfies ModelInspection };
 }
 void preflightTypes;
+
+async function sdkPolishTypes() {
+  const flare = await Flare.init({ cache: true, offline: true, tokenizerSha256: 'a'.repeat(64), cancelTimeoutMs: 500,
+    onProgress: (loaded, total, info) => { const source: 'cache' | 'network' = info.source; const asset: 'wasm' | 'tokenizer' | 'model' = info.asset; void source; void asset; } });
+  const loaded = await flare.loadModel('/model.gguf');
+  const window: number = loaded.contextLength;
+  const context: number | undefined = flare.contextLength;
+  const count: number = await flare.countTokens('hello') + await flare.countTokens({ messages: [{ role: 'user', content: 'hi' }] });
+  const { timings } = await flare.generate({ prompt: 'x' });
+  const rate: number | null = timings.decodeTokensPerSecond;
+  const ttft: number | null = timings.ttftMs;
+  await flare.cancel();
+  const { modules, wasm } = Flare.assetUrls();
+  return { window, context, count, rate, ttft, modules, wasm, loadMs: timings.loadMs + timings.prefillMs + timings.totalMs };
+}
+void sdkPolishTypes;

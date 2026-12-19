@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Browser SDK cooperative cancellation (#520): generation prefills in ~100 ms chunks (`FlareEngine.begin_stream_chunked` / `prefill_step`, backed by `Model::forward_prefill_chunk`) and yields between chunks and decode steps, so `cancel()` stops without terminating the worker and the model stays loaded. Termination remains a fallback after `cancelTimeoutMs` (default 2000 ms) and for cancelling a load. `cancel()` now returns a promise that resolves when the instance accepts a new request.
+- Fully offline start (#532): with `cache: true` the SDK keeps the WASM binary (verified against its build-time SHA-256 in `pkg/flare_web_manifest.js`) and the tokenizer (re-hashed on every read, optional `tokenizerSha256`) in OPFS next to the model; `offline: true` never uses the network and fails with reason `OFFLINE` for a missing file; `Flare.assetUrls()` lists the SDK modules for an app's service worker. Browser CI now stops the server, takes the browser offline and runs init → load → generate.
+- `flare.countTokens(text | { prompt } | { message, system } | { messages })` counts in the worker, including the chat template and BOS for requests; `flare.contextLength` and `flare.modelLoaded` getters; `loadModel` resolves to `{ contextLength, loadMs, source }`.
+- `GenerationResult.timings`: load, TTFT, prefill and decode tokens per second, and total time.
+- `onProgress(loaded, total, { asset, source })` names the file (`wasm`, `tokenizer`, `model`) and whether it came from the cache or the network.
 - GGUF preflight: `Flare.inspectModel(url)` reads only the GGUF header (HTTP Range, or a cancelled stream without Range) and reports architecture, quantization, context, tokenizer, CPU/WebGPU compatibility and a peak-memory estimate with recommendations; `load` refuses unsupported models (e.g. browser Q4_0, #529) before downloading (#523)
 - `ModelManager` download/cache: resumable downloads (Range + ETag/Last-Modified), manifest size/SHA-256 verification, atomic publish, quota checks, LRU eviction and delete controls; `contextLength`, `manifest`, `evict` and `preflight` SDK options; `FlareEngine.load_with_context` (#523)
 - Worker-backed browser SDK in `@sauravpanda/flare`: `Flare.init`, `loadModel`, `generate`, `chat`, `reset`, `cancel`, `dispose`, structured `FlareError` codes, and `./wasm` and `./worker` package entry points (#535). Not yet in a published npm release (#447).
@@ -40,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Q4_K_M, Q6_K, Q5_K dequantization support (#12, #45, #60)
 
 ### Changed
+- Browser SDK: invalid sampling options and prompts that exceed the context fail with reasons `INVALID_OPTIONS` / `CONTEXT_OVERFLOW` and keep the worker and model loaded instead of discarding them.
+- The text-assistant example counts tokens with `countTokens` instead of a second main-thread tokenizer, and Stop no longer reloads the model.
 - README roadmap and features now report delivered scope: LoRA is merge-only (no hot-swap), WebNN is detection-only, P2P provides `embed_token`/`output_projection` primitives without orchestration, OPFS helpers are low-level (the SDK uses Cache Storage), subgroup shaders are unvalidated, and `flare-edge` streaming is buffered (#522).
 - README performance section separates measured results (with hardware, commit and date) from estimates. Unrecorded browser estimates and the llama.cpp comparison were removed (#522).
 - README quick start uses the SDK built from source, the low-level example uses `@sauravpanda/flare/wasm` with async decode, and native examples use `-p flarellm-server` (#522). Earlier entries below mention `@aspect/flare`; the package is published as `@sauravpanda/flare`.
@@ -48,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `flarellm` umbrella crate to 0.1.0
 - `Model` now uses `Box<dyn ComputeBackend>` for pluggable CPU/GPU compute (#58)
 - `ComputeBackend: Send + Sync` so models can be shared across threads (#61)
+
+### Removed
+- The `eval` import from the generated WASM bindings: layer-load logging used `js_sys::eval` and now calls `console.debug` through `web-sys`.
 
 ### Fixed
 - Final prompt token processed twice during generation (#533).

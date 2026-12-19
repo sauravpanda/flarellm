@@ -66,8 +66,10 @@ are downloaded; inference remains local. The API makes no remote inference calls
   normalized with max-subtracted f64 softmax. An exact logit tie selects the first
   offered choice; there is no random sampling, temperature, or repeat penalty.
 - One SDK operation may run at a time (`BUSY`). `signal`, `cancel()`, `reset()`,
-  disposal, worker request IDs and reload behavior match chat. Cancellation
-  terminates the worker, including synchronous prefill; the next request reloads
+  disposal and worker request IDs match chat. A decision is one synchronous
+  prefill, so cancellation cannot interrupt it: the SDK rejects with `ABORTED` and
+  keeps the worker when the decision finishes within `cancelTimeoutMs`, and
+  terminates the worker otherwise; after a termination the next request reloads
   the configured model. Decision input/inference errors propagate with `DECIDE`
   and cause the existing worker error/reload recovery. Core/WASM decision entry
   points clear state before and after, including failures; chat starts fresh.

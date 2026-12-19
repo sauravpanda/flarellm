@@ -151,7 +151,7 @@ recorded run in this repository, so both were removed.
 
 - **Privacy**: prompts and outputs stay on the user's device.
 - **Cost**: no inference servers to run.
-- **Offline**: after the first download, model bytes can come from the browser cache (OPFS or Cache Storage). Fully offline app startup is not yet covered by tests ([#532](../../issues/532)).
+- **Offline**: with `cache: true` the SDK keeps the WASM, tokenizer and model in OPFS (verified), and `offline: true` starts with no network once the app's own service worker serves the page and SDK modules. Browser CI checks a fully offline start ([flare-web/README.md](flare-web/README.md#offline-start)).
 
 ## Features
 
@@ -246,8 +246,10 @@ flare.dispose();
 
 `generate({ prompt, ... })` takes a rendered prompt. `chat({ messages, ... })`
 or `chat({ message, system, ... })` applies the model's detected template.
-`cancel()` or an `AbortSignal` terminates the worker. The next request reloads
-the model. Entry points:
+`cancel()` or an `AbortSignal` stops generation cooperatively and keeps the model
+loaded; the worker is terminated only if it does not stop within `cancelTimeoutMs`.
+`countTokens`, `contextLength` and per-result `timings` are covered in
+[flare-web/README.md](flare-web/README.md). Entry points:
 
 | Import | Contents |
 |---|---|
@@ -429,7 +431,8 @@ alone does not mean a feature is supported.
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
 - [ ] Qwen2, Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Non-Q8_0 quantizations end to end, especially browser Q4_0 ([#529](../../issues/529), [#441](../../issues/441))
-- [ ] Fully offline browser startup, and measured browser performance on named hardware ([#532](../../issues/532))
+- [x] Fully offline browser startup ([#532](../../issues/532))
+- [ ] Measured browser performance on named hardware ([#532](../../issues/532))
 - [ ] Publish the SDK in an npm release ([#447](../../issues/447))
 
 ### Not implemented

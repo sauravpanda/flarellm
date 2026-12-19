@@ -1,5 +1,4 @@
 import { Flare, ModelManager } from '@sauravpanda/flare';
-import initWasm, { FlareTokenizer } from '@sauravpanda/flare/wasm';
 import { MODEL, BUDGET, SAMPLING, DEFAULT_BACKEND } from './config.js';
 import { TASKS, buildMessages, checkBudget, checkActionItems, formatActionItems, cleanOutput, samplingFor } from './tasks.js';
 
@@ -30,7 +29,6 @@ const state = {
   flare: undefined,
   loaded: false,
   busy: false,
-  counter: undefined,        // main-thread tokenizer used only for budget checks
   last: undefined,           // { task, text } of the last request, for Retry
   retries: 0,                // retries of the current text+task, for the trial log
   controller: undefined,
@@ -62,6 +60,9 @@ function explain(error) {
   const message = String(error?.message || error);
   const reason = error?.reason;
   if (code === 'ABORTED' || reason === 'ABORTED') return 'Stopped.';
+  if (reason === 'OFFLINE') return `You are offline and part of the app is not cached yet (${message}). Connect once and load the model; after that the app starts offline.`;
+  if (code === 'INIT' && reason === 'CHECKSUM') return `The WebAssembly file does not match the installed SDK (${message}). Run "npm run setup" again, then reload.`;
+  if (reason === 'CONTEXT_OVERFLOW') return `The request did not fit the model's context (${message}). Shorten the text.`;
   if (reason === 'CHECKSUM' || reason === 'SIZE_MISMATCH') return `The downloaded model does not match the pinned file (${message}). It was not cached. Run "npm run fetch-model" to re-download and verify it, then reload.`;
   if (reason === 'QUOTA' || reason === 'STORAGE_UNAVAILABLE') return `The browser has no room to store the model (${message}). Free some site storage or leave private browsing, then try again.`;
   if (reason === 'UNSUPPORTED_MODEL' || reason === 'MALFORMED_GGUF' || reason === 'HEADER_TOO_LARGE') return `The model file was rejected before download (${message}). Check that models/ holds the pinned file from "npm run fetch-model".`;
@@ -100,14 +101,19 @@ async function isModelCached() {
 async function ensureEngine() {
   if (state.flare) return state.flare;
   state.flare = await Flare.init({
-    backend, tokenizerUrl, cache: true, manifest,
+    // cache: the SDK keeps the WASM, tokenizer and model in OPFS (verified).
+    // offline: fail fast with reason OFFLINE instead of trying the network.
+    backend, tokenizerUrl, cache: true, offline: !navigator.onLine, manifest,
+    tokenizerSha256: MODEL.tokenizer.sha256,
     // Size the KV cache for the app's budget instead of the model's 8,192 tokens.
     contextLength: BUDGET.contextTokens,
-    onProgress: (loaded, total) => {
+    onProgress: (loaded, total, { asset, source }) => {
+      if (asset !== 'model') return;
       els.progressWrap.hidden = false;
       const expected = total || MODEL.gguf.bytes;
       els.progress.value = loaded / expected;
-      els.progressText.textContent = `${mb(loaded)} / ${mb(expected)} MB`;
+      els.progressText.textContent = source === 'cache' ? `Read ${mb(loaded)} MB from the browser cache`
+        : `Downloading ${mb(loaded)} / ${mb(expected)} MB`;
     },
   });
   return state.flare;
@@ -124,11 +130,13 @@ async function loadModel() {
   state.controller = controller;
   try {
     const flare = await ensureEngine();
-    await flare.loadModel(modelUrl, { signal: controller.signal });
+    const loaded = await flare.loadModel(modelUrl, { signal: controller.signal });
     const loadMs = performance.now() - start;
     state.loaded = true;
-    window.textAssistant.loads.push({ cached, loadMs, maxStallMs: stopStalls(), backend, at: new Date().toISOString() });
-    setStatus(`Ready (${backend.toUpperCase()}, loaded ${cached ? 'from cache' : 'from network'} in ${ms(loadMs)})`, 'ok');
+    const fromCache = loaded.source === 'cache';
+    window.textAssistant.loads.push({ cached: fromCache, loadMs, workerLoadMs: loaded.loadMs, contextLength: loaded.contextLength,
+      maxStallMs: stopStalls(), backend, at: new Date().toISOString() });
+    setStatus(`Ready (${backend.toUpperCase()}, loaded ${fromCache ? 'from cache' : 'from network'} in ${ms(loadMs)})`, 'ok');
     els.cacheState.textContent = 'Model cached for offline use.';
   } catch (error) {
     stopStalls();
@@ -144,27 +152,42 @@ async function loadModel() {
 }
 
 // ---------- token budget ----------
-let counterReady;
-function initCounter() {
-  counterReady ??= (async () => {
-    await initWasm();
-    const response = await fetch(tokenizerUrl);
-    if (!response.ok) throw new Error(`Tokenizer HTTP ${response.status}`);
-    state.counter = FlareTokenizer.from_json(await response.text());
-  })();
-  return counterReady;
+/**
+ * Budget check with exact counts from the SDK worker: the model's own tokenizer
+ * and chat template, so no second tokenizer runs on the main thread. The limit
+ * is the context the engine actually allocated (`flare.contextLength`).
+ */
+let countQueue = Promise.resolve();
+async function budgetFor(task, text) {
+  if (!text.trim()) return checkBudget({ task, text, countTokens: () => 0, budget: BUDGET });
+  const flare = state.flare;
+  // The SDK runs one operation at a time: queue counts so the debounced
+  // budget display never collides with a run's own check.
+  const counted = countQueue.then(async () => [
+    await flare.countTokens(text),
+    await flare.countTokens({ messages: buildMessages(task, text) }),
+  ]);
+  countQueue = counted.catch(() => {});
+  const [inputTokens, promptTokens] = await counted;
+  // checkBudget asks for the input count, then the rendered-prompt count.
+  const countTokens = value => value === text ? inputTokens : promptTokens;
+  const contextTokens = Math.min(BUDGET.contextTokens, flare.contextLength ?? BUDGET.contextTokens);
+  // Counts are exact, so no margin for template differences is needed.
+  return checkBudget({ task, text, countTokens, budget: { ...BUDGET, contextTokens, safetyMarginTokens: 0 } });
 }
-const countTokens = text => state.counter.encode(text).length;
 
 let budgetTimer;
 function updateBudget() {
   clearTimeout(budgetTimer);
-  budgetTimer = setTimeout(() => {
+  budgetTimer = setTimeout(async () => {
     const text = els.input.value;
-    if (!state.counter) { els.budget.textContent = `${text.length.toLocaleString()} characters`; return; }
+    // Counting runs in the worker: it needs the model, and waits while a request runs.
+    if (!state.loaded || state.busy) { els.budget.textContent = `${text.length.toLocaleString()} characters`; return; }
     if (!text.trim()) { els.budget.textContent = `Budget: ${BUDGET.contextTokens} tokens (prompt + answer)`; els.budget.dataset.kind = ''; return; }
+    let check;
     // The rewrite task reserves the most output, so report against it.
-    const check = checkBudget({ task: 'rewrite', text, countTokens, budget: BUDGET });
+    try { check = await budgetFor('rewrite', text); } catch { return; }
+    if (text !== els.input.value) return;
     const tokens = check.inputTokens;
     els.budget.dataset.kind = check.ok ? '' : 'warn';
     els.budget.textContent = check.ok
@@ -181,15 +204,16 @@ async function run(task, { retry = false } = {}) {
   showError(''); els.note.textContent = ''; els.metrics.textContent = ''; els.trial.hidden = true;
   els.taskLabel.textContent = `— ${TASKS[task].label}`;
 
-  try { await initCounter(); } catch (error) { showError(explain(error)); return; }
-  const check = checkBudget({ task, text, countTokens, budget: BUDGET });
-  if (!check.ok) { els.output.textContent = ''; showError(check.message); return; }
+  if (!text.trim()) { els.output.textContent = ''; showError(checkBudget({ task, text, countTokens: () => 0, budget: BUDGET }).message); return; }
 
   const sameRequest = state.last && state.last.task === task && state.last.text === text;
   state.retries = sameRequest ? state.retries + 1 : 0;
   state.last = { task, text };
 
   if (!state.loaded) { await loadModel(); if (!state.loaded) return; }
+  let check;
+  try { check = await budgetFor(task, text); } catch (error) { showError(explain(error)); return; }
+  if (!check.ok) { els.output.textContent = ''; showError(check.message); return; }
 
   setBusy(true);
   els.output.textContent = '';
@@ -224,7 +248,10 @@ async function run(task, { retry = false } = {}) {
     Object.assign(record, {
       ok: true, ttftMs: firstToken - start, totalMs: end - start,
       outputTokens: result.tokenIds.length, stopReason: result.stopReason,
-      decodeTokPerS: result.tokenIds.length > 1 ? (result.tokenIds.length - 1) / ((end - firstToken) / 1000) : null,
+      decodeTokPerS: result.timings.decodeTokensPerSecond,
+      prefillTokPerS: result.timings.prefillTokensPerSecond,
+      // The SDK's own measurements (in the worker; loadMs when this run loaded the model).
+      timings: result.timings,
     });
     let finalText = cleanOutput(result.text);
     if (task === 'actions') {
@@ -248,10 +275,12 @@ async function run(task, { retry = false } = {}) {
     flush();
     record.ok = false; record.error = error?.code || 'ERROR'; record.totalMs = performance.now() - start;
     if (firstToken) record.ttftMs = firstToken - start;
-    // cancel() and worker failures terminate the worker; the next request reloads from cache.
-    state.loaded = false;
+    // Stop cancels cooperatively and keeps the model loaded. Only a worker crash,
+    // or a worker that does not stop within the SDK's timeout, unloads it.
+    state.loaded = state.flare?.modelLoaded ?? false;
     if (error?.code === 'ABORTED') {
-      els.note.textContent = 'Stopped. Partial output is shown. The next request reloads the model from cache.';
+      els.note.textContent = state.loaded ? 'Stopped. Partial output is shown.'
+        : 'Stopped. Partial output is shown. The next request reloads the model from cache.';
       setStatus('Stopped', '');
     } else {
       showError(explain(error));
@@ -264,6 +293,7 @@ async function run(task, { retry = false } = {}) {
     state.controller = undefined;
     setBusy(false);
     els.copy.disabled = !els.output.textContent;
+    updateBudget();
   }
 }
 
@@ -332,10 +362,6 @@ async function start() {
       .catch(error => console.warn('Service worker registration failed; offline reload unavailable', error));
     navigator.serviceWorker.addEventListener('controllerchange', renderFooter);
   }
-  initCounter().then(updateBudget).catch(error => {
-    els.budget.textContent = 'Token counter unavailable.';
-    showError(explain(error));
-  });
   const cached = await isModelCached();
   els.cacheState.textContent = cached ? 'Model is cached; loading…' : `Not downloaded yet (${mb(MODEL.gguf.bytes)} MB, stored in this browser).`;
   setStatus(cached ? 'Loading…' : 'Model not loaded');

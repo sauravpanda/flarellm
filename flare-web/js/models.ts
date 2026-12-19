@@ -364,9 +364,12 @@ export interface CachedModel {
 export interface PartialModel { url: string; bytes: number; size: number | null; resumable: boolean }
 /** Expected file properties, e.g. from a model manifest. */
 export interface ModelManifest { size?: number; sha256?: string }
+/** Where loaded bytes came from: the persistent cache or a network download. */
+export type ProgressSource = 'cache' | 'network';
 export interface DownloadOptions extends ModelManifest {
   signal?: AbortSignal;
-  onProgress?: (loaded: number, total: number) => void;
+  /** `info.source` is `'cache'` for a cache hit (reported once, complete). */
+  onProgress?: (loaded: number, total: number, info: { source: ProgressSource }) => void;
   /** Evict least-recently-used models when storage quota is short. */
   evict?: boolean;
   /** Compute SHA-256 even without an expected value (slower). */
@@ -527,7 +530,7 @@ export class ModelManager {
     if (cached) {
       cached.record.lastUsedAt = this.now();
       await this.store.writeText(cached.key + RECORD, JSON.stringify(cached.record)).catch(() => {});
-      onProgress?.(cached.record.size, cached.record.size);
+      onProgress?.(cached.record.size, cached.record.size, { source: 'cache' });
       return { blob: cached.blob, model: cached.record, fromCache: true, resumedFrom: 0 };
     }
     const key = ModelManager.keyFor(url);
@@ -593,7 +596,7 @@ export class ModelManager {
           await writer.write(value);
           hasher?.update(value);
           loaded += value.length;
-          onProgress?.(loaded, total ?? 0);
+          onProgress?.(loaded, total ?? 0, { source: 'network' });
         }
         await writer.close();
       } catch (error) {
