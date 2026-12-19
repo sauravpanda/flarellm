@@ -208,3 +208,54 @@ test('inspect reports specific error codes', async () => {
   await w.send('inspect', { modelUrl: '/model' });
   assert.equal(w.messages.at(-1).code, 'MALFORMED_GGUF');
 });
+test('jsonSchema installs the constraint and returns the parsed value only when complete', async () => {
+  const schemas = [];
+  let complete = true;
+  const w = worker({
+    set_json_schema: schema => schemas.push(['gguf', schema]),
+    set_json_schema_with_tokenizer: (tokenizer, schema) => schemas.push(['tokenizer', schema]),
+    clear_json_schema: () => schemas.push(['clear']),
+    decode_token_chunk: id => ['{"a"', ':', '1}'][id], stream_stop_reason: 'eos',
+  });
+  // Spreading overrides would freeze a getter; define it on the engine.
+  Object.defineProperty(w.engine, 'json_complete', { get: () => complete });
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  const jsonSchema = { type: 'object', properties: { a: { type: 'integer' } }, required: ['a'] };
+  await w.send('generate', { prompt: 'x', maxTokens: 3, jsonSchema });
+  assert.deepEqual(schemas, [['gguf', JSON.stringify(jsonSchema)], ['clear']]);
+  // The worker runs in another realm: compare plain JSON.
+  const { timings, ...value } = JSON.parse(JSON.stringify(w.messages.at(-1).value));
+  assert.equal(timings.decodeTokens, 3);
+  assert.deepEqual(value, { text: '{"a":1}', tokenIds: [0, 1, 2], stopReason: 'eos', jsonComplete: true, json: { a: 1 } });
+  // Budget exhaustion: never labelled complete, never parsed.
+  complete = false;
+  await w.send('generate', { prompt: 'x', maxTokens: 3, jsonSchema });
+  assert.equal(w.messages.at(-1).value.jsonComplete, false);
+  assert.equal('json' in w.messages.at(-1).value, false);
+  // Without jsonSchema the result shape is unchanged.
+  await w.send('generate', { prompt: 'x', maxTokens: 3 });
+  assert.equal('jsonComplete' in w.messages.at(-1).value, false);
+});
+test('jsonSchema uses the original tokenizer and reports schema and constraint errors', async () => {
+  const seen = [];
+  const w = worker({
+    set_json_schema_with_tokenizer: (tokenizer, schema) => {
+      seen.push(typeof tokenizer.decode_bytes);
+      if (schema.includes('pattern')) throw new Error('unsupported JSON schema feature: keyword "pattern" at #');
+    },
+    clear_json_schema() {}, json_complete: false, json_error: 'no token in the vocabulary can continue the JSON output',
+    next_token_async: async () => { throw new Error('no token'); },
+  });
+  await w.send('init'); await w.send('load', { modelUrl: '/model', tokenizerUrl: '/tok' });
+  await w.send('generate', { prompt: 'x', maxTokens: 3, jsonSchema: { type: 'string', pattern: 'a+' } });
+  assert.equal(w.messages.at(-1).code, 'GENERATE');
+  assert.equal(w.messages.at(-1).reason, 'INVALID_SCHEMA');
+  assert.match(w.messages.at(-1).message, /unsupported JSON schema feature: keyword "pattern" at #$/);
+  assert.equal(w.messages.at(-1).recoverable, true);
+  await w.send('generate', { prompt: 'x', maxTokens: 3, jsonSchema: ['not', 'an', 'object'] });
+  assert.equal(w.messages.at(-1).reason, 'INVALID_SCHEMA');
+  await w.send('generate', { prompt: 'x', maxTokens: 3, jsonSchema: { type: 'string' } });
+  assert.equal(w.messages.at(-1).reason, 'UNSATISFIABLE');
+  assert.equal(w.messages.at(-1).recoverable, true);
+  assert.deepEqual(seen, ['function', 'function']);
+});

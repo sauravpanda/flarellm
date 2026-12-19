@@ -41,6 +41,9 @@ fn engine() -> FlareEngine {
         top_logprobs_n: 0,
         top_logprobs_data: Vec::new(),
         utf8_byte_buf: Vec::new(),
+        json_constraint: None,
+        json_error: None,
+        json_vocab: None,
     }
 }
 

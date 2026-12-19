@@ -67,9 +67,20 @@ export interface GenerateOptions {
   minP?: number;
   repeatPenalty?: number;
   seed?: number;
+  /** Constrain the output to one JSON value matching this schema (a
+   * documented subset: object, array, string, number, integer, boolean,
+   * null, enum/const, properties, required, items, min/maxItems,
+   * min/maxLength). Unsupported keywords reject with code `GENERATE`,
+   * reason `INVALID_SCHEMA`; a vocabulary that cannot continue the value
+   * rejects with reason `UNSATISFIABLE`. The result then carries
+   * `jsonComplete` and, when complete, the parsed `json`. Valid JSON is not
+   * a guarantee that the extracted content is correct. */
+  jsonSchema?: JsonSchema;
   signal?: AbortSignal;
   onToken?: (text: string, tokenId: number) => void;
 }
+/** JSON Schema object (see `GenerateOptions.jsonSchema` for the subset). */
+export type JsonSchema = { [keyword: string]: unknown };
 export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
 export interface ChatOptions extends Omit<GenerateOptions, 'prompt'> {
   messages?: ChatMessage[];
@@ -95,7 +106,19 @@ export interface GenerationTimings {
   /** Whole request in the worker, plus `loadMs`. */
   totalMs: number;
 }
-export interface GenerationResult { text: string; tokenIds: number[]; stopReason: string; timings: GenerationTimings }
+export interface GenerationResult {
+  text: string;
+  tokenIds: number[];
+  /** `eos` (finished, including a closed JSON value), `length` (token
+   * budget exhausted), `stop_sequence`, or `error`. */
+  stopReason: string;
+  timings: GenerationTimings;
+  /** With `jsonSchema`: whether `text` is one complete value that satisfies
+   * the schema. False when the token budget ran out first. */
+  jsonComplete?: boolean;
+  /** With `jsonSchema` and `jsonComplete`: the parsed value. */
+  json?: unknown;
+}
 export interface LoadResult {
   /** Context window the KV cache was allocated for (prompt + output tokens). */
   contextLength: number;

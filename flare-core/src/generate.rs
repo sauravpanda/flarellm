@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::json_constraint::{ConstraintError, JsonConstraint};
 use crate::model::Model;
 use crate::sampling::{self, SamplingParams};
 
@@ -111,6 +112,9 @@ pub struct Generator<'a> {
     pending_logits: Option<Vec<f32>>,
     ngram_cache: NgramCache,
     speculative_stats: SpeculativeStats,
+    /// Optional JSON-schema constraint applied before every sampling step.
+    constraint: Option<JsonConstraint>,
+    constraint_error: Option<ConstraintError>,
 }
 
 impl<'a> Generator<'a> {
@@ -124,17 +128,38 @@ impl<'a> Generator<'a> {
             pending_logits: None,
             ngram_cache: NgramCache::new(),
             speculative_stats: SpeculativeStats::default(),
+            constraint: None,
+            constraint_error: None,
         }
+    }
+
+    /// Constrain subsequent tokens to a JSON document matching a schema
+    /// (see [`crate::json_constraint`]). Speculative decoding is disabled while
+    /// a constraint is set; greedy, sampled and streaming steps share the
+    /// same mask. Pass `None` to remove it.
+    pub fn set_json_constraint(&mut self, constraint: Option<JsonConstraint>) {
+        self.constraint = constraint;
+        self.constraint_error = None;
+    }
+
+    /// The active constraint, e.g. to check [`JsonConstraint::is_complete`].
+    pub fn json_constraint(&self) -> Option<&JsonConstraint> {
+        self.constraint.as_ref()
+    }
+
+    /// The error that stopped constrained generation, if any.
+    pub fn constraint_error(&self) -> Option<&ConstraintError> {
+        self.constraint_error.as_ref()
     }
 
     /// Returns whether n-gram speculative decoding is active for the current params.
     fn is_speculative(&self) -> bool {
-        self.params.speculative && self.params.temperature == 0.0
+        self.params.speculative && self.params.temperature == 0.0 && self.constraint.is_none()
     }
 
     /// Returns whether self-speculative (layer-skipping) decoding is active.
     fn is_self_speculative(&self) -> bool {
-        self.params.self_speculative && self.params.temperature == 0.0
+        self.params.self_speculative && self.params.temperature == 0.0 && self.constraint.is_none()
     }
 
     /// Prefill: process the prompt as a batch, returning logits for the last token.
@@ -192,7 +217,32 @@ impl<'a> Generator<'a> {
     /// Generate a single next token, returning the token ID.
     /// Samples pending prefill logits first; otherwise forwards the last sampled
     /// token. Without a prompt, token 0 seeds the first forward pass.
+    ///
+    /// With a JSON constraint, a step that finds no valid token records
+    /// [`Self::constraint_error`] and returns the constraint's first EOS id
+    /// without adding it to the sequence; use [`Self::try_step`] to get the
+    /// error directly.
     pub fn step(&mut self, rng_val: f32) -> GenerationStep {
+        match self.try_step(rng_val) {
+            Ok(step) => step,
+            Err(error) => {
+                let token_id = self
+                    .constraint
+                    .as_ref()
+                    .and_then(|c| c.eos_tokens().first().copied())
+                    .unwrap_or(0);
+                self.constraint_error = Some(error);
+                GenerationStep {
+                    token_id,
+                    logits: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// Like [`Self::step`], but returns constraint failures as errors. On
+    /// error no token is added and the logits stay pending for a retry.
+    pub fn try_step(&mut self, rng_val: f32) -> Result<GenerationStep, ConstraintError> {
         let last_token = *self.tokens.last().unwrap_or(&0);
 
         // Fast path: greedy decoding without repeat penalty can use
@@ -201,6 +251,7 @@ impl<'a> Generator<'a> {
         if self.pending_logits.is_none()
             && self.params.temperature == 0.0
             && self.params.repeat_penalty == 1.0
+            && self.constraint.is_none()
         {
             let (token_id, _logit_val) = self.model.forward_greedy(last_token, self.position);
 
@@ -212,10 +263,10 @@ impl<'a> Generator<'a> {
             }
 
             // Return empty logits vec since we skipped full logits computation.
-            return GenerationStep {
+            return Ok(GenerationStep {
                 token_id,
                 logits: Vec::new(),
-            };
+            });
         }
 
         // Standard path: compute full logits for sampling or repeat penalty.
@@ -228,8 +279,29 @@ impl<'a> Generator<'a> {
         };
 
         // Apply sampling transforms
+        let raw = self.constraint.as_ref().map(|_| logits.clone());
         sampling::apply_repeat_penalty(&mut logits, &self.tokens, self.params.repeat_penalty);
         sampling::apply_temperature(&mut logits, self.params.temperature);
+
+        // Constrained: mask invalid continuations, then sample as usual.
+        if let Some(constraint) = self.constraint.as_mut() {
+            let chosen = if self.params.temperature == 0.0 {
+                constraint.select_greedy(&logits)
+            } else {
+                constraint
+                    .apply_mask(&mut logits)
+                    .map(|_| sampling::sample_with_params(&logits, &self.params, rng_val))
+            };
+            let token_id = match chosen.and_then(|id| constraint.advance(id).map(|_| id)) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.pending_logits = raw;
+                    return Err(error);
+                }
+            };
+            self.tokens.push(token_id);
+            return Ok(GenerationStep { token_id, logits });
+        }
 
         // Sample — priority: greedy > top_p > min_p > top_k > full nucleus
         let token_id = if self.params.temperature == 0.0 {
@@ -251,7 +323,7 @@ impl<'a> Generator<'a> {
             self.ngram_cache.record(&self.tokens);
         }
 
-        GenerationStep { token_id, logits }
+        Ok(GenerationStep { token_id, logits })
     }
 
     /// Attempt speculative decoding: look up draft tokens from the n-gram
@@ -536,16 +608,33 @@ impl<'a> Generator<'a> {
             }
 
             // Normal (non-speculative) step.
-            let result = self.step(rng());
+            let result = match self.try_step(rng()) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.constraint_error = Some(error);
+                    break;
+                }
+            };
             generated.push(result.token_id);
 
             // Check EOS
-            if self.model.config().is_eos_token(result.token_id, eos_token) {
+            if self.model.config().is_eos_token(result.token_id, eos_token)
+                || self
+                    .constraint
+                    .as_ref()
+                    .is_some_and(|c| c.eos_tokens().contains(&result.token_id))
+            {
                 break;
             }
 
             // Callback — return false to stop
             if !on_token(result.token_id, step) {
+                break;
+            }
+
+            // A closed JSON value can only be followed by EOS: stop now
+            // rather than spend a forward pass on it.
+            if self.constraint.as_ref().is_some_and(|c| c.must_end()) {
                 break;
             }
 
@@ -648,6 +737,56 @@ mod tests {
         };
 
         Model::new(config, weights)
+    }
+
+    #[test]
+    fn test_json_constraint_greedy_and_sampled() {
+        use crate::json_constraint::{JsonConstraint, JsonSchema, TokenBytes};
+        use std::sync::Arc;
+        // id 0 = EOS; the rest are single JSON bytes.
+        let bytes: &[u8] = b"[],7x-5";
+        let mut table: Vec<Option<Vec<u8>>> = vec![None];
+        table.extend(bytes.iter().map(|&b| Some(vec![b])));
+        let vocab = Arc::new(TokenBytes::new(table));
+        let schema = Arc::new(
+            JsonSchema::parse(r#"{"type":"array","items":{"enum":[7,5]},"maxItems":3}"#)
+                .expect("schema"),
+        );
+        for temperature in [0.0, 0.9] {
+            let mut model = tiny_model();
+            let params = SamplingParams {
+                temperature,
+                top_p: 1.0,
+                top_k: 0,
+                repeat_penalty: 1.0,
+                ..Default::default()
+            };
+            let mut gen = Generator::new(&mut model, params);
+            let constraint =
+                JsonConstraint::new(schema.clone(), vocab.clone(), vec![0]).expect("constraint");
+            gen.set_json_constraint(Some(constraint));
+            let mut seed = 7u32;
+            let generated = gen.generate(
+                &[1],
+                12,
+                Some(0),
+                || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed as f32 / u32::MAX as f32
+                },
+                |_, _| true,
+            );
+            let c = gen.json_constraint().expect("constraint");
+            assert!(gen.constraint_error().is_none());
+            assert!(c.is_complete(), "temperature {temperature}: {generated:?}");
+            let text: String = generated
+                .iter()
+                .filter(|&&id| id != 0)
+                .map(|&id| bytes[id as usize - 1] as char)
+                .collect();
+            let value: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+            assert!(value.as_array().is_some_and(|a| a.len() <= 3), "{text}");
+        }
     }
 
     #[test]

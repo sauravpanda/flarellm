@@ -21,6 +21,7 @@ pub mod config;
 pub mod decision;
 pub mod error;
 pub mod generate;
+pub mod json_constraint;
 pub mod kv_cache;
 pub mod lora;
 pub mod memory;

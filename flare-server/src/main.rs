@@ -19,6 +19,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
 use flare_core::generate::Generator;
+use flare_core::json_constraint::{JsonConstraint, JsonSchema, TokenBytes};
 use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
@@ -26,7 +27,7 @@ use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 use flare_loader::weights::load_model_weights;
 
-use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
+use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat};
 
 /// CLI arguments for the Flare server.
 #[derive(Parser, Debug)]
@@ -67,6 +68,8 @@ struct AppState {
     tokenizer: Option<TokenizerState>,
     /// Chat template for formatting messages.
     chat_template: Option<ChatTemplate>,
+    /// Token bytes for `response_format: json_schema`, built on first use.
+    json_vocab: std::sync::OnceLock<Arc<TokenBytes>>,
 }
 
 /// Build the application router. Extracted for testability.
@@ -117,6 +120,7 @@ async fn main() {
         model,
         tokenizer,
         chat_template,
+        json_vocab: Default::default(),
     });
 
     let addr = format!("{}:{}", args.host, port);
@@ -259,10 +263,94 @@ fn model_not_loaded_error() -> Response {
 /// How long a request will wait for the model lock before returning 503.
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn bad_request(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": { "message": message, "type": "invalid_request_error", "code": 400 }
+        })),
+    )
+        .into_response()
+}
+
+/// Compile `response_format` into a schema. `Ok(None)` for plain text.
+fn requested_schema(req: &ChatCompletionRequest) -> Result<Option<Arc<JsonSchema>>, String> {
+    match &req.response_format {
+        None | Some(ResponseFormat::Text) => Ok(None),
+        Some(ResponseFormat::JsonObject) => Err(
+            "response_format json_object is not supported; use json_schema with a schema".into(),
+        ),
+        Some(ResponseFormat::JsonSchema { json_schema }) => {
+            JsonSchema::from_value(&json_schema.schema)
+                .map(|schema| Some(Arc::new(schema)))
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Per-request constraint, sharing token bytes across requests.
+fn json_constraint(
+    state: &AppState,
+    schema: &Arc<JsonSchema>,
+    tokenizer: &TokenizerState,
+    model: &Model,
+) -> Result<JsonConstraint, String> {
+    let len = model.config().vocab_size;
+    let vocab = state
+        .json_vocab
+        .get_or_init(|| {
+            Arc::new(TokenBytes::new(match tokenizer {
+                TokenizerState::Bpe(bpe) => bpe.token_bytes_table(len),
+                TokenizerState::Gguf(vocab) => {
+                    use flare_loader::tokenizer::TokenType;
+                    let skip: Vec<bool> = vocab
+                        .token_types
+                        .iter()
+                        .map(|t| {
+                            matches!(
+                                t,
+                                TokenType::Control | TokenType::Unknown | TokenType::Unused
+                            )
+                        })
+                        .collect();
+                    let byte_level = vocab.id_to_token.iter().any(|t| t.contains('\u{0120}'));
+                    flare_core::tokenizer::token_bytes_from_strings(
+                        &vocab.id_to_token,
+                        &skip,
+                        byte_level,
+                        len,
+                    )
+                }
+            }))
+        })
+        .clone();
+    let mut eos: Vec<u32> = get_eos(tokenizer).into_iter().collect();
+    for id in 0..len as u32 {
+        if model.config().is_eos_token(id, None) && !eos.contains(&id) {
+            eos.push(id);
+        }
+    }
+    JsonConstraint::new(schema.clone(), vocab, eos).map_err(|e| e.to_string())
+}
+
+fn constraint_failure(message: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({
+            "error": { "message": message, "type": "json_constraint_error", "code": 422 }
+        })),
+    )
+        .into_response()
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let schema = match requested_schema(&req) {
+        Ok(schema) => schema,
+        Err(message) => return bad_request(&message),
+    };
     let model_mutex = match &state.model {
         Some(m) => m,
         None => return model_not_loaded_error(),
@@ -284,11 +372,31 @@ async fn chat_completions(
         .unwrap_or(&state.model_name)
         .to_string();
 
+    let request = Request {
+        model_name: &model_name,
+        req: &req,
+        model_mutex,
+        tokenizer,
+        template,
+        state: &state,
+        schema: schema.as_ref(),
+    };
     if req.stream {
-        stream_response(&model_name, &req, model_mutex, tokenizer, template).await
+        stream_response(request).await
     } else {
-        non_stream_response(&model_name, &req, model_mutex, tokenizer, template).await
+        non_stream_response(request).await
     }
+}
+
+/// Everything one chat completion needs.
+struct Request<'a> {
+    model_name: &'a str,
+    req: &'a ChatCompletionRequest,
+    model_mutex: &'a Mutex<Model>,
+    tokenizer: &'a TokenizerState,
+    template: &'a ChatTemplate,
+    state: &'a AppState,
+    schema: Option<&'a Arc<JsonSchema>>,
 }
 
 /// Convert OpenAI-style messages to chat messages and format with template.
@@ -360,6 +468,22 @@ fn get_eos(tokenizer: &TokenizerState) -> Option<u32> {
     }
 }
 
+/// `length` when the token budget ended the response, or when a JSON
+/// constraint was set and the value is incomplete; otherwise `stop`.
+fn finish_reason(
+    constrained: bool,
+    gen: &Generator<'_>,
+    generated: usize,
+    max_tokens: usize,
+) -> &'static str {
+    let complete = gen.json_constraint().is_some_and(|c| c.is_complete());
+    if (constrained && !complete) || (!constrained && generated >= max_tokens) {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
 /// Simple xorshift32 RNG.
 fn make_rng() -> impl FnMut() -> f32 {
     let mut state: u32 = 0xDEADBEEF
@@ -390,13 +514,16 @@ fn server_busy_error() -> Response {
         .into_response()
 }
 
-async fn non_stream_response(
-    model_name: &str,
-    req: &ChatCompletionRequest,
-    model_mutex: &Mutex<Model>,
-    tokenizer: &TokenizerState,
-    template: &ChatTemplate,
-) -> Response {
+async fn non_stream_response(request: Request<'_>) -> Response {
+    let Request {
+        model_name,
+        req,
+        model_mutex,
+        tokenizer,
+        template,
+        state,
+        schema,
+    } = request;
     let mut model = match timeout(INFERENCE_TIMEOUT, model_mutex.lock()).await {
         Ok(guard) => guard,
         Err(_) => return server_busy_error(),
@@ -426,9 +553,16 @@ async fn non_stream_response(
         ..Default::default()
     };
 
+    let constraint = match schema.map(|s| json_constraint(state, s, tokenizer, &model)) {
+        Some(Ok(c)) => Some(c),
+        Some(Err(message)) => return bad_request(&message),
+        None => None,
+    };
     model.reset();
     let mut rng = make_rng();
     let mut gen = Generator::new(&mut model, params);
+    let constrained = constraint.is_some();
+    gen.set_json_constraint(constraint);
 
     let mut collected = String::new();
     let mut stream = TextStream::default();
@@ -445,24 +579,30 @@ async fn non_stream_response(
         },
     );
 
+    if let Some(error) = gen.constraint_error() {
+        return constraint_failure(&error.to_string());
+    }
+    // Truncated constrained output is reported as `length`, never `stop`.
+    let finish = finish_reason(constrained, &gen, generated.len(), req.max_tokens);
     let completion_tokens = generated.len();
 
-    Json(ChatCompletionResponse::new(
-        model_name,
-        collected,
-        prompt_token_count,
-        completion_tokens,
-    ))
+    Json(
+        ChatCompletionResponse::new(model_name, collected, prompt_token_count, completion_tokens)
+            .with_finish_reason(finish),
+    )
     .into_response()
 }
 
-async fn stream_response(
-    model_name: &str,
-    req: &ChatCompletionRequest,
-    model_mutex: &Mutex<Model>,
-    tokenizer: &TokenizerState,
-    template: &ChatTemplate,
-) -> Response {
+async fn stream_response(request: Request<'_>) -> Response {
+    let Request {
+        model_name,
+        req,
+        model_mutex,
+        tokenizer,
+        template,
+        state,
+        schema,
+    } = request;
     let mut model = match timeout(INFERENCE_TIMEOUT, model_mutex.lock()).await {
         Ok(guard) => guard,
         Err(_) => return server_busy_error(),
@@ -508,12 +648,19 @@ async fn stream_response(
     }
 
     // Run the actual generation, appending one SSE event per token.
+    let constraint = match schema.map(|s| json_constraint(state, s, tokenizer, &model)) {
+        Some(Ok(c)) => Some(c),
+        Some(Err(message)) => return bad_request(&message),
+        None => None,
+    };
     model.reset();
     let mut rng = make_rng();
     let mut gen = Generator::new(&mut model, params);
+    let constrained = constraint.is_some();
+    gen.set_json_constraint(constraint);
 
     let mut stream = TextStream::default();
-    gen.generate(
+    let generated = gen.generate(
         &prompt_tokens,
         max_tokens,
         eos_token,
@@ -530,9 +677,14 @@ async fn stream_response(
         },
     );
 
-    // Finish chunk (finish_reason = "stop") then the OpenAI [DONE] sentinel.
+    if let Some(error) = gen.constraint_error() {
+        return constraint_failure(&error.to_string());
+    }
+    let finish = finish_reason(constrained, &gen, generated.len(), max_tokens);
+
+    // Finish chunk (finish_reason = "stop" or "length") then the OpenAI [DONE] sentinel.
     let done_chunk =
-        ChatCompletionChunk::new_delta(&model_name_owned, &id, None, Some("stop".to_string()));
+        ChatCompletionChunk::new_delta(&model_name_owned, &id, None, Some(finish.to_string()));
     if let Ok(json) = serde_json::to_string(&done_chunk) {
         events.push(format!("data: {json}\n\n"));
     }
@@ -579,7 +731,55 @@ mod tests {
             model: None,
             tokenizer: None,
             chat_template: None,
+            json_vocab: Default::default(),
         })
+    }
+
+    async fn post_chat(body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = app(test_state())
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_response_format_schema_is_validated_before_inference() {
+        let messages = serde_json::json!([{ "role": "user", "content": "hi" }]);
+        let (status, body) = post_chat(serde_json::json!({
+            "messages": messages,
+            "response_format": { "type": "json_schema", "json_schema": { "name": "x", "schema": { "type": "string", "pattern": "a+" } } }
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pattern"));
+        let (status, _) = post_chat(serde_json::json!({
+            "messages": messages, "response_format": { "type": "json_object" }
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A supported schema passes validation and reaches the model check.
+        let (status, _) = post_chat(serde_json::json!({
+            "messages": messages,
+            "response_format": { "type": "json_schema", "json_schema": { "schema": { "type": "object", "properties": { "a": { "type": "string" } } } } }
+        }))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = post_chat(serde_json::json!({
+            "messages": messages, "response_format": { "type": "text" }
+        }))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
 use flare_core::generate::Generator;
+use flare_core::json_constraint::{ConstraintError, JsonConstraint, JsonSchema, TokenBytes};
 use flare_core::model::Model;
 use flare_core::sampling::{self, SamplingParams};
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
@@ -461,6 +462,13 @@ pub struct FlareEngine {
     /// multi-byte UTF-8 sequences (e.g. CJK, emoji) are reassembled correctly
     /// before being returned to the caller.  Cleared by `reset()`.
     utf8_byte_buf: Vec<u8>,
+    // --- Constrained JSON decoding ---
+    /// JSON-schema constraint for the next streams; cleared by `reset()`.
+    json_constraint: Option<JsonConstraint>,
+    /// Why constrained decoding stopped, if it failed.
+    json_error: Option<String>,
+    /// Token bytes from the GGUF vocabulary, built on first use.
+    json_vocab: Option<std::sync::Arc<TokenBytes>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +667,9 @@ impl FlareLoader {
             top_logprobs_n: 0,
             top_logprobs_data: Vec::new(),
             utf8_byte_buf: Vec::new(),
+            json_constraint: None,
+            json_error: None,
+            json_vocab: None,
         })
     }
 }
@@ -881,6 +892,9 @@ impl FlareEngine {
             top_logprobs_n: 0,
             top_logprobs_data: Vec::new(),
             utf8_byte_buf: Vec::new(),
+            json_constraint: None,
+            json_error: None,
+            json_vocab: None,
         })
     }
 
@@ -1208,6 +1222,8 @@ impl FlareEngine {
         self.top_logprobs_data.clear();
         self.stream_stop_reason.clear();
         self.utf8_byte_buf.clear();
+        self.json_constraint = None;
+        self.json_error = None;
     }
 
     /// Experimental text-only bounded decision. Runs exactly one CPU prefill,
@@ -1229,6 +1245,91 @@ impl FlareEngine {
         })();
         self.reset();
         result
+    }
+
+    /// Constrain the following streams (`begin_stream*` + `next_token*`) to
+    /// one JSON value matching `schema_json`, using the GGUF vocabulary.
+    /// Models with byte-level BPE should use
+    /// [`Self::set_json_schema_with_tokenizer`]. See `flare_core::json_constraint`
+    /// for the supported schema subset; unsupported or unsatisfiable schemas
+    /// throw. Speculative paths are not used by the streaming API. The
+    /// constraint stays until `clear_json_schema()` or `reset()`.
+    #[wasm_bindgen]
+    pub fn set_json_schema(&mut self, schema_json: &str) -> Result<(), JsError> {
+        let vocab = match &self.json_vocab {
+            Some(vocab) => vocab.clone(),
+            None => {
+                let gguf = self
+                    .gguf_vocab
+                    .as_ref()
+                    .ok_or_else(|| JsError::new("JSON constraints need a tokenizer vocabulary"))?;
+                let byte_level = serde_json::from_str::<serde_json::Value>(&self.metadata_json)
+                    .ok()
+                    .and_then(|m| {
+                        m.get("tokenizer.ggml.model")
+                            .and_then(|v| v.as_str())
+                            .map(|v| v == "gpt2")
+                    })
+                    .unwrap_or(false);
+                let skip: Vec<bool> = gguf
+                    .token_types
+                    .iter()
+                    .map(|t| {
+                        matches!(
+                            t,
+                            flare_loader::tokenizer::TokenType::Control
+                                | flare_loader::tokenizer::TokenType::Unknown
+                                | flare_loader::tokenizer::TokenType::Unused
+                        )
+                    })
+                    .collect();
+                let table = flare_core::tokenizer::token_bytes_from_strings(
+                    &gguf.id_to_token,
+                    &skip,
+                    byte_level,
+                    self.model.config().vocab_size,
+                );
+                let vocab = std::sync::Arc::new(TokenBytes::new(table));
+                self.json_vocab = Some(vocab.clone());
+                vocab
+            }
+        };
+        self.install_json_schema(vocab, schema_json)
+    }
+
+    /// Like [`Self::set_json_schema`], with token bytes from a HuggingFace
+    /// tokenizer (required for byte-level BPE models such as Qwen3/SmolLM2).
+    #[wasm_bindgen]
+    pub fn set_json_schema_with_tokenizer(
+        &mut self,
+        tokenizer: &FlareTokenizer,
+        schema_json: &str,
+    ) -> Result<(), JsError> {
+        let vocab = tokenizer.json_vocab(self.model.config().vocab_size);
+        self.install_json_schema(vocab, schema_json)
+    }
+
+    /// Remove the JSON constraint.
+    #[wasm_bindgen]
+    pub fn clear_json_schema(&mut self) {
+        self.json_constraint = None;
+        self.json_error = None;
+    }
+
+    /// Whether the current stream has produced one complete JSON value that
+    /// satisfies the schema. False without a constraint, while the value is
+    /// still open, and when the token budget ran out first.
+    #[wasm_bindgen(getter)]
+    pub fn json_complete(&self) -> bool {
+        self.json_constraint
+            .as_ref()
+            .is_some_and(|c| c.is_complete())
+    }
+
+    /// The error that stopped constrained decoding, if any.
+    #[wasm_bindgen(getter)]
+    pub fn json_error(&self) -> Option<String> {
+        self.json_error.clone()
     }
 
     /// Get the vocabulary size of the loaded model.
@@ -2215,6 +2316,74 @@ impl FlareEngine {
         }
         // Reset stop-sequence accumulator for this stream.
         self.stream_text_accum.clear();
+        if let Some(constraint) = self.json_constraint.as_mut() {
+            constraint.reset();
+        }
+        self.json_error = None;
+    }
+
+    /// Choose the next streaming token from raw logits: repetition penalty,
+    /// temperature, optional JSON-schema mask, then sampling.
+    fn select_stream_token(&mut self, raw_logits: &[f32]) -> Result<u32, ConstraintError> {
+        let params = self.stream_params.clone();
+        let plain_greedy = params.temperature == 0.0 && params.repeat_penalty == 1.0;
+        if plain_greedy && self.json_constraint.is_none() {
+            return Ok(sampling::sample_greedy(raw_logits));
+        }
+        let mut logits = raw_logits.to_vec();
+        let mut rng_val = 0.0;
+        if !plain_greedy {
+            // Apply repetition penalty before temperature so penalty operates on
+            // raw logits (consistent with Generator::step and the llama.cpp convention).
+            sampling::apply_repeat_penalty(
+                &mut logits,
+                &self.stream_recent_tokens,
+                params.repeat_penalty,
+            );
+            sampling::apply_temperature(&mut logits, params.temperature);
+            self.stream_rng_state = self
+                .stream_rng_state
+                .wrapping_mul(1664525)
+                .wrapping_add(1013904223);
+            rng_val = (self.stream_rng_state as f32) / (u32::MAX as f32);
+        }
+        match self.json_constraint.as_mut() {
+            None => Ok(sampling::sample_with_params(&logits, &params, rng_val)),
+            Some(constraint) => {
+                let id = if params.temperature == 0.0 {
+                    constraint.select_greedy(&logits)?
+                } else {
+                    constraint.apply_mask(&mut logits)?;
+                    sampling::sample_with_params(&logits, &params, rng_val)
+                };
+                constraint.advance(id)?;
+                Ok(id)
+            }
+        }
+    }
+
+    fn json_eos_tokens(&self) -> Vec<u32> {
+        let mut eos: Vec<u32> = self.eos_token_id.into_iter().collect();
+        if self.model.config().architecture == flare_core::config::Architecture::Qwen3
+            && !eos.contains(&151643)
+        {
+            eos.push(151643);
+        }
+        eos
+    }
+
+    fn install_json_schema(
+        &mut self,
+        vocab: std::sync::Arc<TokenBytes>,
+        schema_json: &str,
+    ) -> Result<(), JsError> {
+        let schema = JsonSchema::parse(schema_json).map_err(|e| JsError::new(&e.to_string()))?;
+        let constraint =
+            JsonConstraint::new(std::sync::Arc::new(schema), vocab, self.json_eos_tokens())
+                .map_err(|e| JsError::new(&e.to_string()))?;
+        self.json_constraint = Some(constraint);
+        self.json_error = None;
+        Ok(())
     }
 
     /// Async variant of [`Self::begin_stream_impl`].  Wraps the sync
@@ -2268,38 +2437,16 @@ impl FlareEngine {
             self.top_logprobs_data =
                 compute_top_logprobs(&self.last_logits, self.top_logprobs_n as usize);
         }
-        let token_id =
-            if self.stream_params.temperature == 0.0 && self.stream_params.repeat_penalty == 1.0 {
-                sampling::sample_greedy(&raw_logits)
-            } else {
-                let mut logits = raw_logits.clone();
-                // Apply repetition penalty before temperature so penalty operates on
-                // raw logits (consistent with Generator::step and the llama.cpp convention).
-                sampling::apply_repeat_penalty(
-                    &mut logits,
-                    &self.stream_recent_tokens,
-                    self.stream_params.repeat_penalty,
-                );
-                sampling::apply_temperature(&mut logits, self.stream_params.temperature);
-                // Advance LCG RNG state for this token.
-                self.stream_rng_state = self
-                    .stream_rng_state
-                    .wrapping_mul(1664525)
-                    .wrapping_add(1013904223);
-                let rng_val = (self.stream_rng_state as f32) / (u32::MAX as f32);
-                // Mirror Generator::step() priority: top_p > min_p > top_k > full nucleus
-                if self.stream_params.temperature == 0.0 {
-                    sampling::sample_greedy(&logits)
-                } else if self.stream_params.top_p < 1.0 {
-                    sampling::sample_top_p(&logits, self.stream_params.top_p, rng_val)
-                } else if self.stream_params.min_p > 0.0 {
-                    sampling::sample_min_p(&logits, self.stream_params.min_p, rng_val)
-                } else if self.stream_params.top_k > 0 {
-                    sampling::sample_top_k(&logits, self.stream_params.top_k, rng_val)
-                } else {
-                    sampling::sample_top_p(&logits, 1.0, rng_val)
-                }
-            };
+        let token_id = match self.select_stream_token(&raw_logits) {
+            Ok(id) => id,
+            Err(error) => {
+                self.stream_pending_logits = Some(raw_logits);
+                self.stream_done = true;
+                self.stream_stop_reason = "error".to_string();
+                self.json_error = Some(error.to_string());
+                return None;
+            }
+        };
 
         self.stream_last_token = token_id;
         self.kv_pos = self.stream_pos;
@@ -2341,7 +2488,11 @@ impl FlareEngine {
             }
         }
 
-        if self.stream_remaining == 0 {
+        if self.json_constraint.as_ref().is_some_and(|c| c.must_end()) {
+            // The JSON value is closed; only EOS could follow.
+            self.stream_done = true;
+            self.stream_stop_reason = "eos".to_string();
+        } else if self.stream_remaining == 0 {
             self.stream_done = true;
             self.stream_stop_reason = "length".to_string();
         }
@@ -2406,34 +2557,16 @@ impl FlareEngine {
             self.top_logprobs_data =
                 compute_top_logprobs(&self.last_logits, self.top_logprobs_n as usize);
         }
-        let token_id =
-            if self.stream_params.temperature == 0.0 && self.stream_params.repeat_penalty == 1.0 {
-                sampling::sample_greedy(&raw_logits)
-            } else {
-                let mut logits = raw_logits.clone();
-                sampling::apply_repeat_penalty(
-                    &mut logits,
-                    &self.stream_recent_tokens,
-                    self.stream_params.repeat_penalty,
-                );
-                sampling::apply_temperature(&mut logits, self.stream_params.temperature);
-                self.stream_rng_state = self
-                    .stream_rng_state
-                    .wrapping_mul(1664525)
-                    .wrapping_add(1013904223);
-                let rng_val = (self.stream_rng_state as f32) / (u32::MAX as f32);
-                if self.stream_params.temperature == 0.0 {
-                    sampling::sample_greedy(&logits)
-                } else if self.stream_params.top_p < 1.0 {
-                    sampling::sample_top_p(&logits, self.stream_params.top_p, rng_val)
-                } else if self.stream_params.min_p > 0.0 {
-                    sampling::sample_min_p(&logits, self.stream_params.min_p, rng_val)
-                } else if self.stream_params.top_k > 0 {
-                    sampling::sample_top_k(&logits, self.stream_params.top_k, rng_val)
-                } else {
-                    sampling::sample_top_p(&logits, 1.0, rng_val)
-                }
-            };
+        let token_id = match self.select_stream_token(&raw_logits) {
+            Ok(id) => id,
+            Err(error) => {
+                self.stream_pending_logits = Some(raw_logits);
+                self.stream_done = true;
+                self.stream_stop_reason = "error".to_string();
+                self.json_error = Some(error.to_string());
+                return Err(js_sys::Error::new(&error.to_string()).into());
+            }
+        };
 
         self.stream_last_token = token_id;
         self.kv_pos = self.stream_pos;
@@ -2471,7 +2604,11 @@ impl FlareEngine {
             }
         }
 
-        if self.stream_remaining == 0 {
+        if self.json_constraint.as_ref().is_some_and(|c| c.must_end()) {
+            // The JSON value is closed; only EOS could follow.
+            self.stream_done = true;
+            self.stream_stop_reason = "eos".to_string();
+        } else if self.stream_remaining == 0 {
             self.stream_done = true;
             self.stream_stop_reason = "length".to_string();
         }
@@ -3188,6 +3325,9 @@ impl FlareProgressiveLoader {
             top_logprobs_n: 0,
             top_logprobs_data: Vec::new(),
             utf8_byte_buf: Vec::new(),
+            json_constraint: None,
+            json_error: None,
+            json_vocab: None,
         })
     }
 }
@@ -3212,6 +3352,20 @@ impl FlareProgressiveLoader {
 #[wasm_bindgen]
 pub struct FlareTokenizer {
     inner: BpeTokenizer,
+    /// Token bytes for constrained decoding, built on first use.
+    json_vocab: std::cell::RefCell<Option<std::sync::Arc<TokenBytes>>>,
+}
+
+impl FlareTokenizer {
+    fn json_vocab(&self, len: usize) -> std::sync::Arc<TokenBytes> {
+        let mut cached = self.json_vocab.borrow_mut();
+        if let Some(vocab) = cached.as_ref().filter(|v| v.len() == len) {
+            return vocab.clone();
+        }
+        let vocab = std::sync::Arc::new(TokenBytes::new(self.inner.token_bytes_table(len)));
+        *cached = Some(vocab.clone());
+        vocab
+    }
 }
 
 #[wasm_bindgen]
@@ -3221,7 +3375,10 @@ impl FlareTokenizer {
     pub fn from_json(json: &str) -> Result<FlareTokenizer, JsError> {
         let inner = BpeTokenizer::from_json(json)
             .map_err(|e| JsError::new(&format!("tokenizer load error: {e}")))?;
-        Ok(FlareTokenizer { inner })
+        Ok(FlareTokenizer {
+            inner,
+            json_vocab: Default::default(),
+        })
     }
 
     /// Encode text to a sequence of token IDs.
@@ -3472,6 +3629,7 @@ pub async fn storage_estimate() -> Result<JsValue, JsValue> {
 mod tests;
 
 // The source context is a positional limit, not a browser allocation budget.
+// Applied only when the caller does not pass an explicit context length.
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
     if config.architecture == flare_core::config::Architecture::Qwen3 {
         config.max_seq_len = config.max_seq_len.min(512);

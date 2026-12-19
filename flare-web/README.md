@@ -174,6 +174,15 @@ previous low-level experimental demo. Run `npm run test:sdk` after building.
 For the installed tarball browser test, see `tests/browser/README.md`. Broader CI
 and release checks are tracked in #521 and #532.
 
+## Constrained JSON
+
+Pass `jsonSchema` to `generate`/`chat` to get one JSON value that matches a
+documented schema subset (objects, arrays, strings, numbers, integers,
+booleans, null, `enum`/`const`, `required`, length and item limits). The result
+adds `jsonComplete` and, when complete, the parsed `json`; output cut off by
+`maxTokens` is never marked complete. Unsupported keywords reject with reason
+`INVALID_SCHEMA`. See [JSON.md](../JSON.md).
+
 ## Experimental bounded decisions
 
 Use `flare.decide({ state, question, choices })` to score 2–8 text choices with

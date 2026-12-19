@@ -168,6 +168,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - Progressive inference with a partially loaded model (native core API).
 - Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md)).
 - Chat templates: Llama3, ChatML, Qwen3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Experimental bounded decisions](DECISIONS.md): scores 2–8 choices with one Qwen3 CPU prefill.
 
 ### Compute backends
