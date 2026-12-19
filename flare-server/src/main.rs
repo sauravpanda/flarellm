@@ -23,7 +23,7 @@ use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_loader::gguf::{GgufFile, MetadataValue};
-use flare_loader::tokenizer::GgufVocab;
+use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 use flare_loader::weights::load_model_weights;
 
 use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
@@ -176,13 +176,24 @@ fn load_model_from_path(
             BpeTokenizer::from_file(path).map_err(|e| format!("Error loading tokenizer: {e}"))?;
         TokenizerState::Bpe(bpe)
     } else {
-        let vocab =
-            GgufVocab::from_gguf(&gguf).map_err(|e| format!("No tokenizer available: {e}"))?;
-        eprintln!(
-            "Using GGUF-embedded vocabulary ({} tokens, bos={:?}, eos={:?})",
-            vocab.vocab_size, vocab.bos_id, vocab.eos_id
-        );
-        TokenizerState::Gguf(vocab)
+        match GgufTokenizer::from_gguf(&gguf).map_err(|e| format!("No tokenizer available: {e}"))? {
+            GgufTokenizer::ByteLevelBpe(bpe) => {
+                eprintln!(
+                    "Using GGUF-embedded byte-level BPE ({} tokens, bos={:?}, eos={:?})",
+                    bpe.vocab_size(),
+                    bpe.bos_token_id(),
+                    bpe.eos_token_id()
+                );
+                TokenizerState::Bpe(bpe)
+            }
+            GgufTokenizer::SentencePiece(vocab) => {
+                eprintln!(
+                    "Using GGUF-embedded SentencePiece vocabulary ({} tokens, bos={:?}, eos={:?})",
+                    vocab.vocab_size, vocab.bos_id, vocab.eos_id
+                );
+                TokenizerState::Gguf(vocab)
+            }
+        }
     };
 
     // Detect chat template
@@ -310,11 +321,34 @@ fn encode_prompt(text: &str, tokenizer: &TokenizerState) -> Vec<u32> {
     }
 }
 
-/// Decode a single token ID to text.
-fn decode_token(token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
-    match tokenizer {
-        TokenizerState::Bpe(bpe) => bpe.decode(&[token_id]).ok(),
-        TokenizerState::Gguf(vocab) => Some(vocab.decode(&[token_id])),
+/// Incremental detokenizer: byte-level BPE tokens can end mid UTF-8 sequence
+/// (e.g. emoji), so bytes are held back until they form complete characters.
+#[derive(Default)]
+struct TextStream {
+    pending: Vec<u8>,
+}
+
+impl TextStream {
+    /// Decode one token, returning any newly completed text.
+    fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
+        match tokenizer {
+            TokenizerState::Bpe(bpe) => {
+                self.pending.extend(bpe.decode_bytes(&[token_id]).ok()?);
+                let valid = match std::str::from_utf8(&self.pending) {
+                    Ok(_) => self.pending.len(),
+                    // Invalid (not merely incomplete) bytes: flush lossily.
+                    Err(e) if e.error_len().is_some() => self.pending.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if valid == 0 {
+                    return None;
+                }
+                let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+                self.pending.drain(..valid);
+                Some(text)
+            }
+            TokenizerState::Gguf(vocab) => Some(vocab.decode(&[token_id])),
+        }
     }
 }
 
@@ -397,13 +431,14 @@ async fn non_stream_response(
     let mut gen = Generator::new(&mut model, params);
 
     let mut collected = String::new();
+    let mut stream = TextStream::default();
     let generated = gen.generate(
         &prompt_tokens,
         req.max_tokens,
         eos_token,
         &mut rng,
         |token_id, _step| {
-            if let Some(text) = decode_token(token_id, tokenizer) {
+            if let Some(text) = stream.push(token_id, tokenizer) {
                 collected.push_str(&text);
             }
             true
@@ -477,13 +512,14 @@ async fn stream_response(
     let mut rng = make_rng();
     let mut gen = Generator::new(&mut model, params);
 
+    let mut stream = TextStream::default();
     gen.generate(
         &prompt_tokens,
         max_tokens,
         eos_token,
         &mut rng,
         |token_id, _step| {
-            if let Some(text) = decode_token(token_id, tokenizer) {
+            if let Some(text) = stream.push(token_id, tokenizer) {
                 let chunk =
                     ChatCompletionChunk::new_delta(&model_name_owned, &id, Some(text), None);
                 if let Ok(json) = serde_json::to_string(&chunk) {

@@ -8,7 +8,7 @@ use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_loader::gguf::GgufFile;
-use flare_loader::tokenizer::GgufVocab;
+use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 use flare_loader::weights::load_model_weights;
 
 fn main() {
@@ -86,7 +86,7 @@ fn main() {
     eprintln!("Model loaded in {:.1}s", start.elapsed().as_secs_f32());
 
     // Load tokenizer (from file or GGUF metadata)
-    let tokenizer: Option<BpeTokenizer> = tokenizer_path.map(|path| {
+    let mut tokenizer: Option<BpeTokenizer> = tokenizer_path.map(|path| {
         eprintln!("Loading tokenizer from {}...", path);
         BpeTokenizer::from_file(path).unwrap_or_else(|e| {
             eprintln!("Error loading tokenizer: {}", e);
@@ -94,19 +94,29 @@ fn main() {
         })
     });
 
-    // Fall back to GGUF-embedded vocabulary for decoding
+    // Fall back to the GGUF-embedded tokenizer (byte-level BPE or SentencePiece)
     let gguf_vocab = if tokenizer.is_none() {
-        match GgufVocab::from_gguf(&gguf) {
-            Ok(vocab) => {
+        match GgufTokenizer::from_gguf(&gguf) {
+            Ok(GgufTokenizer::ByteLevelBpe(bpe)) => {
                 eprintln!(
-                    "Using GGUF-embedded vocabulary ({} tokens, bos={:?}, eos={:?})",
+                    "Using GGUF-embedded byte-level BPE ({} tokens, bos={:?}, eos={:?})",
+                    bpe.vocab_size(),
+                    bpe.bos_token_id(),
+                    bpe.eos_token_id()
+                );
+                tokenizer = Some(bpe);
+                None
+            }
+            Ok(GgufTokenizer::SentencePiece(vocab)) => {
+                eprintln!(
+                    "Using GGUF-embedded SentencePiece vocabulary ({} tokens, bos={:?}, eos={:?})",
                     vocab.vocab_size, vocab.bos_id, vocab.eos_id
                 );
                 Some(vocab)
             }
             Err(e) => {
                 eprintln!("No tokenizer available: {e}");
-                None
+                std::process::exit(1);
             }
         }
     } else {

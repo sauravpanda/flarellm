@@ -64,5 +64,9 @@ post-processor, added-token flag, decoder or BPE-model-option support. Parity is
 certified for the pinned original configuration and corpus, not arbitrary JSON.
 Unicode classification follows the Rust regex Unicode tables; future Unicode
 versions and additional configurations require independent reference validation.
-The embedded GGUF tokenizer is a separate, unchanged path. This does not resolve
+Byte-level BPE GGUFs (`tokenizer.ggml.model == "gpt2"`) reuse these pipelines
+via `BpeTokenizer::from_gguf_vocab`: `tokenizer.ggml.pre` `smollm` maps to the
+sequence above and `qwen2` to the Qwen3 pipeline; other `pre` values fail at
+load. `tests/gguf_bpe_tokenizer.rs` checks this fixture (and the Qwen3 one)
+reshaped as GGUF arrays against the same reference IDs. This does not resolve
 GGUF tensor layout #526, Q4_0 loading #529, or real-answer acceptance #520.

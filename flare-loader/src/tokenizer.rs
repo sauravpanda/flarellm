@@ -9,7 +9,97 @@
 
 use std::collections::HashMap;
 
+use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab};
+
 use crate::gguf::{GgufError, GgufFile, MetadataValue};
+
+/// `tokenizer.ggml.model`, if present (`"llama"` = SentencePiece,
+/// `"gpt2"` = byte-level BPE).
+pub fn gguf_tokenizer_model(gguf: &GgufFile) -> Option<&str> {
+    gguf.metadata
+        .get("tokenizer.ggml.model")
+        .and_then(|v| v.as_str())
+}
+
+/// A tokenizer built purely from GGUF-embedded metadata.
+pub enum GgufTokenizer {
+    /// SentencePiece-style vocabulary (`tokenizer.ggml.model == "llama"`).
+    SentencePiece(GgufVocab),
+    /// Byte-level BPE (`tokenizer.ggml.model == "gpt2"`), e.g. SmolLM2, Qwen.
+    ByteLevelBpe(BpeTokenizer),
+}
+
+impl GgufTokenizer {
+    /// Pick the tokenizer implementation from `tokenizer.ggml.model`.
+    /// Unsupported models are an error, never a silent fallback.
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
+        match gguf_tokenizer_model(gguf) {
+            Some("gpt2") => bpe_tokenizer_from_gguf(gguf).map(Self::ByteLevelBpe),
+            _ => GgufVocab::from_gguf(gguf).map(Self::SentencePiece),
+        }
+    }
+}
+
+fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>, GgufError> {
+    match gguf.metadata.get(key) {
+        Some(MetadataValue::Array(arr)) => arr
+            .iter()
+            .map(|v| match v {
+                MetadataValue::String(s) => Ok(s.clone()),
+                _ => Err(GgufError::InvalidFormat(format!(
+                    "{key} contains a non-string entry"
+                ))),
+            })
+            .collect(),
+        Some(_) => Err(GgufError::InvalidFormat(format!("{key} is not an array"))),
+        None => Err(GgufError::MissingMetadata(key.into())),
+    }
+}
+
+/// Build a byte-level BPE tokenizer from a GGUF with
+/// `tokenizer.ggml.model == "gpt2"` (tokens, merges, token types, `pre`).
+pub fn bpe_tokenizer_from_gguf(gguf: &GgufFile) -> Result<BpeTokenizer, GgufError> {
+    match gguf_tokenizer_model(gguf) {
+        Some("gpt2") => {}
+        other => {
+            return Err(GgufError::InvalidFormat(format!(
+                "expected tokenizer.ggml.model \"gpt2\", got {other:?}"
+            )))
+        }
+    }
+    let tokens = string_array(gguf, "tokenizer.ggml.tokens")?;
+    let merges = string_array(gguf, "tokenizer.ggml.merges")?;
+    let token_types: Vec<u32> = match gguf.metadata.get("tokenizer.ggml.token_type") {
+        Some(MetadataValue::Array(arr)) => arr
+            .iter()
+            .map(|v| match v {
+                MetadataValue::Uint32(t) => Ok(*t),
+                MetadataValue::Int32(t) => u32::try_from(*t).map_err(|_| {
+                    GgufError::InvalidFormat("negative tokenizer.ggml.token_type".into())
+                }),
+                _ => Err(GgufError::InvalidFormat(
+                    "tokenizer.ggml.token_type contains a non-integer entry".into(),
+                )),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => Vec::new(),
+    };
+    let pre = gguf
+        .metadata
+        .get("tokenizer.ggml.pre")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let id = |key: &str| gguf.metadata.get(key).and_then(|v| v.as_u32());
+    BpeTokenizer::from_gguf_vocab(GgufBpeVocab {
+        tokens: &tokens,
+        token_types: &token_types,
+        merges: &merges,
+        pre,
+        bos_id: id("tokenizer.ggml.bos_token_id"),
+        eos_id: id("tokenizer.ggml.eos_token_id"),
+    })
+    .map_err(|e| GgufError::InvalidFormat(e.to_string()))
+}
 
 /// Token type classifications from GGUF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +146,19 @@ pub struct GgufVocab {
 
 impl GgufVocab {
     /// Extract vocabulary from GGUF file metadata.
+    ///
+    /// Only SentencePiece vocabularies are handled here. A byte-level BPE
+    /// GGUF (`tokenizer.ggml.model == "gpt2"`) or any other explicit model is
+    /// rejected: use [`GgufTokenizer::from_gguf`] / [`bpe_tokenizer_from_gguf`].
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
+        match gguf_tokenizer_model(gguf) {
+            None | Some("llama") => {}
+            Some(other) => {
+                return Err(GgufError::InvalidFormat(format!(
+                    "GgufVocab supports SentencePiece (tokenizer.ggml.model \"llama\") only, got {other:?}"
+                )))
+            }
+        }
         // Extract token strings
         let tokens = match gguf.metadata.get("tokenizer.ggml.tokens") {
             Some(MetadataValue::Array(arr)) => arr
@@ -508,5 +610,100 @@ mod tests {
         let vocab = GgufVocab::from_gguf(&gguf).unwrap();
         assert_eq!(vocab.bos_id, None);
         assert_eq!(vocab.eos_id, None);
+    }
+
+    fn make_gpt2_gguf(pre: &str) -> GgufFile {
+        let strings = |v: &[&str]| {
+            MetadataValue::Array(
+                v.iter()
+                    .map(|s| MetadataValue::String((*s).into()))
+                    .collect(),
+            )
+        };
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "tokenizer.ggml.model".into(),
+            MetadataValue::String("gpt2".into()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.pre".into(),
+            MetadataValue::String(pre.into()),
+        );
+        metadata.insert(
+            "tokenizer.ggml.tokens".into(),
+            strings(&[
+                "<|endoftext|>",
+                "h",
+                "i",
+                "\u{120}",
+                "hi",
+                "\u{120}hi",
+                "\u{10A}",
+            ]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.token_type".into(),
+            MetadataValue::Array(
+                [3, 1, 1, 1, 1, 1, 1]
+                    .iter()
+                    .map(|t| MetadataValue::Int32(*t))
+                    .collect(),
+            ),
+        );
+        metadata.insert(
+            "tokenizer.ggml.merges".into(),
+            strings(&["h i", "\u{120} hi"]),
+        );
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".into(),
+            MetadataValue::Uint32(0),
+        );
+        GgufFile {
+            version: 3,
+            metadata,
+            tensors: Vec::new(),
+            tensor_data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn gpt2_gguf_builds_byte_level_bpe() {
+        use flare_core::tokenizer::Tokenizer;
+        let gguf = make_gpt2_gguf("smollm");
+        let tok = match GgufTokenizer::from_gguf(&gguf).unwrap() {
+            GgufTokenizer::ByteLevelBpe(t) => t,
+            GgufTokenizer::SentencePiece(_) => panic!("gpt2 must not use SentencePiece"),
+        };
+        assert_eq!(tok.encode("hi hi\n<|endoftext|>").unwrap(), [4, 5, 6, 0]);
+        assert_eq!(tok.decode(&[4, 5, 6]).unwrap(), "hi hi\n");
+        assert_eq!(tok.eos_token_id(), Some(0));
+    }
+
+    #[test]
+    fn sentencepiece_vocab_rejects_gpt2_and_unknown_models() {
+        assert!(GgufVocab::from_gguf(&make_gpt2_gguf("smollm")).is_err());
+        let mut gguf = make_test_gguf();
+        gguf.metadata.insert(
+            "tokenizer.ggml.model".into(),
+            MetadataValue::String("bert".into()),
+        );
+        assert!(GgufVocab::from_gguf(&gguf).is_err());
+        assert!(GgufTokenizer::from_gguf(&gguf).is_err());
+        gguf.metadata.insert(
+            "tokenizer.ggml.model".into(),
+            MetadataValue::String("llama".into()),
+        );
+        assert!(matches!(
+            GgufTokenizer::from_gguf(&gguf),
+            Ok(GgufTokenizer::SentencePiece(_))
+        ));
+    }
+
+    #[test]
+    fn gpt2_gguf_with_unsupported_pre_fails() {
+        let err = GgufTokenizer::from_gguf(&make_gpt2_gguf("deepseek-coder"))
+            .err()
+            .expect("unsupported pre must fail");
+        assert!(err.to_string().contains("deepseek-coder"));
     }
 }

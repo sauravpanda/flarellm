@@ -77,12 +77,13 @@ enum PreTokenizer {
     },
 }
 
+const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 impl PreTokenizer {
     fn from_json(value: Option<&serde_json::Value>) -> Result<Self, TokenizerError> {
         let Some(value) = value else {
             return Ok(Self::Legacy);
         };
-        const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
         if value["type"] == "Sequence"
             && value["pretokenizers"].as_array().is_some_and(|p| {
                 p.len() == 2
@@ -95,12 +96,7 @@ impl PreTokenizer {
                     && p[1]["use_regex"] == false
             })
         {
-            // Rust regex has no lookahead. Only the final whitespace alternative
-            // needs backtracking; the earlier newline alternative stays intact.
-            let pattern = QWEN_SPLIT.replace(r"\s+(?!\S)|\s+", r"(?P<space>\s+)");
-            let split = regex::Regex::new(&pattern)
-                .map_err(|e| TokenizerError::LoadError(e.to_string()))?;
-            return Ok(Self::Qwen3 { split });
+            return Self::qwen3();
         }
         let supported = value["type"] == "Sequence"
             && value["pretokenizers"].as_array().is_some_and(|parts| {
@@ -116,6 +112,21 @@ impl PreTokenizer {
                 "unsupported pre_tokenizer: expected Digits(individual_digits=true) followed by ByteLevel(add_prefix_space=false, use_regex=true)".into(),
             ));
         }
+        Self::digits_byte_level()
+    }
+
+    /// Qwen2/Qwen3 split regex followed by ByteLevel without its own regex.
+    fn qwen3() -> Result<Self, TokenizerError> {
+        // Rust regex has no lookahead. Only the final whitespace alternative
+        // needs backtracking; the earlier newline alternative stays intact.
+        let pattern = QWEN_SPLIT.replace(r"\s+(?!\S)|\s+", r"(?P<space>\s+)");
+        let split =
+            regex::Regex::new(&pattern).map_err(|e| TokenizerError::LoadError(e.to_string()))?;
+        Ok(Self::Qwen3 { split })
+    }
+
+    /// SmolLM2: Digits(individual_digits) followed by GPT-2 ByteLevel regex.
+    fn digits_byte_level() -> Result<Self, TokenizerError> {
         let compile = |pattern| {
             regex::Regex::new(pattern)
                 .map_err(|e| TokenizerError::LoadError(format!("pre-tokenizer regex: {e}")))
@@ -192,6 +203,27 @@ impl PreTokenizer {
         }
         pieces
     }
+}
+
+/// llama.cpp token type for control tokens (e.g. `<|im_start|>`).
+const GGUF_TOKEN_CONTROL: u32 = 3;
+/// llama.cpp token type for user-defined added tokens (e.g. Qwen `<think>`).
+const GGUF_TOKEN_USER_DEFINED: u32 = 4;
+
+/// Byte-level BPE vocabulary as embedded in GGUF metadata
+/// (`tokenizer.ggml.model == "gpt2"`).
+#[derive(Debug, Clone, Copy)]
+pub struct GgufBpeVocab<'a> {
+    /// `tokenizer.ggml.tokens`, indexed by token ID.
+    pub tokens: &'a [String],
+    /// `tokenizer.ggml.token_type`; empty when the key is absent.
+    pub token_types: &'a [u32],
+    /// `tokenizer.ggml.merges`, `"left right"` in priority order.
+    pub merges: &'a [String],
+    /// `tokenizer.ggml.pre`, selecting the pre-tokenizer.
+    pub pre: &'a str,
+    pub bos_id: Option<u32>,
+    pub eos_id: Option<u32>,
 }
 
 /// A working byte-level BPE tokenizer that loads from HuggingFace
@@ -349,6 +381,82 @@ impl BpeTokenizer {
             merge_ranks,
             special_tokens,
             special_token_strings,
+            bos_id,
+            eos_id,
+            pre_tokenizer: Box::new(pre_tokenizer),
+            normalize_nfc,
+        })
+    }
+
+    /// Build a byte-level BPE tokenizer from the vocabulary embedded in a GGUF
+    /// file whose `tokenizer.ggml.model` is `"gpt2"`.
+    ///
+    /// Supported `tokenizer.ggml.pre` values are those with reference-tested
+    /// pipelines: `"smollm"` (SmolLM/SmolLM2) and `"qwen2"` (Qwen2/2.5/3, with
+    /// NFC normalization as in their HF tokenizers). Anything else is a load
+    /// error rather than silently mis-tokenizing. Tokens typed control (3) or
+    /// user-defined (4) are matched whole and never split by BPE.
+    pub fn from_gguf_vocab(vocab: GgufBpeVocab<'_>) -> Result<Self, TokenizerError> {
+        let (pre_tokenizer, normalize_nfc) = match vocab.pre {
+            "smollm" => (PreTokenizer::digits_byte_level()?, false),
+            "qwen2" => (PreTokenizer::qwen3()?, true),
+            other => {
+                return Err(TokenizerError::LoadError(format!(
+                    "unsupported GGUF byte-level BPE pre-tokenizer {other:?} (supported: \"smollm\", \"qwen2\"); pass a tokenizer.json instead"
+                )))
+            }
+        };
+        if !vocab.token_types.is_empty() && vocab.token_types.len() != vocab.tokens.len() {
+            return Err(TokenizerError::LoadError(format!(
+                "GGUF token_type length {} does not match token count {}",
+                vocab.token_types.len(),
+                vocab.tokens.len()
+            )));
+        }
+        let id_of = |id: Option<u32>, what: &str| match id {
+            Some(id) if id as usize >= vocab.tokens.len() => Err(TokenizerError::LoadError(
+                format!("GGUF {what} token id {id} out of range"),
+            )),
+            other => Ok(other),
+        };
+        let bos_id = id_of(vocab.bos_id, "BOS")?;
+        let eos_id = id_of(vocab.eos_id, "EOS")?;
+
+        let mut token_to_id: HashMap<String, u32> = HashMap::with_capacity(vocab.tokens.len());
+        let mut id_to_token: HashMap<u32, String> = HashMap::with_capacity(vocab.tokens.len());
+        let mut special_tokens: HashMap<String, u32> = HashMap::new();
+        for (id, token) in vocab.tokens.iter().enumerate() {
+            let id = u32::try_from(id)
+                .map_err(|_| TokenizerError::LoadError("GGUF vocabulary too large".into()))?;
+            id_to_token.insert(id, token.clone());
+            // GGUF vocabularies may repeat strings (e.g. padding); first wins.
+            token_to_id.entry(token.clone()).or_insert(id);
+            let ty = vocab.token_types.get(id as usize).copied().unwrap_or(1);
+            if (ty == GGUF_TOKEN_CONTROL || ty == GGUF_TOKEN_USER_DEFINED) && !token.is_empty() {
+                special_tokens.entry(token.clone()).or_insert(id);
+            }
+        }
+
+        let mut merges = Vec::with_capacity(vocab.merges.len());
+        let mut merge_ranks = HashMap::with_capacity(vocab.merges.len());
+        for (rank, rule) in vocab.merges.iter().enumerate() {
+            let Some((a, b)) = rule.split_once(' ') else {
+                return Err(TokenizerError::LoadError(format!(
+                    "malformed GGUF merge rule {rank}: {rule:?}"
+                )));
+            };
+            let pair = (a.to_owned(), b.to_owned());
+            merge_ranks.entry(pair.clone()).or_insert(rank);
+            merges.push(pair);
+        }
+
+        Ok(Self {
+            vocab: token_to_id,
+            id_to_token,
+            merges,
+            merge_ranks,
+            special_token_strings: special_tokens.clone(),
+            special_tokens,
             bos_id,
             eos_id,
             pre_tokenizer: Box::new(pre_tokenizer),
