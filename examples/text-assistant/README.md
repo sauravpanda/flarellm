@@ -2,7 +2,7 @@
 
 Paste text, then choose **Summarize**, **Rewrite** or **Extract action items**.
 Everything runs in the browser through the public `@sauravpanda/flare` worker SDK
-(`Flare.init`, `loadModel`, `chat`, `cancel`, `dispose`). The pasted text and the
+(`Flare.init`, `loadModel`, `countTokens`, `chat`, `cancel`, `dispose`). The pasted text and the
 output never leave the page.
 
 It is also a test of Flare's usefulness: [evals/](evals/) holds 24 held-out
@@ -46,16 +46,21 @@ action-item guard.
 - **Worker SDK only.** Load, prefill and decode run in the SDK's module worker. The page
   tracks the longest gap between animation frames during each load and run
   (`maxStallMs`); it stayed at 9 ms (17 ms once) during prefill and decode.
-- **Progress and errors.** Byte progress during download. Failures map to a next step: a
+- **Progress and errors.** Byte progress during download; a cached model reports
+  "read from the browser cache" instead (the SDK's progress `source`). Failures map to a next step: a
   missing model or tokenizer → `npm run fetch-model`, offline without a cache, WebGPU
   failure → `?backend=cpu`, out of memory, worker crash → Retry.
 - **Streaming and controls.** Tokens stream into the output, one DOM write per frame.
-  **Stop** calls `AbortController.abort()` → `Flare.cancel()`, which settled in 22 ms
-  mid-generation and keeps the partial output. **Retry** reruns the last text and task;
-  the SDK has terminated the worker, so the model reloads from cache (1.6–3.0 s).
-  **Copy** and **Clear** do what they say.
-- **Context budget.** A main-thread `FlareTokenizer` (from `@sauravpanda/flare/wasm`)
-  counts the rendered prompt plus the answer reserve before anything is sent. The app
+  **Stop** calls `AbortController.abort()` → `Flare.cancel()`. The SDK stops
+  cooperatively between decode steps (or prefill chunks) and keeps the model loaded,
+  so the partial output stays and **Retry** starts at once without a reload. Only a
+  worker that does not stop within the SDK's timeout is terminated; the next request
+  then reloads from cache. **Copy** and **Clear** do what they say.
+- **Context budget.** `flare.countTokens` counts in the SDK worker with the model's own
+  tokenizer and chat template (`countTokens({ messages })` includes the template and
+  BOS), so there is no second tokenizer on the main thread and no safety margin. The
+  limit is the context the engine allocated (`flare.contextLength`). The live counter
+  under the input appears once the model is loaded. The app
   budget is **2,048 tokens** (prompt + answer) of the model's 8,192: a 657-token input
   (719 prompt tokens) already takes about 10 s to prefill on CPU, and quality falls off with length. Over-long
   input is rejected with the overage and a target length in tokens and characters. Empty
@@ -68,11 +73,13 @@ action-item guard.
 - **Privacy.** Every asset is same-origin. The page CSP and the server's worker CSP
   header set `connect-src 'self'`. The app makes only GET requests; prompts and outputs
   are never sent. Verified below.
-- **Offline.** `sw.js` caches the app shell, SDK, WASM and tokenizer. The SDK's own
-  `cache: true` keeps the GGUF in OPFS, verified against the pinned size and SHA-256
-  (`manifest`), so the service
-  worker passes `.gguf` requests through instead of storing 145 MB twice. After one
-  successful load, the page reloads and generates with the network off.
+- **Offline.** `sw.js` caches the app shell and the SDK's JavaScript modules. The SDK's
+  `cache: true` keeps the WASM (checked against its build hash), the tokenizer
+  (`tokenizerSha256`) and the GGUF (`manifest` size and SHA-256) in OPFS. The service
+  worker therefore passes `.wasm`, `.gguf` and `models/` requests through instead of
+  storing them twice. When the browser reports offline, the app starts the SDK with
+  `offline: true`, which never touches the network. After one successful load, the
+  page reloads and generates with the network off.
 - **Trial log.** After each result, **Accept** / **Reject** records task, decision, retry
   count and timings in `localStorage`, never text. **Download CSV** exports it. There is no
   telemetry.
@@ -139,6 +146,9 @@ load (load average above 150) and are not performance data.
 
 ### Behaviour checks (all passed)
 
+Recorded before the SDK made Stop cooperative. Since then Stop keeps the model
+loaded, and `scripts/measure.mjs` reports `reloadedAfterStop` (expected `false`).
+
 | Check | Result |
 |---|---|
 | Empty input | "Paste or type some text first." Model not called |
@@ -189,27 +199,28 @@ baseline.
 
 ## SDK usability notes (found building this)
 
-1. **No token counting or model limits on `Flare`.** The app loads the WASM and
-   tokenizer a second time on the main thread to count tokens. It hard-codes the 8,192
-   context because `max_seq_len` isn't exposed after `loadModel`. Overflow otherwise
-   shows up only as a generic `GENERATE` error after the request is sent.
-2. **No access to the rendered chat template.** The worker applies the GGUF template,
-   so the main-thread count approximates ChatML plus a 16-token safety margin.
-3. **Stop costs a model reload.** `cancel()` terminates the worker, so the next request
-   reparses the model from cache (1.6–3.0 s for 145 MB, more for larger models). A
-   cooperative stop between decode steps would avoid it.
-4. **Only the model is cached.** `cache: true` stores the GGUF, but not the tokenizer or
-   WASM, so offline use needs an app service worker. (Since #547 the model download is
-   checked against a size/SHA-256 `manifest`, and `ModelManager.has()` can query the
-   cache; the app uses both.)
-5. **Progress has no phase.** `onProgress` reports bytes, but a cached load and a
-   download look the same, and parse/GPU init after 100% shows nothing. The app checks
-   the cache itself to tell them apart.
-6. **`ttft` / timing data are not returned.** `GenerationResult` has no prefill/decode
-   timings; the app measures around `onToken`.
-7. **WASM `eval` import.** The generated bindings import `eval` (used only for a
-   `console.debug` path). It is harmless under a strict CSP (the call fails silently),
-   but it shows up in CSP audits.
+The SDK now addresses each note below, and this app uses the fixes. Note 5 is only
+partly addressed.
+
+1. **Token counting and model limits.** The app used to load the WASM and tokenizer a
+   second time on the main thread and hard-code the 8,192 context. It now calls
+   `flare.countTokens` and reads `flare.contextLength`. Overflow fails before
+   prefill with `reason: 'CONTEXT_OVERFLOW'`, and the model stays loaded.
+2. **Rendered chat template.** `countTokens({ messages })` counts the template the
+   worker actually applies, BOS included, so the 16-token safety margin is no
+   longer used.
+3. **Stop cost a model reload.** `cancel()` is now cooperative and keeps the model
+   loaded, so Retry no longer reparses the GGUF (1.6–3.0 s for 145 MB before the
+   change).
+4. **Only the model was cached.** With `cache: true` the SDK now also keeps the WASM
+   and tokenizer in OPFS (verified), and `offline: true` starts with no network. The
+   service worker only needs the app shell and SDK modules (`Flare.assetUrls()`).
+5. **Progress had no phase.** `onProgress` now reports `{ asset, source }`, so a
+   cache hit and a download differ. Parse and GPU initialization after 100% still
+   report nothing; `loadModel` resolves with `loadMs` once they finish.
+6. **Timing data.** `GenerationResult.timings` reports load, TTFT, prefill/decode
+   tokens per second and total time; the app records it with each run.
+7. **WASM `eval` import.** Removed: the bindings no longer import `eval`.
 
 ## Files
 
@@ -217,7 +228,7 @@ baseline.
 index.html, styles.css, src/app.js   UI
 src/config.js                        pinned model, budget, sampling
 src/tasks.js                         prompts, budget check, output cleanup, action-item guard
-sw.js                                offline cache for app/SDK/WASM/tokenizer
+sw.js                                offline cache for the app shell and SDK modules
 scripts/serve.mjs                    GET-only static server with request log and worker CSP
 scripts/fetch-model.mjs              download or link the pinned files, verify SHA-256
 scripts/install-local-sdk.mjs        npm-pack flare-web and install it

@@ -7,11 +7,13 @@ import vm from 'node:vm';
 const source = (await readFile(new URL('../dist/worker.js', import.meta.url), 'utf8')).replace(/^import .*;$/gm, '');
 const models = await import('../dist/models.js');
 const { FlareError } = await import('../dist/errors.js');
+const { sha256Hex } = await import('../dist/sha256.js');
 const report = (overrides = {}) => ({ status: 'complete', report: { name: 'fake', architecture: 'llama', loadable: true,
   compatibility: { cpu: { status: 'supported', reasons: [] }, webgpu: { status: 'supported', reasons: [] } }, ...overrides } });
 function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   const messages = [], calls = [];
-  let freed = 0, reset = 0, cursor = 0;
+  let freed = 0, reset = 0, cursor = 0, prefilled = 0;
+  const prefillLength = overrides.prefillLength ?? 1;
   const engine = {
     free() { freed++; }, reset() { reset++; cursor = 0; },
     metadata_json: '{}', max_seq_len: 100, vocab_size: 10,
@@ -19,7 +21,8 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
     apply_chat_template: (user, system) => `${system} ${user}`,
     encode_text: text => { calls.push(['encode', text]); return new Uint32Array([3]); },
     set_rng_seed: seed => calls.push(['seed', seed]),
-    begin_stream_with_params_async: async (...args) => calls.push(['prefill', ...args]),
+    begin_stream_chunked: (...args) => { calls.push(['prefill', ...args]); prefilled = 0; },
+    prefill_step: chunk => { calls.push(['step', chunk]); prefilled += chunk; return prefilled >= prefillLength; },
     next_token_async: async () => cursor++,
     get stream_done() { return cursor === 3; },
     decode_token_chunk: id => ['a', 'b', 'c'][id], flush_decode: () => '', stream_stop_reason: 'length',
@@ -27,7 +30,8 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   };
   const self = { postMessage: msg => messages.push(msg) };
   const context = {
-    self, TextDecoder, Uint8Array, Uint32Array, Response, JSON,
+    self, TextDecoder, Uint8Array, Uint32Array, Response, JSON, MessageChannel, setTimeout, performance, URL,
+    wasmManifest: { size: 2, sha256: sha256Hex(new Uint8Array([1, 2])) }, sha256Hex, OpfsModelStore: models.OpfsModelStore,
     init: async () => {}, device_info: () => '{"webgpu":true}',
     FlareEngine: { load: bytes => { loads.push(['load', bytes]); return engine; },
       load_with_context: (bytes, context) => { loads.push(['load_with_context', bytes, context]); return engine; } },
@@ -40,7 +44,7 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   };
   vm.runInNewContext(source, context);
   let id = 0;
-  return { messages, calls, engine, context, freed: () => freed, reset: () => reset,
+  return { messages, calls, engine, context, self, freed: () => freed, reset: () => reset, id: () => id,
     send: (type, args = {}) => self.onmessage({ data: { id: ++id, type, args } }) };
 }
 test('worker streams async engine output and forwards all sampling parameters', async () => {
@@ -57,14 +61,104 @@ test('original tokenizer bytes stream a complete Unicode character', async () =>
   assert.deepEqual(w.messages.filter(m => m.type === 'token').map(m => m.text), ['', '', '€']);
   assert.equal(w.messages.at(-1).value.text, '€');
 });
-test('worker rejects overlapping requests while async prefill holds an engine borrow', async () => {
+test('worker rejects overlapping requests while an async decode step holds an engine borrow', async () => {
   let release;
-  const w = worker({ begin_stream_with_params_async: () => new Promise(resolve => { release = resolve; }) });
+  const w = worker({ next_token_async: () => new Promise(resolve => { release = resolve; }) });
   await w.send('init'); await w.send('load', { modelUrl: '/model' });
   const generation = w.send('generate', { prompt: 'x', maxTokens: 3 });
+  while (!release) await new Promise(resolve => setImmediate(resolve));
   await w.send('reset');
   assert.equal(w.messages.at(-1).code, 'BUSY');
-  assert.equal(w.reset(), 1); release(); await generation;
+  assert.equal(w.reset(), 1);
+  w.send('cancel', {}); // targets another id: ignored
+  release(undefined); await generation;
+  assert.equal(w.messages.at(-1).type, 'result');
+});
+test('cancel between prefill chunks stops cooperatively and keeps the engine', async () => {
+  const w = worker({ prefillLength: 1e5 });
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  const generation = w.send('generate', { prompt: 'x', maxTokens: 3 });
+  const id = w.id();
+  // Let a few chunks run, then deliver the cancel message like the page would.
+  for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+  w.self.onmessage({ data: { id, type: 'cancel', args: {} } });
+  await generation;
+  const last = w.messages.at(-1);
+  assert.deepEqual([last.type, last.code, last.recoverable], ['error', 'ABORTED', true]);
+  assert.ok(w.calls.filter(c => c[0] === 'step').length >= 2, 'prefill ran in several steps');
+  assert.equal(w.freed(), 0, 'model stays loaded');
+  assert.equal(w.messages.some(m => m.type === 'token'), false);
+  await w.send('generate', { prompt: 'again', maxTokens: 3 });
+  assert.equal(w.messages.at(-1).type, 'result');
+});
+test('cancel between decode steps returns ABORTED after streamed tokens', async () => {
+  const w = worker();
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  const generation = w.send('generate', { prompt: 'x', maxTokens: 3 });
+  const id = w.id();
+  while (!w.messages.some(m => m.type === 'token')) await new Promise(resolve => setImmediate(resolve));
+  w.self.onmessage({ data: { id, type: 'cancel', args: {} } });
+  await generation;
+  assert.equal(w.messages.at(-1).code, 'ABORTED');
+  assert.ok(w.messages.filter(m => m.type === 'token').length < 3);
+});
+test('count, timings and load result', async () => {
+  const w = worker({ add_bos_token: true, bos_token_id: 1 });
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  assert.deepEqual(Object.keys(w.messages.at(-1).value).sort(), ['contextLength', 'loadMs', 'source']);
+  assert.equal(w.messages.at(-1).value.contextLength, 100);
+  await w.send('count', { text: 'raw' }); assert.equal(w.messages.at(-1).value, 1);
+  await w.send('count', { message: 'hi', system: 's' }); assert.equal(w.messages.at(-1).value, 2, 'chat count includes BOS');
+  await w.send('generate', { prompt: 'x', maxTokens: 3 });
+  const { timings } = w.messages.at(-1).value;
+  assert.equal(timings.prefillTokens, 2); assert.equal(timings.decodeTokens, 3);
+  for (const key of ['ttftMs', 'prefillMs', 'decodeMs', 'totalMs']) assert.equal(typeof timings[key], 'number', key);
+  await w.send('generate', { prompt: 'x', maxTokens: 99 });
+  assert.deepEqual([w.messages.at(-1).reason, w.messages.at(-1).recoverable], ['CONTEXT_OVERFLOW', true]);
+});
+test('tokenizer and WASM come from the asset cache with progress sources; offline never fetches', async () => {
+  const store = new models.MemoryModelStore();
+  const fetched = [];
+  const w = worker();
+  w.context.opfsAvailable = () => true;
+  w.context.OpfsModelStore = class { constructor() { return store; } };
+  w.context.ModelManager = class extends models.ModelManager {
+    constructor(options) { super({ ...options, store, storage: {} }); }
+  };
+  w.context.fetch = async url => { fetched.push(String(url)); return new Response(String(url).endsWith('.wasm') ? new Uint8Array([1, 2]) : '{"model":{}}'); };
+  w.context.init = async options => { w.calls.push(['init', options.module_or_path]); };
+  await w.send('init', { wasmUrl: 'https://x.test/flare.wasm', cache: true });
+  assert.deepEqual(w.calls.at(-1), ['init', new Uint8Array([1, 2])]);
+  await w.send('load', { modelUrl: 'https://x.test/m.gguf', tokenizerUrl: 'https://x.test/tok.json', cache: true, preflight: false });
+  assert.equal(w.messages.at(-1).type, 'result', JSON.stringify(w.messages.at(-1)));
+  const progress = w.messages.filter(m => m.type === 'progress').map(m => `${m.asset}:${m.source}`);
+  assert.deepEqual([...new Set(progress)], ['wasm:network', 'model:network', 'tokenizer:network']);
+  const before = fetched.length;
+  w.messages.length = 0;
+  await w.send('init', { wasmUrl: 'https://x.test/flare.wasm', offline: true });
+  await w.send('load', { modelUrl: 'https://x.test/m.gguf', tokenizerUrl: 'https://x.test/tok.json', offline: true });
+  assert.equal(w.messages.at(-1).type, 'result', JSON.stringify(w.messages.at(-1)));
+  assert.equal(w.messages.at(-1).value.source, 'cache');
+  assert.equal(fetched.length, before, 'offline start made no requests');
+  assert.deepEqual([...new Set(w.messages.filter(m => m.type === 'progress').map(m => `${m.asset}:${m.source}`))], ['wasm:cache', 'model:cache', 'tokenizer:cache']);
+  // Corrupt the cached tokenizer: offline it cannot be re-fetched.
+  const key = models.ModelManager.keyFor('https://x.test/tok.json') + '.gguf';
+  store.files.set(key, new TextEncoder().encode('{"model":{"x":1}}'.slice(0, 12)));
+  await w.send('load', { modelUrl: 'https://x.test/m.gguf', tokenizerUrl: 'https://x.test/tok.json', offline: true });
+  assert.equal(w.messages.at(-1).reason, 'OFFLINE');
+  // A missing asset fails offline with a specific reason.
+  await w.send('load', { modelUrl: 'https://x.test/other.gguf', offline: true });
+  assert.deepEqual([w.messages.at(-1).code, w.messages.at(-1).reason], ['LOAD', 'OFFLINE']);
+});
+test('a cached WASM that does not match the build hash is refetched', async () => {
+  const store = new models.MemoryModelStore();
+  const w = worker();
+  w.context.opfsAvailable = () => true;
+  w.context.ModelManager = class extends models.ModelManager { constructor(options) { super({ ...options, store, storage: {} }); } };
+  w.context.fetch = async () => new Response(new Uint8Array([9, 9]));
+  await w.send('init', { wasmUrl: 'https://x.test/flare.wasm', cache: true });
+  assert.deepEqual([w.messages.at(-1).code, w.messages.at(-1).reason], ['INIT', 'CHECKSUM']);
+  assert.match(w.messages.at(-1).message, /does not match this SDK build/);
 });
 test('load failures free resources and require another successful load', async () => {
   const w = worker({ init_gpu: async () => false });

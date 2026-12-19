@@ -357,6 +357,14 @@ fn compute_top_logprobs(logits: &[f32], n: usize) -> Vec<f32> {
 /// The detected chat template is available via `chat_template_name` and
 /// `apply_chat_template` so the browser demo can format prompts correctly
 /// for instruction-tuned models.
+/// Prompt state for chunked (cancellable) prefill.
+struct PendingPrefill {
+    tokens: Vec<u32>,
+    offset: usize,
+    max_tokens: u32,
+    elapsed_ms: f64,
+}
+
 #[wasm_bindgen]
 pub struct FlareEngine {
     model: Model,
@@ -426,6 +434,8 @@ pub struct FlareEngine {
     /// Decoded text accumulated during the current streaming session, used to
     /// match against `stop_sequences`.  Cleared at each `begin_stream` call.
     stream_text_accum: String,
+    /// Prompt being prefilled in chunks by `prefill_step`, if any.
+    stream_prefill: Option<PendingPrefill>,
     // --- RNG seed ---
     /// User-configurable LCG seed applied to the next generation call.
     /// Defaults to `0x12345678`; reset to default by `reset()`.
@@ -642,6 +652,7 @@ impl FlareLoader {
             stream_decode_start_ms: 0.0,
             stop_sequences: Vec::new(),
             stream_text_accum: String::new(),
+            stream_prefill: None,
             rng_seed: 0x12345678,
             metadata_json,
             last_logits: Vec::new(),
@@ -863,6 +874,7 @@ impl FlareEngine {
             stream_decode_start_ms: 0.0,
             stop_sequences: Vec::new(),
             stream_text_accum: String::new(),
+            stream_prefill: None,
             rng_seed: 0x12345678,
             metadata_json,
             last_logits: Vec::new(),
@@ -1091,6 +1103,7 @@ impl FlareEngine {
         // Restore clean KV state so the engine is ready for real inference.
         self.model.reset();
         self.stream_pending_logits = None;
+        self.stream_prefill = None;
         self.stream_done = true;
         self.stream_remaining = 0;
         self.kv_pos = 0;
@@ -1183,6 +1196,7 @@ impl FlareEngine {
     pub fn reset(&mut self) {
         self.model.reset();
         self.stream_pending_logits = None;
+        self.stream_prefill = None;
         self.stream_done = true;
         self.stream_remaining = 0;
         self.kv_pos = 0;
@@ -1984,6 +1998,108 @@ impl FlareEngine {
             .await;
     }
 
+    /// Start a stream whose prompt is prefilled in chunks.
+    ///
+    /// Takes the same sampling arguments as
+    /// [`Self::begin_stream_with_params`] but runs no model work. Call
+    /// [`Self::prefill_step`] until it returns `true`, then decode with
+    /// `next_token_async`. Between steps the caller can return to the event
+    /// loop (for example to handle a cancel message in a Web Worker) and
+    /// abandon the stream with `reset()`. The KV cache and logits equal those
+    /// of a single batched prefill.
+    ///
+    /// ```javascript
+    /// engine.reset();
+    /// engine.begin_stream_chunked(ids, 128, 0.7, 0.9, 0, 1.1, 0);
+    /// while (!engine.prefill_step(64)) {
+    ///   await new Promise(r => setTimeout(r));   // let messages run
+    ///   if (cancelled) { engine.reset(); return; }
+    /// }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen]
+    pub fn begin_stream_chunked(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        repeat_penalty: f32,
+        min_p: f32,
+    ) {
+        self.stream_params = SamplingParams {
+            temperature,
+            top_p,
+            top_k: top_k as usize,
+            repeat_penalty,
+            min_p,
+            ..Default::default()
+        };
+        self.stream_rng_state = self.rng_seed;
+        let tokens = self.with_bos(prompt_tokens).into_owned();
+        self.stream_prefill = None;
+        self.stream_pending_logits = None;
+        if tokens.is_empty() {
+            self.finish_stream_setup(&tokens, max_tokens, None, 0.0);
+            return;
+        }
+        // Not decodable until the last prefill step completes.
+        self.stream_done = true;
+        self.stream_remaining = 0;
+        self.stream_stop_reason.clear();
+        self.stream_prefill = Some(PendingPrefill {
+            tokens,
+            offset: 0,
+            max_tokens,
+            elapsed_ms: 0.0,
+        });
+    }
+
+    /// Prefill up to `max_chunk_tokens` more prompt tokens of a stream started
+    /// with [`Self::begin_stream_chunked`]. Returns `true` once the whole
+    /// prompt is prefilled and decoding can start (also when no chunked
+    /// prefill is pending). `last_prefill_ms` then holds the summed time of
+    /// all steps.
+    #[wasm_bindgen]
+    pub fn prefill_step(&mut self, max_chunk_tokens: u32) -> Result<bool, JsError> {
+        let Some(mut state) = self.stream_prefill.take() else {
+            return Ok(true);
+        };
+        let end = (state.offset + max_chunk_tokens.max(1) as usize).min(state.tokens.len());
+        let t0 = now_ms();
+        let chunk = &state.tokens[state.offset..end];
+        let logits = if state.offset == 0 {
+            self.model.forward_prefill(chunk)
+        } else {
+            self.model
+                .forward_prefill_chunk(chunk)
+                .map_err(|e| JsError::new(&e.to_string()))?
+        };
+        state.elapsed_ms += now_ms() - t0;
+        state.offset = end;
+        if end < state.tokens.len() {
+            self.stream_prefill = Some(state);
+            return Ok(false);
+        }
+        let logits = logits.data().to_vec();
+        self.finish_stream_setup(
+            &state.tokens,
+            state.max_tokens,
+            Some(logits),
+            state.elapsed_ms,
+        );
+        Ok(true)
+    }
+
+    /// Prompt tokens still waiting for [`Self::prefill_step`] (0 when none).
+    #[wasm_bindgen(getter)]
+    pub fn prefill_remaining(&self) -> u32 {
+        self.stream_prefill
+            .as_ref()
+            .map_or(0, |p| (p.tokens.len() - p.offset) as u32)
+    }
+
     /// Compatibility alias for `begin_stream`.
     ///
     /// Both APIs sample the first output from prefill logits, processing every
@@ -2053,15 +2169,29 @@ impl FlareEngine {
 
     /// Internal prefill + state initialisation shared by both begin_stream variants.
     fn begin_stream_impl(&mut self, prompt_tokens: &[u32], max_tokens: u32) {
-        let effective = self.with_bos(prompt_tokens);
+        self.stream_prefill = None;
+        let effective = self.with_bos(prompt_tokens).into_owned();
         let t0 = now_ms();
-        self.stream_pending_logits = if effective.is_empty() {
+        let logits = if effective.is_empty() {
             None
         } else {
             Some(self.model.forward_prefill(&effective).data().to_vec())
         };
+        self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
+    }
+
+    /// Shared tail of every stream start: records prefill results and resets
+    /// per-stream decode state.
+    fn finish_stream_setup(
+        &mut self,
+        effective: &[u32],
+        max_tokens: u32,
+        logits: Option<Vec<f32>>,
+        prefill_ms: f64,
+    ) {
+        self.stream_pending_logits = logits;
         let pos = self.model.kv_cache().position();
-        self.last_prefill_ms = now_ms() - t0;
+        self.last_prefill_ms = prefill_ms;
         self.last_decode_ms = 0.0;
         self.last_tokens_generated = 0;
         self.stream_decode_start_ms = 0.0;
@@ -3017,8 +3147,7 @@ impl FlareProgressiveLoader {
         // Use the progress-aware loader so layer parsing is also trackable in logs
         let weights = load_model_weights_with_progress(&gguf, &mut cursor, |current, total| {
             // Log layer loading progress to browser console (non-blocking)
-            let msg = format!("Flare: loading layer {current}/{total}");
-            let _ = js_sys::eval(&format!("console.debug({msg:?})"));
+            web_sys::console::debug_1(&format!("Flare: loading layer {current}/{total}").into());
         })
         .map_err(|e| JsError::new(&format!("weight load error: {e}")))?;
 
@@ -3052,6 +3181,7 @@ impl FlareProgressiveLoader {
             stream_decode_start_ms: 0.0,
             stop_sequences: Vec::new(),
             stream_text_accum: String::new(),
+            stream_prefill: None,
             rng_seed: 0x12345678,
             metadata_json,
             last_logits: Vec::new(),

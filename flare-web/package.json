@@ -11,6 +11,8 @@
     "pkg/flare_web_bg.wasm.d.ts",
     "pkg/flare_web.js",
     "pkg/flare_web.d.ts",
+    "pkg/flare_web_manifest.js",
+    "pkg/flare_web_manifest.d.ts",
     "pkg/package.json",
     "demo/",
     "LICENSE",
@@ -21,7 +23,7 @@
     "build:node": "wasm-pack build --target nodejs --out-dir pkg-node",
     "build:bundler": "wasm-pack build --target bundler --out-dir pkg-bundler",
     "prepublishOnly": "npm run build",
-    "build:sdk": "tsc -p tsconfig.json",
+    "build:sdk": "node scripts/wasm-manifest.mjs && tsc -p tsconfig.json",
     "test:sdk": "node --test tests/*.test.mjs"
   },
   "exports": {

@@ -57,13 +57,18 @@ window.runCI = async ({ gpu = false, originalTokenizer = false } = {}) => {
     report.device = flare.deviceInfo;
     await rejects(flare.loadModel('/missing.gguf'), 'LOAD');
     let progress = 0;
+    const events = [];
     flare.dispose();
-    flare = await Flare.init({ ...config, onProgress: loaded => { progress = loaded; } });
+    flare = await Flare.init({ ...config, onProgress: (loaded, total, info) => { progress = loaded; events.push(`${info.asset}:${info.source}`); } });
     const loadStart = performance.now();
-    await flare.loadModel('/model.gguf');
+    const loaded = await flare.loadModel('/model.gguf');
     report.metrics.loadMs = performance.now() - loadStart;
     assert(progress > 0, 'No model download progress');
-    record('worker initialization, failed load recovery, model download');
+    assert(events.includes('model:network') && events.includes('tokenizer:network'), `Progress sources: ${[...new Set(events)]}`);
+    assert(loaded.source === 'network' && loaded.contextLength > 0 && flare.contextLength === loaded.contextLength, `Load result ${JSON.stringify(loaded)}`);
+    equal(await flare.countTokens(fixture.prompt), fixture.promptIds.length, 'countTokens in the worker');
+    assert(await flare.countTokens({ prompt: fixture.prompt }) >= fixture.promptIds.length, 'Prompt count');
+    record('worker initialization, failed load recovery, model download, countTokens', { loaded });
     const options = { prompt: fixture.prompt, ...fixture.sampling };
     let text = '', chunks = [], times = [];
     const start = performance.now();
@@ -74,21 +79,33 @@ window.runCI = async ({ gpu = false, originalTokenizer = false } = {}) => {
     equal(generated.text, text, 'Streaming/result equality');
     assert(text.startsWith('€') && chunks[0] === '' && chunks[1] === '' && chunks[2] === '€', 'UTF-8 bytes did not stream across token boundaries');
     assert(times.length === 5, 'Missing token events');
+    const { timings } = generated;
+    assert(timings && timings.loadMs === 0 && timings.decodeTokens === 5 && timings.prefillTokens >= fixture.promptIds.length
+      && timings.ttftMs > 0 && timings.totalMs >= timings.ttftMs, `Timings ${JSON.stringify(timings)}`);
+    report.metrics.workerTimings = timings;
     report.metrics.ttftMs = times[0] - start;
     report.metrics.decodeIntervalMs = times.at(-1) - times[0];
     report.metrics.decodeTokensPerSecond = report.metrics.decodeIntervalMs > 0
       ? 1000 * (times.length - 1) / report.metrics.decodeIntervalMs : null;
     record('actual CPU inference and Unicode streaming', { generated, chunks });
     let count = 0;
+    const modelEvents = () => events.filter(event => event.startsWith('model:')).length;
+    const before = modelEvents();
+    const cancelStart = performance.now();
     await rejects(flare.generate({ ...options, onToken: () => { if (++count === 1) flare.cancel(); } }), 'ABORTED');
+    report.metrics.cancelSettleMs = performance.now() - cancelStart;
+    assert(flare.modelLoaded, 'Cooperative cancel unloaded the model');
     equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Generation after cancellation');
+    equal(modelEvents(), before, 'Generation after cancellation reloaded the model');
     await flare.reset();
     equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Generation after reset');
     const pending = flare.generate(options);
     await rejects(flare.generate(options), 'BUSY');
-    flare.cancel();
+    await flare.cancel();
     await rejects(pending, 'ABORTED');
-    record('cancel, automatic reload, reset, concurrent request rejection');
+    equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Generation right after awaited cancel');
+    equal(modelEvents(), before, 'Cancel reloaded the model');
+    record('cooperative cancel without model reload, reset, concurrent request rejection');
     const controller = new AbortController();
     const loading = flare.loadModel('/slow-model.gguf', { signal: controller.signal });
     setTimeout(() => controller.abort(), 50);
@@ -96,13 +113,15 @@ window.runCI = async ({ gpu = false, originalTokenizer = false } = {}) => {
     await flare.loadModel('/model.gguf');
     record('download abort and reload');
     // Disable the model origin, then construct a fresh worker. WASM/tokenizer
-    // remain online: this verifies model cache reuse, not a fully offline app.
+    // remain online here; run.mjs checks a fully offline start afterwards.
     await fetch('/__model_offline', { method: 'POST' });
     try {
       assert((await fetch('/model.gguf')).status === 503, 'Model origin is still available');
       flare.dispose();
-      flare = await Flare.init(config);
-      await flare.loadModel('/model.gguf');
+      const sources = [];
+      flare = await Flare.init({ ...config, onProgress: (loaded, total, info) => sources.push(`${info.asset}:${info.source}`) });
+      assert((await flare.loadModel('/model.gguf')).source === 'cache', 'Model not loaded from cache');
+      assert(sources.includes('model:cache') && !sources.includes('model:network'), `Cache progress ${sources}`);
       equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Cached model generation');
     } finally { await fetch('/__model_online', { method: 'POST' }); }
     record('fresh worker model-cache reuse with model origin unavailable');

@@ -65,6 +65,7 @@ jobs:
           cp flare-web/pkg/flare_web.js        _site/pkg/
           cp flare-web/pkg/flare_web.d.ts      _site/pkg/
           cp flare-web/pkg/flare_web_bg.wasm   _site/pkg/
+          cp flare-web/pkg/flare_web_manifest.js _site/pkg/
           cp flare-web/pkg/flare_web_bg.wasm.d.ts _site/pkg/
           cp flare-web/pkg/package.json        _site/pkg/
           # Minimal 404 so deep links don't render the GitHub Pages 404 theme.

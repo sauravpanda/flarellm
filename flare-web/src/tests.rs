@@ -34,6 +34,7 @@ fn engine() -> FlareEngine {
         stream_decode_start_ms: 0.0,
         stop_sequences: Vec::new(),
         stream_text_accum: String::new(),
+        stream_prefill: None,
         rng_seed: 0x12345678,
         metadata_json: "{}".into(),
         last_logits: Vec::new(),
@@ -41,6 +42,62 @@ fn engine() -> FlareEngine {
         top_logprobs_data: Vec::new(),
         utf8_byte_buf: Vec::new(),
     }
+}
+
+#[test]
+fn chunked_prefill_matches_batch_generation() {
+    for prompt in [
+        vec![],
+        vec![2],
+        vec![4, 2],
+        vec![1, 4, 2, 3],
+        vec![4, 2, 4, 2, 1, 3, 2],
+    ] {
+        for temperature in [0.0, 0.8] {
+            for bos in [false, true] {
+                let mut batch = engine();
+                batch.add_bos_token = bos;
+                batch.bos_token_id = Some(1);
+                let expected =
+                    batch.generate_with_params(&prompt, 4, temperature, 0.9, 0, 1.2, 0.0);
+                for chunk in [1, 2, 3, 64] {
+                    let mut stream = engine();
+                    stream.add_bos_token = bos;
+                    stream.bos_token_id = Some(1);
+                    stream.begin_stream_chunked(&prompt, 4, temperature, 0.9, 0, 1.2, 0.0);
+                    let mut steps = 0;
+                    while !stream.prefill_step(chunk).unwrap() {
+                        steps += 1;
+                        assert!(stream.stream_done, "not decodable mid-prefill");
+                        assert!(stream.prefill_remaining() > 0);
+                    }
+                    let effective = stream.with_bos(&prompt).len() as u32;
+                    assert_eq!(steps, effective.div_ceil(chunk).saturating_sub(1));
+                    assert_eq!(stream.prefill_remaining(), 0);
+                    let mut actual = Vec::new();
+                    while let Some(token) = pollster::block_on(stream.next_token_async()).unwrap() {
+                        actual.push(token);
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "prompt={prompt:?}, temp={temperature}, bos={bos}, chunk={chunk}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reset_abandons_a_chunked_prefill() {
+    let mut stream = engine();
+    stream.begin_stream_chunked(&[1, 4, 2, 3], 4, 0.0, 1.0, 0, 1.0, 0.0);
+    assert!(!stream.prefill_step(1).unwrap());
+    stream.reset();
+    assert_eq!(stream.prefill_remaining(), 0);
+    assert!(stream.prefill_step(1).unwrap());
+    assert_eq!(pollster::block_on(stream.next_token_async()).unwrap(), None);
+    assert_eq!(stream.model.kv_cache().position(), 0);
 }
 
 #[test]

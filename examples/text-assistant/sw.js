@@ -1,8 +1,9 @@
-// Offline cache for the application shell, SDK, WASM and tokenizer.
-// The ~145 MB GGUF is NOT stored here: the SDK caches it itself (OPFS, verified
-// against the pinned size and SHA-256), so the service worker passes model
-// requests straight through instead of duplicating them.
-const VERSION = 'text-assistant-v2';
+// Offline cache for the application shell and the SDK's JavaScript modules
+// (Flare.assetUrls().modules). The WASM binary, tokenizer and ~145 MB GGUF are
+// NOT stored here: with `cache: true` the SDK keeps them in OPFS and verifies
+// them (the WASM against its build hash, the tokenizer and model against the
+// pinned SHA-256), so the service worker passes those requests straight through.
+const VERSION = 'text-assistant-v3';
 const SHELL = [
   './',
   './index.html',
@@ -12,13 +13,11 @@ const SHELL = [
   './src/tasks.js',
   './node_modules/@sauravpanda/flare/dist/index.js',
   './node_modules/@sauravpanda/flare/dist/worker.js',
-  './node_modules/@sauravpanda/flare/dist/protocol.js',
   './node_modules/@sauravpanda/flare/dist/errors.js',
   './node_modules/@sauravpanda/flare/dist/models.js',
   './node_modules/@sauravpanda/flare/dist/sha256.js',
   './node_modules/@sauravpanda/flare/pkg/flare_web.js',
-  './node_modules/@sauravpanda/flare/pkg/flare_web_bg.wasm',
-  './models/smollm2-135m-instruct-tokenizer.json',
+  './node_modules/@sauravpanda/flare/pkg/flare_web_manifest.js',
 ];
 
 self.addEventListener('install', event => {
@@ -38,13 +37,13 @@ self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   // Only same-origin GETs are handled; the page's CSP forbids other origins anyway.
   if (event.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.endsWith('.gguf')) return;
+  if (/\.(gguf|wasm)$/.test(url.pathname) || url.pathname.includes('/models/')) return;
   // Network first so edits show up during development; cache when offline or the server is down.
   event.respondWith((async () => {
     const cache = await caches.open(VERSION);
     try {
       const response = await fetch(event.request);
-      if (response.ok && url.pathname.match(/\.(html|css|js|json|wasm)$|\/$/)) cache.put(event.request, response.clone());
+      if (response.ok && url.pathname.match(/\.(html|css|js|json)$|\/$/)) cache.put(event.request, response.clone());
       return response;
     } catch (error) {
       const cached = await cache.match(event.request, { ignoreSearch: true });

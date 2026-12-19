@@ -1,30 +1,127 @@
 import init, { FlareEngine, FlareTokenizer, device_info, inspect_gguf_header } from '../pkg/flare_web.js';
+import { wasmManifest } from '../pkg/flare_web_manifest.js';
 import { FlareError } from './errors.js';
-import { ModelManager, assertLoadable, inspectGguf, opfsAvailable } from './models.js';
-import type { WorkerRequest, WorkerResponse } from './protocol.js';
+import { ModelManager, OpfsModelStore, assertLoadable, inspectGguf, opfsAvailable } from './models.js';
+import type { ProgressSource } from './models.js';
+import { sha256Hex } from './sha256.js';
+import type { ProgressAsset } from './index.js';
+import type { CountArgs, GenerateArgs, WorkerRequest, WorkerResponse } from './protocol.js';
 
 let engine: FlareEngine | undefined;
 let tokenizer: FlareTokenizer | undefined;
 let busy = false;
 let initialized = false;
+/** The request being processed and whether the page asked to cancel it. */
+let active: { id: number; cancelled: boolean } | undefined;
 let manager: ModelManager | undefined;
+/** OPFS directory for the WASM binary and tokenizer files. It is separate
+ * from the model store so `ModelManager.list()` keeps listing models only. */
+const ASSET_STORE = 'flare-assets-v1';
+/** Target wall time of one prefill chunk; bounds cancellation latency. */
+const PREFILL_SLICE_MS = 100;
+
+const globalFetch: typeof fetch = (input, init) => fetch(input, init);
+const offlineFetch: typeof fetch = async input => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  throw new FlareError('OFFLINE', `${url} is not cached and offline mode forbids network access`);
+};
 /** OPFS-backed manager, or undefined when OPFS is missing or refuses access
  * (e.g. some private-browsing modes), in which case the Cache API is used. */
-const usableManager = async () => {
+const usableManager = async (options: { directory?: string; offline?: boolean } = {}) => {
   if (!opfsAvailable()) return undefined;
-  const candidate = new ModelManager();
+  const candidate = new ModelManager({
+    store: options.directory ? new OpfsModelStore(options.directory) : undefined,
+    fetch: options.offline ? offlineFetch : globalFetch,
+  });
   try { await candidate.store.list(); return candidate; } catch { return undefined; }
 };
-const globalFetch: typeof fetch = (input, init) => fetch(input, init);
 const gpuPresent = () => typeof navigator !== 'undefined' && 'gpu' in navigator && !!(navigator as { gpu?: unknown }).gpu;
 const post = (message: WorkerResponse) => self.postMessage(message);
+const now = () => performance.now();
+/** Yield to the worker's task queue (no timer clamping), so a pending
+ * `cancel` message can run between prefill chunks and decode steps. */
+const yieldToEventLoop = () => new Promise<void>(resolve => {
+  if (typeof MessageChannel !== 'function') { setTimeout(resolve, 0); return; }
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+  channel.port2.postMessage(null);
+});
+const checkpoint = async () => {
+  await yieldToEventLoop();
+  if (active?.cancelled) throw new FlareError('ABORTED', 'Operation cancelled');
+};
+
+/** Bytes of a small asset (WASM binary, tokenizer JSON). With `cache`, the
+ * copy in OPFS is used first and re-hashed on every read; a corrupt copy is
+ * dropped and fetched again (unless offline). Without OPFS, falls back to
+ * `fetch` (which an app's service worker or HTTP cache may still answer). */
+async function loadAsset(id: number, url: string, asset: ProgressAsset, options: { cache?: boolean; offline?: boolean; sha256?: string; label: string }) {
+  const progress = (loaded: number, total: number, source: ProgressSource) => post({ id, type: 'progress', loaded, total, asset, source });
+  const relabel = (error: unknown) =>
+    error instanceof FlareError && error.code === 'HTTP' ? new FlareError('HTTP', error.message.replace(/^Model HTTP/, `${options.label} HTTP`)) : error;
+  const store = options.cache || options.offline ? await usableManager({ directory: ASSET_STORE, offline: options.offline }) : undefined;
+  if (store) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await store.download(url, { sha256: options.sha256, computeSha256: true,
+        onProgress: (loaded, total, info) => progress(loaded, total, info.source) }).catch(error => { throw relabel(error); });
+      const bytes = new Uint8Array(await result.blob.arrayBuffer());
+      // Storage corruption or tampering must not reach the parser.
+      if (!result.fromCache || sha256Hex(bytes) === result.model.sha256) return bytes;
+      await store.delete(url);
+    }
+    throw new FlareError('CHECKSUM', `Cached ${asset} at ${url} failed verification twice`);
+  }
+  let response: Response;
+  try { response = await fetch(url); }
+  catch (error) { throw new FlareError('NETWORK', `Could not fetch ${url}: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!response.ok) throw new FlareError('HTTP', `${options.label} HTTP ${response.status} for ${url}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (options.sha256 && sha256Hex(bytes) !== options.sha256.toLowerCase()) {
+    throw new FlareError('CHECKSUM', `SHA-256 mismatch for ${url}`);
+  }
+  progress(bytes.length, bytes.length, 'network');
+  return bytes;
+}
+
+const renderPrompt = (e: FlareEngine, args: CountArgs | GenerateArgs) => {
+  const prompt = args.messages !== undefined ? e.apply_chat_messages(JSON.stringify(args.messages))
+    : args.message !== undefined ? e.apply_chat_template(args.message, args.system ?? '') : args.prompt;
+  if (typeof prompt !== 'string') throw new FlareError('INVALID_OPTIONS', 'Provide prompt, message, or messages');
+  return prompt;
+};
+const encode = (e: FlareEngine, text: string) => tokenizer ? tokenizer.encode(text) : e.encode_text(text);
+/** Token IDs exactly as generation feeds them, including BOS. */
+const encodePrompt = (e: FlareEngine, prompt: string) => {
+  let tokens = encode(e, prompt);
+  if (e.add_bos_token && e.bos_token_id !== undefined && tokens[0] !== e.bos_token_id) {
+    tokens = new Uint32Array([e.bos_token_id, ...tokens]);
+  }
+  return tokens;
+};
+
 self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest>) => {
-  if (busy) { post({ id, type: 'error', code: 'BUSY', message: 'Worker is busy' }); return; }
+  if (type === 'cancel') { if (active?.id === id) active.cancelled = true; return; }
+  if (busy) { post({ id, type: 'error', code: 'BUSY', message: 'Worker is busy', recoverable: true }); return; }
   busy = true;
+  active = { id, cancelled: false };
   try {
     let value: unknown;
     if (type === 'init') {
-      await init(args.wasmUrl ? { module_or_path: args.wasmUrl } : undefined);
+      if (args.cache || args.offline) {
+        // Cached, verified against the hash recorded when this SDK was built:
+        // a stale or corrupt binary would not match the JS glue.
+        const wasmUrl = args.wasmUrl ?? new URL('../pkg/flare_web_bg.wasm', self.location.href).href;
+        const bytes = await loadAsset(id, wasmUrl, 'wasm', { cache: true, offline: args.offline, sha256: wasmManifest.sha256, label: 'WASM' })
+          .catch(error => {
+            if (error instanceof FlareError && error.code === 'CHECKSUM') {
+              throw new FlareError('CHECKSUM', `${error.message}. The WASM does not match this SDK build (pkg/flare_web_manifest.js); rebuild with npm run build`);
+            }
+            throw error;
+          });
+        await init({ module_or_path: bytes });
+      } else {
+        await init(args.wasmUrl ? { module_or_path: args.wasmUrl } : undefined);
+      }
       initialized = true;
       value = JSON.parse(device_info());
     } else {
@@ -35,32 +132,37 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         const cached = await manager?.get(modelUrl);
         value = await inspectGguf(cached ?? modelUrl, inspect_gguf_header, { fetch: globalFetch, webgpuAvailable: gpuPresent(), ...options });
       } else if (type === 'load') {
+        const started = now();
         engine?.free(); engine = undefined;
         tokenizer?.free(); tokenizer = undefined;
         if (args.backend !== undefined && args.backend !== 'cpu' && args.backend !== 'webgpu') throw new Error('Unknown backend');
         if (args.contextLength !== undefined && (!Number.isInteger(args.contextLength) || args.contextLength < 1)) throw new Error('Invalid contextLength');
+        const fetcher = args.offline ? offlineFetch : globalFetch;
+        const useCache = args.cache || args.offline;
         // OPFS gives resumable, verified, atomically published downloads.
         // Without it, fall back to the Cache API (cached after a successful parse).
-        manager = args.cache ? await usableManager() : undefined;
-        const cache = args.cache && !manager ? await caches.open('flare-models-v1') : undefined;
+        manager = useCache ? await usableManager({ offline: args.offline }) : undefined;
+        const cache = useCache && !manager ? await caches.open('flare-models-v1') : undefined;
         let response = await cache?.match(args.modelUrl);
+        let source: ProgressSource = response ? 'cache' : 'network';
         // Preflight reads only the header (from the cache when present) and
         // refuses models the selected backend cannot run before downloading.
         // Legacy Cache API entries were validated when they were stored.
         if (args.preflight !== false && !response) {
           const cachedBlob = await manager?.get(args.modelUrl, args.manifest);
           const report = await inspectGguf(cachedBlob ?? args.modelUrl, inspect_gguf_header,
-            { fetch: globalFetch, contextLength: args.contextLength, webgpuAvailable: gpuPresent() });
+            { fetch: fetcher, contextLength: args.contextLength, webgpuAvailable: gpuPresent() });
           assertLoadable(report, args.backend ?? 'cpu');
         }
         let bytes: Uint8Array<ArrayBuffer>;
         if (manager) {
           const result = await manager.download(args.modelUrl, { ...args.manifest, evict: args.evict,
-            onProgress: (loaded, total) => post({ id, type: 'progress', loaded, total }) });
+            onProgress: (loaded, total, info) => post({ id, type: 'progress', loaded, total, asset: 'model', source: info.source }) });
+          source = result.fromCache ? 'cache' : 'network';
           bytes = new Uint8Array(await result.blob.arrayBuffer());
         } else {
           if (!response) {
-            response = await fetch(args.modelUrl);
+            response = await fetcher(args.modelUrl);
             if (!response.ok) throw new Error(`Model HTTP ${response.status}`);
           }
           const total = Number(response.headers.get('content-length') || 0);
@@ -71,7 +173,7 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
             while (true) {
               const part = await reader.read(); if (part.done) break;
               chunks.push(part.value); loaded += part.value.length;
-              post({ id, type: 'progress', loaded, total });
+              post({ id, type: 'progress', loaded, total, asset: 'model', source });
             }
           } finally { reader.releaseLock(); }
           bytes = new Uint8Array(loaded);
@@ -89,9 +191,8 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           throw error;
         }
         if (args.tokenizerUrl) {
-          const response = await fetch(args.tokenizerUrl);
-          if (!response.ok) throw new Error(`Tokenizer HTTP ${response.status}`);
-          tokenizer = FlareTokenizer.from_json(await response.text());
+          const json = await loadAsset(id, args.tokenizerUrl, 'tokenizer', { cache: args.cache, offline: args.offline, sha256: args.tokenizerSha256, label: 'Tokenizer' });
+          tokenizer = FlareTokenizer.from_json(new TextDecoder().decode(json));
         }
         if (!tokenizer && JSON.parse(engine.metadata_json)['tokenizer.ggml.model'] === 'gpt2') {
           throw new Error('This GGUF uses byte-level BPE; provide its original tokenizerUrl');
@@ -103,15 +204,22 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
             : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Cache failures surface to callers.
-        if (cache) await cache.put(args.modelUrl, new Response(bytes));
+        if (cache && source === 'network') await cache.put(args.modelUrl, new Response(bytes));
+        value = { contextLength: engine.max_seq_len, loadMs: now() - started, source };
       } else if (type === 'reset') { engine?.reset(); }
+      else if (type === 'count') {
+        if (!engine) throw new FlareError('NO_MODEL', 'No model loaded');
+        const { text, ...request } = args;
+        value = text !== undefined ? encode(engine, text).length : encodePrompt(engine, renderPrompt(engine, request)).length;
+      }
       else if (type === 'decide') {
         if (!engine || !tokenizer) throw new Error('Decisions require a loaded Qwen3 model and its original tokenizerUrl');
-        const start = performance.now();
-        value = { ...JSON.parse(engine.decide(tokenizer, JSON.stringify(args))), decisionMs: performance.now() - start };
+        const start = now();
+        value = { ...JSON.parse(engine.decide(tokenizer, JSON.stringify(args))), decisionMs: now() - start };
       }
       else if (type === 'generate') {
         if (!engine) throw new Error('No model loaded');
+        const started = now();
         const maxTokens = args.maxTokens ?? 128;
         const temperature = args.temperature ?? 0;
         const topP = args.topP ?? 1;
@@ -123,45 +231,72 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
             !Number.isFinite(topP) || topP <= 0 || topP > 1 ||
             !Number.isInteger(topK) || topK < 0 || topK > engine.vocab_size ||
             !Number.isFinite(minP) || minP < 0 || minP > 1 ||
-            !Number.isFinite(repeatPenalty) || repeatPenalty <= 0) throw new Error('Invalid sampling options');
-        engine.reset();
-        if (args.seed !== undefined && (!Number.isInteger(args.seed) || args.seed < 0 || args.seed > 0xffffffff)) throw new Error('Invalid seed');
-        engine.set_rng_seed(args.seed ?? 0x12345678);
-        const prompt = 'messages' in args ? engine.apply_chat_messages(JSON.stringify(args.messages))
-          : 'message' in args ? engine.apply_chat_template(args.message ?? '', args.system ?? '') : args.prompt;
-        if (typeof prompt !== 'string') throw new Error('Provide prompt, message, or messages');
-        let tokens = tokenizer ? tokenizer.encode(prompt) : engine.encode_text(prompt);
-        if (engine.add_bos_token && engine.bos_token_id !== undefined && tokens[0] !== engine.bos_token_id) {
-          tokens = new Uint32Array([engine.bos_token_id, ...tokens]);
+            !Number.isFinite(repeatPenalty) || repeatPenalty <= 0) throw new FlareError('INVALID_OPTIONS', 'Invalid sampling options');
+        if (args.seed !== undefined && (!Number.isInteger(args.seed) || args.seed < 0 || args.seed > 0xffffffff)) throw new FlareError('INVALID_OPTIONS', 'Invalid seed');
+        const tokens = encodePrompt(engine, renderPrompt(engine, args));
+        if (!tokens.length) throw new FlareError('INVALID_OPTIONS', 'Prompt is empty');
+        if (tokens.length + maxTokens > engine.max_seq_len) {
+          throw new FlareError('CONTEXT_OVERFLOW', `Prompt (${tokens.length} tokens) and maxTokens (${maxTokens}) exceed context ${engine.max_seq_len}`);
         }
-        if (!tokens.length || tokens.length + maxTokens > engine.max_seq_len) throw new Error('Prompt and output exceed context or prompt is empty');
-        await engine.begin_stream_with_params_async(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
+        engine.reset();
+        engine.set_rng_seed(args.seed ?? 0x12345678);
+        // Chunked prefill: each step targets PREFILL_SLICE_MS, then yields so
+        // a cancel message is handled without terminating the worker.
+        engine.begin_stream_chunked(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
+        let chunk = 16;
+        for (;;) {
+          const stepStart = now();
+          if (engine.prefill_step(chunk)) break;
+          chunk = Math.min(512, Math.max(4, Math.round(chunk * PREFILL_SLICE_MS / Math.max(1, now() - stepStart))));
+          await checkpoint();
+        }
+        const prefillMs = now() - started;
+        await checkpoint();
         const decoder = new TextDecoder();
         const tokenIds: number[] = [];
         let text = '';
+        let firstAt: number | undefined, lastAt: number | undefined;
         while (!engine.stream_done) {
           const tokenId = await engine.next_token_async();
           if (tokenId === undefined) break;
+          lastAt = now(); firstAt ??= lastAt;
           tokenIds.push(tokenId);
-          const chunk = tokenizer ? decoder.decode(tokenizer.decode_bytes(new Uint32Array([tokenId])), { stream: true }) : engine.decode_token_chunk(tokenId);
-          text += chunk; post({ id, type: 'token', text: chunk, tokenId });
+          const piece = tokenizer ? decoder.decode(tokenizer.decode_bytes(new Uint32Array([tokenId])), { stream: true }) : engine.decode_token_chunk(tokenId);
+          text += piece; post({ id, type: 'token', text: piece, tokenId });
+          await checkpoint();
         }
         const tail = tokenizer ? decoder.decode() : engine.flush_decode();
         if (tail) { text += tail; post({ id, type: 'token', text: tail, tokenId: -1 }); }
-        value = { text, tokenIds, stopReason: engine.stream_stop_reason };
+        const decodeMs = firstAt !== undefined && lastAt !== undefined ? lastAt - firstAt : 0;
+        const rate = (count: number, ms: number) => count > 0 && ms > 0 ? count * 1000 / ms : null;
+        value = { text, tokenIds, stopReason: engine.stream_stop_reason, timings: {
+          ttftMs: firstAt !== undefined ? firstAt - started : null,
+          prefillMs, prefillTokens: tokens.length, prefillTokensPerSecond: rate(tokens.length, prefillMs),
+          // The first token comes from the prefill logits; later ones cost a decode step each.
+          decodeMs, decodeTokens: tokenIds.length, decodeTokensPerSecond: rate(tokenIds.length - 1, decodeMs),
+          totalMs: now() - started } };
       } else throw new Error(`Unknown operation: ${type}`);
     }
     post({ id, type: 'result', value });
   } catch (error) {
+    const cancelled = error instanceof FlareError && error.code === 'ABORTED' && active?.cancelled;
     // A WASM trap may leave a borrowed/invalid object. Cleanup must not hide the error.
     if (type === 'load') {
       try { engine?.free(); tokenizer?.free(); } catch { /* Worker termination remains available. */ }
       engine = undefined; tokenizer = undefined;
     }
-    // Inspection is a new API and reports specific codes; other operations keep
-    // their operation code and carry the specific code as `reason`.
-    const reason = error instanceof FlareError ? error.code : undefined;
-    const code = type === 'inspect' && reason ? reason : type.toUpperCase();
-    post({ id, type: 'error', code, message: error instanceof Error ? error.message : String(error), reason });
-  } finally { busy = false; }
+    if (cancelled) {
+      // Cooperative cancel: drop the partial stream, keep the model loaded.
+      try { engine?.reset(); } catch { /* The page falls back to terminating the worker. */ }
+      post({ id, type: 'error', code: 'ABORTED', message: 'Operation cancelled', recoverable: true });
+    } else {
+      // Inspection is a new API and reports specific codes; other operations keep
+      // their operation code and carry the specific code as `reason`.
+      const reason = error instanceof FlareError ? error.code : undefined;
+      const code = type === 'inspect' && reason ? reason : type.toUpperCase();
+      // Validation errors are raised before the engine runs, so it is intact.
+      const recoverable = reason === 'INVALID_OPTIONS' || reason === 'CONTEXT_OVERFLOW' || type === 'count';
+      post({ id, type: 'error', code, message: error instanceof Error ? error.message : String(error), reason, recoverable });
+    }
+  } finally { busy = false; active = undefined; }
 };
