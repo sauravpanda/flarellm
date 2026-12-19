@@ -1,13 +1,14 @@
 use super::*;
-use std::path::PathBuf;
+use serde_json::{json, Value};
+use std::{ffi::CStr, path::PathBuf, ptr};
 
 fn engine() -> NativeEngine {
     let root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../apple/Tests/FlareKitTests/Fixtures");
     NativeEngine::load(
-        root.join("tiny.gguf").to_str().unwrap(),
-        root.join("tokenizer.json").to_str().unwrap(),
-        64,
+        root.join("tiny.gguf"),
+        root.join("tokenizer.json"),
+        LoadOptions::with_context(64),
     )
     .unwrap()
 }
@@ -20,17 +21,11 @@ fn greedy_tokens_match_independent_oracle_and_reset() {
     .unwrap();
     let mut engine = engine();
     for _ in 0..2 {
-        engine
-            .begin(Request {
-                prompt: Some("ace".into()),
-                messages: None,
-                max_tokens: 16,
-            })
-            .unwrap();
-        assert!(engine.prefill().unwrap()["ready"].as_bool().unwrap());
+        engine.begin(GenerationRequest::prompt("ace", 16)).unwrap();
+        assert!(engine.prefill().unwrap().ready);
         let mut actual = Vec::new();
         for _ in 0..16 {
-            actual.push(engine.next().unwrap()["tokenId"].clone());
+            actual.push(json!(engine.next().unwrap().token_id()));
         }
         assert_eq!(actual, expected["ids"].as_array().unwrap()[..16]);
         assert!(engine.next().is_err());
@@ -44,40 +39,23 @@ fn rejects_invalid_state_and_overflow_without_silent_truncation() {
     assert!(engine.next().is_err());
     for (prompt, count) in [("", 1), ("ace", 0), ("ace", 64)] {
         assert!(engine
-            .begin(Request {
-                prompt: Some(prompt.into()),
-                messages: None,
-                max_tokens: count
-            })
+            .begin(GenerationRequest::prompt(prompt, count))
             .is_err());
     }
     engine
-        .begin(Request {
-            prompt: Some("ace".repeat(10)),
-            messages: None,
-            max_tokens: 2,
-        })
+        .begin(GenerationRequest::prompt("ace".repeat(10), 2))
         .unwrap();
     assert!(engine.next().is_err());
-    assert_eq!(engine.prefill().unwrap()["processedTokens"], 30);
-    assert_eq!(engine.prefill().unwrap()["ready"], true);
-    assert!(engine
-        .begin(Request {
-            prompt: Some("ace".into()),
-            messages: None,
-            max_tokens: 2
-        })
-        .is_err());
+    assert_eq!(engine.prefill().unwrap().processed_tokens, 30);
+    assert!(engine.prefill().unwrap().ready);
+    assert!(engine.begin(GenerationRequest::prompt("ace", 2)).is_err());
     engine.reset().unwrap();
-    engine
-        .begin(Request {
-            prompt: Some("ace".into()),
-            messages: None,
-            max_tokens: 1,
-        })
-        .unwrap();
+    engine.begin(GenerationRequest::prompt("ace", 1)).unwrap();
     engine.prefill().unwrap();
-    assert_eq!(engine.next().unwrap()["finishReason"], "length");
+    assert_eq!(
+        engine.next().unwrap().finish_reason(),
+        Some(FinishReason::Length)
+    );
 }
 
 #[test]
@@ -121,20 +99,14 @@ fn eos_is_consumed_and_not_streamed() {
     ))
     .unwrap();
     tokenizer["added_tokens"] = json!([{"content":"<eos>","id":7,"special":true}]);
-    engine.tokenizer = BpeTokenizer::from_json(&tokenizer.to_string()).unwrap();
-    engine
-        .begin(Request {
-            prompt: Some("ace".into()),
-            messages: None,
-            max_tokens: 3,
-        })
-        .unwrap();
+    engine.core.tokenizer = BpeTokenizer::from_json(&tokenizer.to_string()).unwrap();
+    engine.begin(GenerationRequest::prompt("ace", 3)).unwrap();
     engine.prefill().unwrap();
     let step = engine.next().unwrap();
-    assert_eq!(step["finishReason"], "stop");
-    assert_eq!(step["text"], "");
-    assert_eq!(step["generatedTokens"], 0);
-    assert!(step["tokenId"].is_null());
+    assert_eq!(step.finish_reason(), Some(FinishReason::Stop));
+    assert_eq!(step.text(), "");
+    assert_eq!(step.usage().generated_tokens, 0);
+    assert!(step.token_id().is_none());
 }
 
 #[test]
@@ -142,17 +114,11 @@ fn long_prefill_matches_full_context_reference() {
     let mut chunked = engine();
     let mut full = engine();
     let prompt = "ace".repeat(10);
-    let ids = full.tokenizer.encode(&prompt).unwrap();
-    let expected = sample_greedy(full.model.forward_prefill(&ids).data());
-    chunked
-        .begin(Request {
-            prompt: Some(prompt),
-            messages: None,
-            max_tokens: 1,
-        })
-        .unwrap();
-    while !chunked.prefill().unwrap()["ready"].as_bool().unwrap() {}
-    assert_eq!(chunked.next().unwrap()["tokenId"], expected);
+    let ids = full.core.tokenizer.encode(&prompt).unwrap();
+    let expected = sample_greedy(full.core.model.forward_prefill(&ids).data());
+    chunked.begin(GenerationRequest::prompt(prompt, 1)).unwrap();
+    while !chunked.prefill().unwrap().ready {}
+    assert_eq!(chunked.next().unwrap().token_id(), Some(expected));
 }
 
 #[test]
@@ -192,4 +158,74 @@ fn apple_fixture_and_expected_tokens_retain_loader_oracle() {
         .map(|step| step["token"].clone())
         .collect();
     assert_eq!(real_expected["tokens"], json!(tokens));
+}
+
+#[test]
+fn ffi_round_trip_keeps_json_shapes() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../apple/Tests/FlareKitTests/Fixtures");
+    let model = std::ffi::CString::new(root.join("tiny.gguf").to_str().unwrap()).unwrap();
+    let tokenizer = std::ffi::CString::new(root.join("tokenizer.json").to_str().unwrap()).unwrap();
+    // SAFETY: valid strings, serial calls, each response freed once, closed once.
+    unsafe {
+        let take = |text: *mut std::ffi::c_char| -> Value {
+            let value = serde_json::from_str(CStr::from_ptr(text).to_str().unwrap()).unwrap();
+            flare_native_string_free(text);
+            value
+        };
+        let mut status = ptr::null_mut();
+        let engine = flare_native_open(model.as_ptr(), tokenizer.as_ptr(), 64, &mut status);
+        assert!(!engine.is_null());
+        assert!(take(status)["value"]["loadMs"].is_number());
+
+        let both = c"{\"prompt\":\"ace\",\"messages\":[],\"maxTokens\":1}";
+        assert_eq!(
+            take(flare_native_begin(engine, both.as_ptr()))["error"],
+            "provide exactly one nonempty prompt or messages array"
+        );
+        let request = c"{\"prompt\":\"ace\",\"maxTokens\":2}";
+        assert_eq!(
+            take(flare_native_begin(engine, request.as_ptr()))["value"],
+            json!({"promptTokens":3})
+        );
+        // Busy is reported ahead of a malformed body, as before.
+        assert_eq!(
+            take(flare_native_begin(engine, both.as_ptr()))["error"],
+            "generation is already active; reset it before starting another"
+        );
+        assert_eq!(
+            take(flare_native_prefill(engine))["value"],
+            json!({"ready":true,"processedTokens":3})
+        );
+        let first = take(flare_native_next(engine))["value"].clone();
+        let mut keys: Vec<_> = first.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "elapsedMs",
+                "finishReason",
+                "firstTokenMs",
+                "generatedTokens",
+                "promptTokens",
+                "text",
+                "tokenId"
+            ]
+        );
+        assert!(first["finishReason"].is_null());
+        assert!(first["tokenId"].is_u64());
+        let last = take(flare_native_next(engine))["value"].clone();
+        assert_eq!(last["finishReason"], "length");
+        assert_eq!(last["generatedTokens"], 2);
+        assert_eq!(take(flare_native_reset(engine))["value"], json!({}));
+        flare_native_close(engine);
+    }
+}
+
+#[test]
+fn panics_poison_the_engine() {
+    let mut engine = engine();
+    let result: Result<()> = engine.guarded(|_| panic!("boom"));
+    assert!(matches!(result, Err(EngineError::Panicked)));
+    assert!(matches!(engine.reset(), Err(EngineError::Poisoned)));
 }

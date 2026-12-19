@@ -1,9 +1,76 @@
-//! Serial native CPU bridge for the Apple SDK. No networking or agent state.
+//! Serial native CPU inference engine for embedding Flare in-process.
 //!
-//! The caller owns each engine and must serialize all calls on that engine.
-//! Every returned JSON string must be released with `flare_native_string_free`.
+//! There are two ways to drive a [`NativeEngine`]:
+//!
+//! * **Rust API** (this module): typed inputs and outputs, for Rust hosts such
+//!   as a Tauri app that link this crate as an `rlib`.
+//! * **C ABI** (`flare_native_*` functions): JSON in, JSON out, for Swift
+//!   (FlareKit) and other foreign callers. It is a thin wrapper over the Rust
+//!   API and keeps its original JSON shapes and error messages.
+//!
+//! No networking or agent state lives here.
+//!
+//! # Call pattern
+//!
+//! Load once (it is slow and memory-heavy, so do it off the UI thread), then
+//! for each request call [`begin`](NativeEngine::begin) →
+//! [`prefill`](NativeEngine::prefill) → [`next`](NativeEngine::next) until it
+//! returns [`Step::Done`]. [`reset`](NativeEngine::reset) abandons a request and
+//! keeps the weights loaded. [`generate`](NativeEngine::generate) runs that whole
+//! loop with a cancellation flag and a per-chunk callback.
+//!
+//! ```no_run
+//! use flare_native::{GenerationRequest, LoadOptions, NativeEngine, Step};
+//! use std::sync::{Arc, Mutex};
+//!
+//! # fn main() -> Result<(), flare_native::EngineError> {
+//! let options = LoadOptions { context: 512, threads: std::num::NonZeroUsize::new(2) };
+//! let engine = NativeEngine::load("model.gguf", "tokenizer.json", options)?;
+//! let engine = Arc::new(Mutex::new(engine));
+//!
+//! // Per request, e.g. inside `tokio::task::spawn_blocking`:
+//! let mut engine = engine.lock().expect("engine mutex poisoned");
+//! engine.begin(GenerationRequest::prompt("Hello", 64))?;
+//! engine.prefill()?;
+//! loop {
+//!     match engine.next()? {
+//!         Step::Text { text, .. } => print!("{text}"),
+//!         Step::Done { text, reason, usage, .. } => {
+//!             print!("{text}");
+//!             eprintln!("\n{reason:?}: {} tokens", usage.generated_tokens);
+//!             break;
+//!         }
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Threads and sharing
+//!
+//! [`NativeEngine`] is `Send` but not meant for concurrent use: every method
+//! takes `&mut self`, so share it as `Arc<Mutex<NativeEngine>>` and run each
+//! request on one blocking thread. One engine runs one request at a time;
+//! [`begin`](NativeEngine::begin) fails while a request is active.
+//!
+//! Matrix work runs on a rayon thread pool; see [`LoadOptions::threads`].
+//!
+//! # Cancellation
+//!
+//! Cancellation is cooperative at token granularity: each [`next`](NativeEngine::next)
+//! call decodes exactly one token and returns, so a caller can stop between
+//! tokens and call [`reset`](NativeEngine::reset). [`generate`](NativeEngine::generate)
+//! does this with an [`AtomicBool`]. [`prefill`](NativeEngine::prefill)
+//! processes the whole prompt in one batch and cannot be interrupted; its cost
+//! is bounded by the context length (at most 512 tokens).
+//!
+//! # Panics
+//!
+//! Public methods do not unwind. A panic inside the model is caught, reported as
+//! [`EngineError::Panicked`], and marks the engine failed; every later call
+//! returns [`EngineError::Poisoned`]. Drop it and load a new one.
 use flare_core::{
-    chat::{ChatMessage, ChatTemplate},
+    chat::ChatTemplate,
     config::Architecture,
     model::Model,
     sampling::sample_greedy,
@@ -12,25 +79,262 @@ use flare_core::{
 use flare_loader::{
     gguf::GgufFile, quantize::QuantFormat, weights::load_model_weights_with_raw_opt,
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
 use std::{
-    ffi::{c_char, CStr, CString},
     fs::File,
     io::BufReader,
+    num::NonZeroUsize,
+    ops::ControlFlow,
     panic::{catch_unwind, AssertUnwindSafe},
-    ptr,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
     time::Instant,
 };
 
-type Result<T> = std::result::Result<T, String>;
+pub use flare_core::chat::{ChatMessage, Role};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
-    prompt: Option<String>,
-    messages: Option<Vec<ChatMessage>>,
-    max_tokens: usize,
+mod ffi;
+pub use ffi::*;
+
+/// Smallest accepted context length, in tokens.
+pub const MIN_CONTEXT: usize = 32;
+/// Largest accepted context length, in tokens.
+pub const MAX_CONTEXT: usize = 512;
+
+/// Errors from the engine. `Display` strings are the messages the C ABI
+/// reports, so they are stable.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EngineError {
+    #[error("context must be between 32 and 512 tokens")]
+    InvalidContext,
+    #[error("thread count must be at least 1")]
+    InvalidThreads,
+    #[error("{0}")]
+    ThreadPool(String),
+    /// The model file could not be opened or read.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The GGUF header or weights could not be parsed.
+    #[error("{0}")]
+    Model(String),
+    #[error("native mobile preview supports dense Qwen3 up to 0.6B, Q8_0/F32 only")]
+    UnsupportedModel,
+    #[error("model has no complete packed Q8 projection weights")]
+    MissingPackedWeights,
+    /// The tokenizer failed to load, encode or decode.
+    #[error("{0}")]
+    Tokenizer(String),
+    #[error("tokenizer vocabulary exceeds model vocabulary")]
+    TokenizerVocabMismatch,
+    #[error("generation is already active; reset it before starting another")]
+    Busy,
+    #[error("provide exactly one nonempty prompt or messages array")]
+    EmptyInput,
+    #[error("prompt plus maxTokens must fit the context; input is never truncated")]
+    ContextOverflow,
+    #[error("prompt contains a token outside the model vocabulary")]
+    TokenOutOfVocabulary,
+    #[error("begin must be called first")]
+    NotStarted,
+    #[error("generation has finished")]
+    Finished,
+    #[error("prefill must finish before decode, and decode cannot follow completion")]
+    NotReady,
+    /// The model produced NaN or infinite logits.
+    #[error("{0}")]
+    NonFinite(&'static str),
+    #[error("{0}")]
+    Internal(&'static str),
+    #[error("engine panic; close and reload it")]
+    Panicked,
+    #[error("engine failed; close and reload it")]
+    Poisoned,
+}
+
+pub type Result<T, E = EngineError> = std::result::Result<T, E>;
+
+/// Options for [`NativeEngine::load`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Context length in tokens: prompt plus generated tokens must fit.
+    /// Must be within [`MIN_CONTEXT`]`..=`[`MAX_CONTEXT`]. Default 512.
+    pub context: usize,
+    /// Worker threads for matrix work. `None` (the default) keeps the
+    /// process-wide rayon pool, which Flare caps at
+    /// `min(available_parallelism, 10)` unless `RAYON_NUM_THREADS` is set.
+    ///
+    /// `Some(n)` gives this engine `n` threads. If no global rayon pool exists
+    /// yet, it is created with `n` threads (so later engines with `None` share
+    /// that size); otherwise the engine gets a private pool of `n` threads.
+    /// Phones usually do best with their performance-core count (about 2 on
+    /// iPhone, 4 on Android).
+    pub threads: Option<NonZeroUsize>,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            context: MAX_CONTEXT,
+            threads: None,
+        }
+    }
+}
+
+impl LoadOptions {
+    /// Default options with the given context length.
+    pub fn with_context(context: usize) -> Self {
+        Self {
+            context,
+            ..Self::default()
+        }
+    }
+}
+
+/// What to generate from.
+#[derive(Debug, Clone)]
+pub enum Input {
+    /// Raw text, tokenized as-is.
+    Prompt(String),
+    /// Chat messages, rendered with the Qwen3 chat template (which ends with
+    /// the assistant turn header). Must not be empty.
+    Messages(Vec<ChatMessage>),
+}
+
+/// One greedy generation request for [`NativeEngine::begin`].
+#[derive(Debug, Clone)]
+pub struct GenerationRequest {
+    pub input: Input,
+    /// Maximum tokens to generate, at least 1. Prompt tokens plus this must
+    /// fit the context; input is never truncated.
+    pub max_tokens: usize,
+}
+
+impl GenerationRequest {
+    pub fn prompt(prompt: impl Into<String>, max_tokens: usize) -> Self {
+        Self {
+            input: Input::Prompt(prompt.into()),
+            max_tokens,
+        }
+    }
+
+    pub fn messages(messages: Vec<ChatMessage>, max_tokens: usize) -> Self {
+        Self {
+            input: Input::Messages(messages),
+            max_tokens,
+        }
+    }
+}
+
+/// Returned by [`NativeEngine::begin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeginInfo {
+    pub prompt_tokens: usize,
+}
+
+/// Returned by [`NativeEngine::prefill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillProgress {
+    /// True once the whole prompt is processed and [`NativeEngine::next`] may run.
+    pub ready: bool,
+    pub processed_tokens: usize,
+}
+
+/// Why a generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model emitted an end-of-sequence token (not included in the output).
+    Stop,
+    /// `max_tokens` tokens were generated.
+    Length,
+    /// [`NativeEngine::generate`] was cancelled. [`NativeEngine::next`] never
+    /// returns this.
+    Cancelled,
+}
+
+impl FinishReason {
+    /// The wire name used by the C ABI and OpenAI-style APIs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Token counts and timings, measured from [`NativeEngine::begin`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub elapsed_ms: f64,
+    /// Time to the first decoded token; `None` before any token.
+    pub first_token_ms: Option<f64>,
+}
+
+/// One decode step from [`NativeEngine::next`].
+///
+/// `text` is a UTF-8-safe chunk: bytes of a character split across tokens are
+/// held back until complete, so concatenating every chunk equals decoding the
+/// whole output. A chunk may be empty.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// A token was generated and more may follow.
+    Text {
+        text: String,
+        token_id: u32,
+        usage: Usage,
+    },
+    /// Generation finished. `text` is the final chunk (possibly empty);
+    /// `token_id` is `None` when it ended on end-of-sequence.
+    Done {
+        text: String,
+        token_id: Option<u32>,
+        reason: FinishReason,
+        usage: Usage,
+    },
+}
+
+impl Step {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text { text, .. } | Self::Done { text, .. } => text,
+        }
+    }
+
+    pub fn token_id(&self) -> Option<u32> {
+        match self {
+            Self::Text { token_id, .. } => Some(*token_id),
+            Self::Done { token_id, .. } => *token_id,
+        }
+    }
+
+    pub fn usage(&self) -> &Usage {
+        match self {
+            Self::Text { usage, .. } | Self::Done { usage, .. } => usage,
+        }
+    }
+
+    pub fn finish_reason(&self) -> Option<FinishReason> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Done { reason, .. } => Some(*reason),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+}
+
+/// Result of [`NativeEngine::generate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Completion {
+    pub reason: FinishReason,
+    pub usage: Usage,
 }
 
 struct Run {
@@ -45,22 +349,228 @@ struct Run {
     done: bool,
 }
 
-/// Opaque native engine. Only the C bridge exposes its address.
-pub struct NativeEngine {
+impl Run {
+    fn usage(&self) -> Usage {
+        Usage {
+            prompt_tokens: self.prompt.len(),
+            generated_tokens: self.output.len(),
+            elapsed_ms: self.started.elapsed().as_secs_f64() * 1000.,
+            first_token_ms: self.first_token_ms,
+        }
+    }
+}
+
+/// Model, tokenizer and request state; everything that runs inside the pool.
+struct Core {
     model: Model,
     tokenizer: BpeTokenizer,
     run: Option<Run>,
+}
+
+/// A loaded model plus at most one in-flight request.
+///
+/// See the [crate docs](crate) for the call pattern, threading and
+/// cancellation. The C ABI exposes only its address.
+pub struct NativeEngine {
+    core: Core,
+    pool: Option<rayon::ThreadPool>,
     poisoned: bool,
 }
 
-impl NativeEngine {
-    fn load(model_path: &str, tokenizer_path: &str, context: usize) -> Result<Self> {
-        if !(32..=512).contains(&context) {
-            return Err("context must be between 32 and 512 tokens".into());
+// The embedding contract: the engine may move between threads
+// (`Arc<Mutex<NativeEngine>>`, `spawn_blocking`).
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<NativeEngine>();
+};
+
+/// Thread count this crate installed as rayon's global pool, if it did.
+static GLOBAL_THREADS: OnceLock<usize> = OnceLock::new();
+
+fn thread_pool(threads: Option<NonZeroUsize>) -> Result<Option<rayon::ThreadPool>> {
+    let Some(threads) = threads.map(NonZeroUsize::get) else {
+        return Ok(None);
+    };
+    let mut installed = false;
+    let global = *GLOBAL_THREADS.get_or_init(|| {
+        installed = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()
+            .is_ok();
+        if installed {
+            threads
+        } else {
+            0
         }
-        let mut reader = BufReader::new(File::open(model_path).map_err(|e| e.to_string())?);
-        let gguf = GgufFile::parse_header(&mut reader).map_err(|e| e.to_string())?;
-        let mut config = gguf.to_model_config().map_err(|e| e.to_string())?;
+    });
+    if installed || global == threads {
+        return Ok(None);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("flare-native-{i}"))
+        .build()
+        .map(Some)
+        .map_err(|e| EngineError::ThreadPool(e.to_string()))
+}
+
+impl NativeEngine {
+    /// Load a GGUF model and a `tokenizer.json`.
+    ///
+    /// This preview path accepts dense Qwen3 models up to 0.6B with Q8_0/F32
+    /// tensors only. Loading reads the whole model and is slow; call it off
+    /// any UI or async executor thread.
+    pub fn load(
+        model_path: impl AsRef<Path>,
+        tokenizer_path: impl AsRef<Path>,
+        options: LoadOptions,
+    ) -> Result<Self> {
+        if !(MIN_CONTEXT..=MAX_CONTEXT).contains(&options.context) {
+            return Err(EngineError::InvalidContext);
+        }
+        let pool = thread_pool(options.threads)?;
+        let (model_path, tokenizer_path) = (model_path.as_ref(), tokenizer_path.as_ref());
+        let load = || Core::load(model_path, tokenizer_path, options.context);
+        let core = match catch_unwind(AssertUnwindSafe(|| match &pool {
+            Some(pool) => pool.install(load),
+            None => load(),
+        })) {
+            Ok(core) => core?,
+            Err(_) => return Err(EngineError::Panicked),
+        };
+        Ok(Self {
+            core,
+            pool,
+            poisoned: false,
+        })
+    }
+
+    /// Context length in tokens this engine was loaded with.
+    pub fn context(&self) -> usize {
+        self.core.model.config().max_seq_len
+    }
+
+    /// True while a request has begun and not yet finished.
+    pub fn is_generating(&self) -> bool {
+        self.core.run.as_ref().is_some_and(|r| !r.done)
+    }
+
+    /// Tokenize a request, check it fits the context, and clear the KV cache.
+    ///
+    /// Fails with [`EngineError::Busy`] while another request is active.
+    pub fn begin(&mut self, request: GenerationRequest) -> Result<BeginInfo> {
+        self.guarded(|core| core.begin(request))
+    }
+
+    /// Process the whole prompt in one batch. After it returns `ready`,
+    /// call [`next`](Self::next). Not interruptible.
+    pub fn prefill(&mut self) -> Result<PrefillProgress> {
+        self.guarded(Core::prefill)
+    }
+
+    /// Generate one greedy token. Stop calling after [`Step::Done`]; a further
+    /// call fails with [`EngineError::NotReady`].
+    // Not an `Iterator`: each step is fallible and the name mirrors the C ABI.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Step> {
+        self.guarded(Core::next)
+    }
+
+    /// Abandon any request and clear the KV cache, keeping the weights.
+    pub fn reset(&mut self) -> Result<()> {
+        self.guarded(|core| {
+            core.reset();
+            Ok(())
+        })
+    }
+
+    /// Run a whole request: `begin`, `prefill`, then `next` until done.
+    ///
+    /// `on_text` receives each nonempty text chunk; return
+    /// [`ControlFlow::Break`] to stop (for example, when the receiver hung up).
+    /// `cancel` is checked before prefill and before every token. Stopping
+    /// either way returns [`FinishReason::Cancelled`]. The engine is reset
+    /// after cancellation or an error, so it is ready for the next request.
+    pub fn generate(
+        &mut self,
+        request: GenerationRequest,
+        cancel: &AtomicBool,
+        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<Completion> {
+        self.begin(request)?;
+        let result = (|| {
+            let cancelled = |core: &Core| Completion {
+                reason: FinishReason::Cancelled,
+                usage: core.run.as_ref().map_or(
+                    Usage {
+                        prompt_tokens: 0,
+                        generated_tokens: 0,
+                        elapsed_ms: 0.,
+                        first_token_ms: None,
+                    },
+                    Run::usage,
+                ),
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(cancelled(&self.core));
+            }
+            while !self.prefill()?.ready {}
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(cancelled(&self.core));
+                }
+                let step = self.next()?;
+                let flow = match step.text() {
+                    "" => ControlFlow::Continue(()),
+                    text => on_text(text),
+                };
+                if let Step::Done { reason, usage, .. } = step {
+                    return Ok(Completion { reason, usage });
+                }
+                if flow.is_break() {
+                    return Ok(cancelled(&self.core));
+                }
+            }
+        })();
+        if !matches!(
+            result,
+            Ok(Completion {
+                reason: FinishReason::Stop | FinishReason::Length,
+                ..
+            })
+        ) && !self.poisoned
+        {
+            self.core.reset();
+        }
+        result
+    }
+
+    /// Run `f` on this engine's pool, converting panics into a poisoned engine.
+    fn guarded<T: Send>(&mut self, f: impl FnOnce(&mut Core) -> Result<T> + Send) -> Result<T> {
+        if self.poisoned {
+            return Err(EngineError::Poisoned);
+        }
+        let core = &mut self.core;
+        let pool = &self.pool;
+        match catch_unwind(AssertUnwindSafe(move || match pool {
+            Some(pool) => pool.install(|| f(core)),
+            None => f(core),
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                self.poisoned = true;
+                Err(EngineError::Panicked)
+            }
+        }
+    }
+}
+
+impl Core {
+    fn load(model_path: &Path, tokenizer_path: &Path, context: usize) -> Result<Self> {
+        let mut reader = BufReader::new(File::open(model_path)?);
+        let model_err = |e: &dyn std::fmt::Display| EngineError::Model(e.to_string());
+        let gguf = GgufFile::parse_header(&mut reader).map_err(|e| model_err(&e))?;
+        let mut config = gguf.to_model_config().map_err(|e| model_err(&e))?;
         // This first mobile path deliberately matches the existing tested Qwen3
         // CPU implementation. Larger architectures need their own memory audit.
         if config.architecture != Architecture::Qwen3
@@ -73,40 +583,46 @@ impl NativeEngine {
                 .iter()
                 .any(|t| !matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::F32))
         {
-            return Err(
-                "native mobile preview supports dense Qwen3 up to 0.6B, Q8_0/F32 only".into(),
-            );
+            return Err(EngineError::UnsupportedModel);
         }
         config.max_seq_len = context;
-        let tokenizer = BpeTokenizer::from_file(tokenizer_path).map_err(|e| e.to_string())?;
+        let tokenizer_path = tokenizer_path
+            .to_str()
+            .ok_or_else(|| EngineError::Tokenizer("tokenizer path is not valid UTF-8".into()))?;
+        let tokenizer = BpeTokenizer::from_file(tokenizer_path)
+            .map_err(|e| EngineError::Tokenizer(e.to_string()))?;
         if tokenizer.vocab_size() > config.vocab_size {
-            return Err("tokenizer vocabulary exceeds model vocabulary".into());
+            return Err(EngineError::TokenizerVocabMismatch);
         }
         let (weights, raw) =
-            load_model_weights_with_raw_opt(&gguf, &mut reader, true).map_err(|e| e.to_string())?;
+            load_model_weights_with_raw_opt(&gguf, &mut reader, true).map_err(|e| model_err(&e))?;
         // Never construct a model with omitted f32 matrices unless all packed
         // matrices are available to the CPU backend.
-        let raw = raw.ok_or("model has no complete packed Q8 projection weights")?;
+        let raw = raw.ok_or(EngineError::MissingPackedWeights)?;
         let mut model = Model::new(config, weights);
         model.set_raw_weights(raw);
         Ok(Self {
             model,
             tokenizer,
             run: None,
-            poisoned: false,
         })
     }
 
-    fn begin(&mut self, request: Request) -> Result<Value> {
+    fn begin(&mut self, request: GenerationRequest) -> Result<BeginInfo> {
         if self.run.as_ref().is_some_and(|r| !r.done) {
-            return Err("generation is already active; reset it before starting another".into());
+            return Err(EngineError::Busy);
         }
-        let text = match (request.prompt, request.messages) {
-            (Some(prompt), None) => prompt,
-            (None, Some(messages)) if !messages.is_empty() => ChatTemplate::Qwen3.apply(&messages),
-            _ => return Err("provide exactly one nonempty prompt or messages array".into()),
+        let text = match request.input {
+            Input::Prompt(prompt) => prompt,
+            Input::Messages(messages) if !messages.is_empty() => {
+                ChatTemplate::Qwen3.apply(&messages)
+            }
+            Input::Messages(_) => return Err(EngineError::EmptyInput),
         };
-        let prompt = self.tokenizer.encode(&text).map_err(|e| e.to_string())?;
+        let prompt = self
+            .tokenizer
+            .encode(&text)
+            .map_err(|e| EngineError::Tokenizer(e.to_string()))?;
         let context = self.model.config().max_seq_len;
         if prompt.is_empty()
             || request.max_tokens == 0
@@ -115,15 +631,13 @@ impl NativeEngine {
                 .checked_add(request.max_tokens)
                 .is_none_or(|n| n > context)
         {
-            return Err(
-                "prompt plus maxTokens must fit the context; input is never truncated".into(),
-            );
+            return Err(EngineError::ContextOverflow);
         }
         if prompt
             .iter()
             .any(|&id| id as usize >= self.model.config().vocab_size)
         {
-            return Err("prompt contains a token outside the model vocabulary".into());
+            return Err(EngineError::TokenOutOfVocabulary);
         }
         self.model.reset();
         let count = prompt.len();
@@ -138,13 +652,15 @@ impl NativeEngine {
             first_token_ms: None,
             done: false,
         });
-        Ok(json!({"promptTokens":count}))
+        Ok(BeginInfo {
+            prompt_tokens: count,
+        })
     }
 
-    fn prefill(&mut self) -> Result<Value> {
-        let run = self.run.as_mut().ok_or("begin must be called first")?;
+    fn prefill(&mut self) -> Result<PrefillProgress> {
+        let run = self.run.as_mut().ok_or(EngineError::NotStarted)?;
         if run.done {
-            return Err("generation has finished".into());
+            return Err(EngineError::Finished);
         }
         if run.cursor < run.prompt.len() {
             // The core batch API assumes a fresh prompt, not an existing KV
@@ -154,30 +670,34 @@ impl NativeEngine {
             run.cursor = end;
             if end == run.prompt.len() {
                 if !logits.data().iter().all(|x| x.is_finite()) {
-                    return Err("nonfinite prefill logits".into());
+                    return Err(EngineError::NonFinite("nonfinite prefill logits"));
                 }
                 run.pending = Some(logits.data().to_vec());
             }
         }
-        Ok(json!({"ready":run.cursor == run.prompt.len(),"processedTokens":run.cursor}))
+        Ok(PrefillProgress {
+            ready: run.cursor == run.prompt.len(),
+            processed_tokens: run.cursor,
+        })
     }
 
-    fn next(&mut self) -> Result<Value> {
-        let run = self.run.as_mut().ok_or("begin must be called first")?;
+    fn next(&mut self) -> Result<Step> {
+        let run = self.run.as_mut().ok_or(EngineError::NotStarted)?;
         if run.done || run.cursor != run.prompt.len() {
-            return Err(
-                "prefill must finish before decode, and decode cannot follow completion".into(),
-            );
+            return Err(EngineError::NotReady);
         }
         let token = if let Some(logits) = run.pending.take() {
             sample_greedy(&logits)
         } else {
-            let previous = *run.output.last().ok_or("missing previous token")?;
+            let previous = *run
+                .output
+                .last()
+                .ok_or(EngineError::Internal("missing previous token"))?;
             let (token, logit) = self
                 .model
                 .forward_greedy(previous, run.prompt.len() + run.output.len() - 1);
             if !logit.is_finite() {
-                return Err("nonfinite decode logit".into());
+                return Err(EngineError::NonFinite("nonfinite decode logit"));
             }
             token
         };
@@ -190,29 +710,40 @@ impl NativeEngine {
             run.bytes.extend(
                 self.tokenizer
                     .decode_bytes(&[token])
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| EngineError::Tokenizer(e.to_string()))?,
             );
         }
         let reason = if eos {
-            Some("stop")
+            Some(FinishReason::Stop)
         } else if run.output.len() == run.max_tokens {
-            Some("length")
+            Some(FinishReason::Length)
         } else {
             None
         };
         run.done = reason.is_some();
         let text = take_utf8(&mut run.bytes, run.done);
-        Ok(
-            json!({"text":text,"tokenId":if eos {None} else {Some(token)},
-            "finishReason":reason,"generatedTokens":run.output.len(),"elapsedMs":elapsed,
-            "firstTokenMs":run.first_token_ms,"promptTokens":run.prompt.len()}),
-        )
+        let usage = Usage {
+            elapsed_ms: elapsed,
+            ..run.usage()
+        };
+        Ok(match reason {
+            None => Step::Text {
+                text,
+                token_id: token,
+                usage,
+            },
+            Some(reason) => Step::Done {
+                text,
+                token_id: (!eos).then_some(token),
+                reason,
+                usage,
+            },
+        })
     }
 
-    fn reset(&mut self) -> Result<Value> {
+    fn reset(&mut self) {
         self.run = None;
         self.model.reset();
-        Ok(json!({}))
     }
 }
 
@@ -245,154 +776,6 @@ fn take_utf8(bytes: &mut Vec<u8>, final_chunk: bool) -> String {
         }
     }
     out
-}
-
-fn response(result: Result<Value>) -> *mut c_char {
-    let value = match result {
-        Ok(value) => json!({"value":value}),
-        Err(error) => json!({"error":error}),
-    };
-    // JSON serialization escapes embedded NULs, so CString creation cannot fail
-    // for these values; still avoid unwinding across the ABI if it ever does.
-    match CString::new(value.to_string()) {
-        Ok(text) => text.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
-}
-
-unsafe fn string<'a>(value: *const c_char) -> Result<&'a str> {
-    if value.is_null() {
-        return Err("null string argument".into());
-    }
-    // SAFETY: the ABI requires a valid, terminated string for this call.
-    unsafe { CStr::from_ptr(value) }
-        .to_str()
-        .map_err(|e| e.to_string())
-}
-
-unsafe fn call(
-    engine: *mut NativeEngine,
-    f: impl FnOnce(&mut NativeEngine) -> Result<Value>,
-) -> *mut c_char {
-    // SAFETY: callers serialize operations and hold a live engine until close.
-    let Some(engine) = (unsafe { engine.as_mut() }) else {
-        return response(Err("null engine".into()));
-    };
-    if engine.poisoned {
-        return response(Err("engine failed; close and reload it".into()));
-    }
-    match catch_unwind(AssertUnwindSafe(|| f(engine))) {
-        Ok(result) => response(result),
-        Err(_) => {
-            engine.poisoned = true;
-            response(Err("engine panic; close and reload it".into()))
-        }
-    }
-}
-
-/// Load an engine; the caller owns the returned handle and status JSON.
-///
-/// # Safety
-/// Paths must be valid terminated UTF-8 strings; status must be writable. Calls
-/// on a returned handle must be serial, and it must be closed exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_open(
-    model: *const c_char,
-    tokenizer: *const c_char,
-    context: u32,
-    status: *mut *mut c_char,
-) -> *mut NativeEngine {
-    if status.is_null() {
-        return ptr::null_mut();
-    }
-    let start = Instant::now();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: string validates null/UTF-8; other validity is the caller contract.
-        NativeEngine::load(
-            unsafe { string(model)? },
-            unsafe { string(tokenizer)? },
-            context as usize,
-        )
-    }));
-    let (handle, result) = match result {
-        Ok(Ok(engine)) => (
-            Box::into_raw(Box::new(engine)),
-            Ok(json!({"loadMs":start.elapsed().as_secs_f64()*1000.})),
-        ),
-        Ok(Err(error)) => (ptr::null_mut(), Err(error)),
-        Err(_) => (ptr::null_mut(), Err("engine panicked while loading".into())),
-    };
-    // SAFETY: status points to writable caller-owned storage.
-    unsafe {
-        *status = response(result);
-    }
-    handle
-}
-
-/// Begin an independent greedy request, using raw prompt or Qwen3 chat messages.
-/// # Safety
-/// Engine must be live/exclusively accessed; request must be terminated UTF-8.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_begin(
-    engine: *mut NativeEngine,
-    request: *const c_char,
-) -> *mut c_char {
-    // SAFETY: forwarded ABI contract; panics are contained by call.
-    unsafe {
-        call(engine, |e| {
-            e.begin(serde_json::from_str(string(request)?).map_err(|e| e.to_string())?)
-        })
-    }
-}
-
-/// Process the entire prompt in one batch. Returns ready=true after prefill.
-/// # Safety
-/// Engine must be live and exclusively accessed for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_prefill(engine: *mut NativeEngine) -> *mut c_char {
-    unsafe { call(engine, NativeEngine::prefill) }
-}
-
-/// Generate one greedy token, with streaming UTF-8 and timing metadata.
-/// # Safety
-/// Engine must be live and exclusively accessed for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_next(engine: *mut NativeEngine) -> *mut c_char {
-    unsafe { call(engine, NativeEngine::next) }
-}
-
-/// Discard the current generation and reset KV state, retaining loaded weights.
-/// # Safety
-/// Engine must be live and exclusively accessed for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_reset(engine: *mut NativeEngine) -> *mut c_char {
-    unsafe { call(engine, NativeEngine::reset) }
-}
-
-/// Release an engine after its last call completes. Null is accepted.
-/// # Safety
-/// A nonnull handle must come from open, with no concurrent/future use or double close.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_close(engine: *mut NativeEngine) {
-    if !engine.is_null() {
-        // SAFETY: ownership is returned exactly once by the caller.
-        unsafe {
-            drop(Box::from_raw(engine));
-        }
-    }
-}
-
-/// Release a response returned by this library. Null is accepted.
-/// # Safety
-/// A nonnull pointer must be a live response from this library, freed exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn flare_native_string_free(text: *mut c_char) {
-    if !text.is_null() {
-        // SAFETY: the caller returns a CString allocated by response.
-        unsafe {
-            drop(CString::from_raw(text));
-        }
-    }
 }
 
 #[cfg(test)]
