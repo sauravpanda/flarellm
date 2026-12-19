@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Everything (app, WASM, model, tokenizer) comes from this origin. connect-src 'self'
+       means the page and its workers cannot send text anywhere else. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-Jv+XwQ1s5h10PMcgd3UE9aDCtClS/PyiwLjoRwSYTrs='; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>Flare private text assistant</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "@sauravpanda/flare": "./node_modules/@sauravpanda/flare/dist/index.js",
+      "@sauravpanda/flare/wasm": "./node_modules/@sauravpanda/flare/pkg/flare_web.js"
+    }
+  }
+  </script>
+  <script type="module" src="./src/app.js"></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Private text assistant</h1>
+      <p class="sub">Runs entirely in this browser with Flare. Your text never leaves this device.</p>
+    </div>
+    <div class="status" id="status" role="status" aria-live="polite">Starting…</div>
+  </header>
+
+  <main>
+    <section class="panel model" aria-labelledby="model-h">
+      <h2 id="model-h">Model</h2>
+      <p id="model-info"></p>
+      <div class="row">
+        <button id="load" type="button">Load model</button>
+        <span id="cache-state" class="muted"></span>
+      </div>
+      <div id="progress-wrap" class="progress" hidden>
+        <progress id="progress" max="1" value="0"></progress>
+        <span id="progress-text"></span>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="input-h">
+      <h2 id="input-h"><label for="input">Your text</label></h2>
+      <textarea id="input" rows="12" spellcheck="false" placeholder="Paste meeting notes, an email or any text…"></textarea>
+      <div class="row between">
+        <span id="budget" class="muted" aria-live="polite"></span>
+        <button id="clear" type="button" class="secondary">Clear</button>
+      </div>
+      <div class="row actions" role="group" aria-label="Task">
+        <button type="button" data-task="summarize">Summarize</button>
+        <button type="button" data-task="rewrite">Rewrite</button>
+        <button type="button" data-task="actions">Extract action items</button>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="output-h">
+      <div class="row between">
+        <h2 id="output-h">Result <span id="task-label" class="muted"></span></h2>
+        <div class="row">
+          <button id="stop" type="button" class="danger" disabled>Stop</button>
+          <button id="retry" type="button" class="secondary" disabled>Retry</button>
+          <button id="copy" type="button" class="secondary" disabled>Copy</button>
+        </div>
+      </div>
+      <div id="error" class="error" role="alert" hidden></div>
+      <pre id="output" aria-live="polite" aria-busy="false"></pre>
+      <p id="note" class="muted"></p>
+      <p id="metrics" class="metrics"></p>
+      <div class="row trial" id="trial" hidden>
+        <span class="muted">Was this result usable?</span>
+        <button type="button" class="secondary" data-accept="yes">Accept</button>
+        <button type="button" class="secondary" data-accept="no">Reject</button>
+      </div>
+    </section>
+
+    <section class="panel small" aria-labelledby="trial-h">
+      <h2 id="trial-h">Local trial log</h2>
+      <p class="muted">Records only task, accept/reject, retry count and timings, in this browser's
+        storage. No text is stored or sent. <span id="trial-count"></span></p>
+      <div class="row">
+        <button id="trial-download" type="button" class="secondary">Download CSV</button>
+        <button id="trial-reset" type="button" class="secondary">Reset log</button>
+      </div>
+    </section>
+  </main>
+  <footer class="muted" id="footer"></footer>
+</body>
+</html>

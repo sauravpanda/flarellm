@@ -76,6 +76,10 @@ jobs:
           npm ci --prefix flare-web
           npm run build:sdk --prefix flare-web
           npm run test:sdk --prefix flare-web
+      - name: Install and test the text-assistant example (model-free)
+        run: |
+          npm run setup --prefix examples/text-assistant
+          npm test --prefix examples/text-assistant
       - name: Verify packaged ESM syntax, import, and WASM initialization
         run: node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
       - name: Generate and verify pinned browser fixture
