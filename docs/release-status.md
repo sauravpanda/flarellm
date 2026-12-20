@@ -91,6 +91,7 @@ Still needed before #532 can close:
 A survey of small open-weight models released in 2026 is in
 [model-survey.md](model-survey.md). Granite 4.2 3B was added with independent
 references ([GRANITE.md](../GRANITE.md)). It is native-only: preflight
-estimates a browser peak above the WASM limit. Qwen2.5 and Phi-3 verification
-remains open in #448. Qwen3.5 (Gated DeltaNet) is the recommended next
+estimates a browser peak above the WASM limit. Qwen2.5 is now verified on native
+and WASM CPU (#448). Its GPU path is refused because the GPU kernels do not
+apply Q/K/V biases. Phi-3 remains unverified. Qwen3.5 (Gated DeltaNet) is the recommended next
 browser-sized architecture, and it needs new operators.

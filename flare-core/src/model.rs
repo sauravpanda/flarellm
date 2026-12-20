@@ -1137,8 +1137,13 @@ fn scale_queries(data: &mut [f32], factor: Option<f32>) {
 }
 
 fn dense_silu_mul_into(architecture: Architecture, gate: &[f32], up: &[f32], output: &mut [f32]) {
-    if matches!(architecture, Architecture::Qwen3 | Architecture::Granite) {
-        // The existing native NEON approximation is too coarse for this model.
+    if matches!(
+        architecture,
+        Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Granite
+    ) {
+        // The native NEON approximation is too coarse for these models: it
+        // moves Qwen2.5-0.5B, Qwen3-0.6B and Granite 4.2 3B logits beyond the
+        // reference bound (for Granite it changed the first greedy token).
         for ((out, &g), &u) in output.iter_mut().zip(gate).zip(up) {
             *out = (g / (1.0 + (-g).exp())) * u;
         }
@@ -1910,6 +1915,11 @@ impl Model {
                 log::warn!("Qwen3 uses CPU: resident GPU Q/K normalization is not implemented");
             }
             Box::new(CpuBackend) as Box<dyn ComputeBackend>
+        } else if backend.supports_gpu_forward() && self.has_attention_biases() {
+            // The GPU forward paths never add Q/K/V biases (Qwen2/Qwen2.5),
+            // which changes the first greedy token of the Qwen2 fixture.
+            log::warn!("models with attention biases use CPU: GPU paths do not apply them");
+            Box::new(CpuBackend) as Box<dyn ComputeBackend>
         } else {
             backend
         };
@@ -1932,6 +1942,17 @@ impl Model {
 
     pub fn config(&self) -> &ModelConfig {
         &self.config
+    }
+
+    /// Whether any layer has a Q, K or V projection bias (Qwen2/Qwen2.5).
+    /// GPU execution is not implemented for such models: `set_backend` keeps
+    /// the CPU backend.
+    pub fn has_attention_biases(&self) -> bool {
+        self.weights.layers.iter().any(|layer| {
+            layer.attn_q_bias.is_some()
+                || layer.attn_k_bias.is_some()
+                || layer.attn_v_bias.is_some()
+        })
     }
 
     pub fn weights(&self) -> &ModelWeights {

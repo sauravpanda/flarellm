@@ -28,6 +28,9 @@ pub enum ChatTemplate {
     Llama3,
     /// ChatML format (Qwen, Mistral, many others)
     ChatML,
+    /// Qwen2.5 instruct: ChatML that inserts the official default system
+    /// prompt when the conversation has none.
+    Qwen2,
     /// Qwen3 text-only template with enable_thinking=false.
     Qwen3,
     /// Phi-3 / Phi-3.5 instruct format (`<|user|>...<|end|>`)
@@ -77,6 +80,8 @@ impl ChatTemplate {
             ChatTemplate::Qwen3
         } else if arch.eq_ignore_ascii_case("granite") && template_str.contains("<|im_start|>") {
             ChatTemplate::Granite
+        } else if template_str.contains("<|im_start|>") && template_str.contains(QWEN25_SYSTEM) {
+            ChatTemplate::Qwen2
         } else if template_str.contains("<|im_start|>") {
             ChatTemplate::ChatML
         } else if template_str.contains("<|start_header_id|>") {
@@ -98,6 +103,7 @@ impl ChatTemplate {
         match self {
             ChatTemplate::Llama3 => format_llama3(messages),
             ChatTemplate::ChatML => format_chatml(messages),
+            ChatTemplate::Qwen2 => format_qwen2(messages),
             ChatTemplate::Qwen3 => format_qwen3(messages),
             ChatTemplate::Phi3 => format_phi3(messages),
             ChatTemplate::Gemma => format_gemma(messages),
@@ -188,6 +194,20 @@ fn format_llama3(messages: &[ChatMessage]) -> String {
     }
     // Add generation prompt
     out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    out
+}
+
+/// Default system prompt of the official Qwen2.5 instruct template.
+const QWEN25_SYSTEM: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Text-message subset of the official Qwen2.5 template (no tools): ChatML
+/// with the default system turn when the first message is not a system one.
+fn format_qwen2(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    if messages.first().map(|m| m.role) != Some(Role::System) {
+        out.push_str(&format!("<|im_start|>system\n{QWEN25_SYSTEM}<|im_end|>\n"));
+    }
+    out.push_str(&format_chatml(messages));
     out
 }
 

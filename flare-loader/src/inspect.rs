@@ -612,6 +612,12 @@ fn build_report(
                 "Qwen3 WebGPU execution is unsupported; select backend: cpu (no WebGPU Q/K normalization)",
             );
         }
+        if config.architecture == Architecture::Qwen2 {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                "Qwen2 WebGPU execution is unsupported; select backend: cpu (GPU paths do not apply its Q/K/V biases)",
+            );
+        }
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
                 SupportLevel::Unsupported,

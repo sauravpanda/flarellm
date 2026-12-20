@@ -29,4 +29,5 @@ wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 pollster = "0.4"
+serde_json = { workspace = true }
 flare-loader = { package = "flarellm-loader", path = "../flare-loader", version = "0.1.0" }
