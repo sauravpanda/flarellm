@@ -1742,7 +1742,9 @@ impl Model {
         let rows = self.config.vocab_size;
         let cols = self.config.hidden_dim;
         let data = self.weights.output_weight.data();
-        if cols == 0 || !cols.is_multiple_of(Q8_0_BLOCK_SIZE) || data.len() != rows * cols {
+        #[allow(unknown_lints, clippy::manual_is_multiple_of)]
+        let misaligned = cols % Q8_0_BLOCK_SIZE != 0;
+        if cols == 0 || misaligned || data.len() != rows * cols {
             return false;
         }
         self.raw_output_weight = Some(quantize_matrix_q8_0(data, rows, cols));
@@ -11230,6 +11232,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     fn quantize_matrix_q8_0_reproduces_gguf_q8_0_blocks() {
         // Blocks shaped like llama.cpp output: the largest magnitude maps to
         // ±127.  Dequantizing then re-quantizing must give identical bytes,
