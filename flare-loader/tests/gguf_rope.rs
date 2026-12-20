@@ -109,7 +109,10 @@ fn malformed_qk_and_heads_are_rejected() {
                 .unwrap()
                 .dimensions
                 .reverse(),
-            1 => raw.get_mut(name).unwrap().data.pop().map(|_| ()).unwrap(),
+            1 => {
+                let weight = raw.get_mut(name).unwrap();
+                weight.data = weight.data[..weight.data.len() - 1].to_vec().into();
+            }
             2 => raw.get_mut(name).unwrap().blocks_per_row += 1,
             3 => raw.get_mut(name).unwrap().num_rows *= 2,
             4 => {

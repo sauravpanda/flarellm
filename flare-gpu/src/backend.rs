@@ -2583,7 +2583,7 @@ impl WebGpuBackend {
         let data = if raw.data.len() % 4 == 0 {
             std::borrow::Cow::Borrowed(&raw.data[..])
         } else {
-            let mut padded = raw.data.clone();
+            let mut padded = raw.data.to_vec();
             padded.resize((padded.len() + 3) & !3, 0);
             std::borrow::Cow::Owned(padded)
         };

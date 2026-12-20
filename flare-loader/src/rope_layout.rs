@@ -73,7 +73,7 @@ fn normalize_raw(
     {
         return Err(invalid(name));
     }
-    restore_rows(&mut raw.data, rows, dim);
+    restore_rows(raw.data.make_mut(), rows, dim);
     Ok(())
 }
 
@@ -217,7 +217,7 @@ mod tests {
                 .flat_map(|r| (0..row_bytes).map(move |c| ((r * 17 + c) % 251) as u8))
                 .collect();
             let mut raw = RawWeight {
-                data: original.clone(),
+                data: original.clone().into(),
                 format: crate::gguf::quant_to_weight_format(dtype).unwrap(),
                 num_rows: 128,
                 blocks_per_row: 256 / dtype.block_size(),
@@ -229,7 +229,7 @@ mod tests {
                 .flat_map(|r| original[r * row_bytes..(r + 1) * row_bytes].iter().copied())
                 .collect();
             assert_eq!(raw.data, expected, "{dtype:?}");
-            raw.data.pop();
+            raw.data = raw.data[..raw.data.len() - 1].to_vec().into();
             assert!(normalize_raw(&gguf, name, 1, &mut raw).is_err());
         }
         let mut gguf = model();
@@ -242,7 +242,7 @@ mod tests {
             .unwrap();
         info.dimensions = vec![132, 66];
         let mut raw = RawWeight {
-            data: vec![0; 66 * 5 * 34],
+            data: vec![0; 66 * 5 * 34].into(),
             format: flare_core::model::WeightFormat::Q8_0,
             num_rows: 66,
             blocks_per_row: 5,

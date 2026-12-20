@@ -76,12 +76,8 @@ use flare_core::{
     sampling::sample_greedy,
     tokenizer::{BpeTokenizer, Tokenizer},
 };
-use flare_loader::{
-    gguf::GgufFile, quantize::QuantFormat, weights::load_model_weights_with_raw_opt,
-};
+use flare_loader::{mmap, quantize::QuantFormat, weights::load_model_weights_zero_copy};
 use std::{
-    fs::File,
-    io::BufReader,
     num::NonZeroUsize,
     ops::ControlFlow,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -418,8 +414,10 @@ impl NativeEngine {
     /// Load a GGUF model and a `tokenizer.json`.
     ///
     /// This preview path accepts dense Qwen3 models up to 0.6B with Q8_0/F32
-    /// tensors only. Loading reads the whole model and is slow; call it off
-    /// any UI or async executor thread.
+    /// tensors only. The model file is memory-mapped and its packed weights
+    /// are used in place, so it must not be modified or truncated while the
+    /// engine is alive. Weights are paged in on first use, so the first
+    /// request is slower; call this off any UI or async executor thread.
     pub fn load(
         model_path: impl AsRef<Path>,
         tokenizer_path: impl AsRef<Path>,
@@ -567,9 +565,11 @@ impl NativeEngine {
 
 impl Core {
     fn load(model_path: &Path, tokenizer_path: &Path, context: usize) -> Result<Self> {
-        let mut reader = BufReader::new(File::open(model_path)?);
         let model_err = |e: &dyn std::fmt::Display| EngineError::Model(e.to_string());
-        let gguf = GgufFile::parse_header(&mut reader).map_err(|e| model_err(&e))?;
+        let (gguf, source) = mmap::open_gguf(model_path).map_err(|e| match e {
+            flare_loader::GgufError::Io(e) => EngineError::Io(e),
+            e => model_err(&e),
+        })?;
         let mut config = gguf.to_model_config().map_err(|e| model_err(&e))?;
         // This first mobile path deliberately matches the existing tested Qwen3
         // CPU implementation. Larger architectures need their own memory audit.
@@ -594,13 +594,25 @@ impl Core {
         if tokenizer.vocab_size() > config.vocab_size {
             return Err(EngineError::TokenizerVocabMismatch);
         }
-        let (weights, raw) =
-            load_model_weights_with_raw_opt(&gguf, &mut reader, true).map_err(|e| model_err(&e))?;
+        // Packed weights borrow from the memory map (zero-copy); only norms
+        // are decoded. A Q8_0 embedding and output projection stay packed and
+        // are dequantized a row at a time, bit-identical to the f32 tables.
+        let loaded = load_model_weights_zero_copy(&gguf, source).map_err(|e| model_err(&e))?;
         // Never construct a model with omitted f32 matrices unless all packed
         // matrices are available to the CPU backend.
-        let raw = raw.ok_or(EngineError::MissingPackedWeights)?;
-        let mut model = Model::new(config, weights);
+        let raw = loaded.raw_layers.ok_or(EngineError::MissingPackedWeights)?;
+        let mut model = Model::new(config, loaded.weights);
         model.set_raw_weights(raw);
+        if let Some(embedding) = loaded.token_embedding {
+            model
+                .set_quantized_token_embedding(embedding)
+                .map_err(|e| model_err(&e))?;
+        }
+        if let Some(output) = loaded.output {
+            model
+                .set_quantized_output_weight(output)
+                .map_err(|e| model_err(&e))?;
+        }
         Ok(Self {
             model,
             tokenizer,

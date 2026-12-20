@@ -3,7 +3,8 @@ use std::io::{Read, Seek};
 
 use flare_core::config::{Architecture, ModelConfig};
 use flare_core::model::{
-    ExpertWeights, LayerWeights, ModelWeights, MoeLayerWeights, RawLayerWeights, RawWeight,
+    ByteSource, ExpertWeights, LayerWeights, ModelWeights, MoeLayerWeights, RawLayerWeights,
+    RawWeight, WeightBytes, WeightFormat,
 };
 use flare_core::tensor::Tensor;
 
@@ -118,6 +119,117 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     assemble_model_weights_from_maps(gguf, tensors, raw_map)
 }
 
+/// Weights whose packed tensors borrow from a shared byte source; see
+/// [`load_model_weights_zero_copy`].
+pub struct ZeroCopyWeights {
+    /// f32 tensors for everything that is not packed (norms, biases, and the
+    /// embedding when it is not Q8_0). Packed tensors are empty placeholders
+    /// with their real shapes.
+    pub weights: ModelWeights,
+    /// Per-layer projections, borrowed from the source. `None` if any layer
+    /// has a projection in a format without a packed kernel; its f32 tensor
+    /// is then loaded instead.
+    pub raw_layers: Option<Vec<RawLayerWeights>>,
+    /// Packed Q8_0 token embedding, if the file stores it as Q8_0.
+    pub token_embedding: Option<RawWeight>,
+    /// Packed Q8_0 output projection. For tied models this shares the
+    /// embedding's bytes.
+    pub output: Option<RawWeight>,
+}
+
+const TOKEN_EMBEDDING: &str = "token_embd.weight";
+const OUTPUT: &str = "output.weight";
+
+/// Assemble model weights without copying packed tensors out of `source`,
+/// the complete GGUF file (typically a memory map, see
+/// [`crate::mmap::MappedFile`]).
+///
+/// Per-layer projections in any packed format, and a Q8_0 token embedding and
+/// output projection, are returned as views into `source`; only small f32
+/// tensors such as norms are decoded into owned memory. Attach the result with
+/// `Model::set_raw_weights`, `Model::set_quantized_token_embedding` and
+/// `Model::set_quantized_output_weight`. The views keep `source` alive.
+///
+/// Every tensor range is bounds-checked against `source`, so a truncated or
+/// malformed file is an error rather than a panic.
+pub fn load_model_weights_zero_copy(
+    gguf: &GgufFile,
+    source: ByteSource,
+) -> Result<ZeroCopyWeights, GgufError> {
+    let file_len = (*source).as_ref().len();
+    let matmul = matmul_skip_set(gguf)?;
+    let mut tensors = HashMap::with_capacity(gguf.tensors.len());
+    let mut raw_map = HashMap::new();
+    for info in &gguf.tensors {
+        let range = gguf
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .and_then(|start| Some((start, start.checked_add(info.byte_size())?)))
+            .filter(|&(_, end)| end <= file_len as u64)
+            .ok_or_else(|| {
+                GgufError::InvalidFormat(format!("tensor {} lies outside the file", info.name))
+            })?;
+        let (start, end) = (range.0 as usize, range.1 as usize);
+        let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
+        let format = crate::gguf::quant_to_weight_format(info.dtype);
+        let packed = match format {
+            Some(WeightFormat::Q8_0) if info.name == TOKEN_EMBEDDING || info.name == OUTPUT => {
+                format
+            }
+            Some(_) if matmul.contains(&info.name) => format,
+            _ => None,
+        };
+        if let Some(format) = packed {
+            let rows = info.dimensions.last().copied().unwrap_or(1) as usize;
+            let cols = info.dimensions.iter().rev().skip(1).product::<u64>().max(1) as usize;
+            let data =
+                WeightBytes::shared(source.clone(), start, end - start).ok_or_else(|| {
+                    GgufError::InvalidFormat(format!("tensor {} lies outside the file", info.name))
+                })?;
+            raw_map.insert(
+                info.name.clone(),
+                RawWeight {
+                    data,
+                    format,
+                    num_rows: rows,
+                    blocks_per_row: cols.div_ceil(format.weights_per_block()),
+                },
+            );
+            tensors.insert(info.name.clone(), placeholder(&shape));
+        } else {
+            let bytes = &(*source).as_ref()[start..end];
+            let data = crate::gguf::dequantize_tensor(bytes, info.dtype, info.numel() as usize)?;
+            let tensor = Tensor::from_vec(data, &shape)
+                .map_err(|e| GgufError::InvalidFormat(format!("tensor {}: {e}", info.name)))?;
+            tensors.insert(info.name.clone(), tensor);
+        }
+    }
+    let (weights, raw_layers) = assemble_weights(gguf, tensors, &mut raw_map)?;
+    let token_embedding = raw_map.remove(TOKEN_EMBEDDING);
+    let output = match raw_map.remove(OUTPUT) {
+        Some(output) => Some(output),
+        None if gguf.find_tensor(OUTPUT).is_none() => token_embedding.as_ref().map(|e| RawWeight {
+            data: e.data.clone(),
+            format: e.format,
+            num_rows: e.num_rows,
+            blocks_per_row: e.blocks_per_row,
+        }),
+        None => None,
+    };
+    Ok(ZeroCopyWeights {
+        weights,
+        raw_layers,
+        token_embedding,
+        output,
+    })
+}
+
+/// Zero-length tensor standing in for a packed weight, keeping its shape.
+fn placeholder(shape: &[usize]) -> Tensor {
+    Tensor::from_vec(Vec::new(), shape)
+        .unwrap_or_else(|_| Tensor::from_vec(Vec::new(), &[0]).expect("0-element tensor"))
+}
+
 /// Name set of the 7 per-layer matmul tensors (wq/wk/wv/wo/w_gate/w_up/w_down)
 /// for every layer in the model.  Passed to
 /// [`GgufFile::load_all_tensors_with_raw_skipping_f32`] to skip the f32 dequant
@@ -146,10 +258,20 @@ pub fn matmul_skip_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
 /// the maps tensor-by-tensor.
 pub fn assemble_model_weights_from_maps(
     gguf: &GgufFile,
-    mut tensors: HashMap<String, flare_core::tensor::Tensor>,
+    tensors: HashMap<String, flare_core::tensor::Tensor>,
     mut raw_map: HashMap<String, RawWeight>,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
-    crate::rope_layout::normalize_maps(gguf, &mut tensors, &mut raw_map)?;
+    assemble_weights(gguf, tensors, &mut raw_map)
+}
+
+/// Shared assembly: takes the per-layer raw weights out of `raw_map` and
+/// leaves any other raw entries (e.g. the embedding) for the caller.
+fn assemble_weights(
+    gguf: &GgufFile,
+    mut tensors: HashMap<String, flare_core::tensor::Tensor>,
+    raw_map: &mut HashMap<String, RawWeight>,
+) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
+    crate::rope_layout::normalize_maps(gguf, &mut tensors, raw_map)?;
     let config = gguf.to_model_config()?;
 
     let token_embedding = find_tensor(
@@ -171,7 +293,7 @@ pub fn assemble_model_weights_from_maps(
         if let Some(ref mut rl) = raw_layers {
             // Take ownership from raw_map to avoid cloning the Vec<u8> data;
             // each RawWeight is ~10-30 MB.
-            match assemble_raw_layer(&mut raw_map, i) {
+            match assemble_raw_layer(raw_map, i) {
                 Some(raw_layer) => rl.push(raw_layer),
                 None => raw_layers = None,
             }

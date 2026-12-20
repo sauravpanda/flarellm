@@ -24,3 +24,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"
+
+# Memory-map GGUF files so quantized weights borrow from the page cache
+# instead of being copied. Not available in the browser (no file system).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+memmap2 = "0.9"

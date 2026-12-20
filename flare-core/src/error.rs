@@ -42,6 +42,9 @@ pub enum ModelError {
     #[error("missing model weights: {0}")]
     MissingWeights(String),
 
+    #[error("invalid model weights: {0}")]
+    InvalidWeights(String),
+
     #[error("invalid model configuration: {0}")]
     InvalidConfig(String),
 

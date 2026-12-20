@@ -442,6 +442,10 @@ pub struct KvCache {
     num_layers: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    /// Positions `0..written` may hold data since the last clear; the rest
+    /// are still zero. Lets `clear` avoid touching (and so committing) pages
+    /// of a long context that a short conversation never used.
+    written: usize,
 }
 
 impl KvCache {
@@ -468,6 +472,7 @@ impl KvCache {
             num_layers,
             num_kv_heads,
             head_dim,
+            written: 0,
         }
     }
 
@@ -475,6 +480,7 @@ impl KvCache {
     pub fn write(&mut self, layer: usize, key: &[f32], value: &[f32]) {
         let kv_size = self.num_kv_heads * self.head_dim;
         let offset = self.position * kv_size;
+        self.written = self.written.max(self.position + 1);
 
         self.keys[layer].data_mut()[offset..offset + kv_size].copy_from_slice(key);
         self.values[layer].data_mut()[offset..offset + kv_size].copy_from_slice(value);
@@ -531,16 +537,17 @@ impl KvCache {
     }
 
     /// Reset the cache (e.g., for a new conversation).
+    ///
+    /// Afterwards every slot is zero, as before; only positions written
+    /// since the last clear are zeroed, so unused context stays untouched.
     pub fn clear(&mut self) {
         self.position = 0;
         self.length = 0;
+        let used = self.written * self.num_kv_heads * self.head_dim;
+        self.written = 0;
         for layer in 0..self.num_layers {
-            for v in self.keys[layer].data_mut().iter_mut() {
-                *v = 0.0;
-            }
-            for v in self.values[layer].data_mut().iter_mut() {
-                *v = 0.0;
-            }
+            self.keys[layer].data_mut()[..used].fill(0.0);
+            self.values[layer].data_mut()[..used].fill(0.0);
         }
     }
 }
@@ -663,6 +670,32 @@ mod tests {
         cache.advance();
         assert_eq!(cache.len(), 1);
         assert!((cache.keys(0).data()[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clear_zeroes_rolled_back_and_wrapped_positions() {
+        let mut cache = KvCache::new(2, 4, 1, 2);
+        for step in 0..3 {
+            for layer in 0..2 {
+                cache.write(layer, &[step as f32 + 1.0; 2], &[-1.0; 2]);
+            }
+            cache.advance();
+        }
+        // Speculative rollback leaves stale data beyond the new length.
+        cache.truncate_to(1);
+        cache.clear();
+        for layer in 0..2 {
+            assert!(cache.keys(layer).data().iter().all(|&v| v == 0.0));
+            assert!(cache.values(layer).data().iter().all(|&v| v == 0.0));
+        }
+        // Wrap the ring buffer, then clear again.
+        for _ in 0..6 {
+            cache.write(0, &[7.0; 2], &[7.0; 2]);
+            cache.advance();
+        }
+        cache.clear();
+        assert!(cache.keys(0).data().iter().all(|&v| v == 0.0));
+        assert!(cache.values(0).data().iter().all(|&v| v == 0.0));
     }
 
     #[test]
