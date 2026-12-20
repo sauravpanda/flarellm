@@ -25,9 +25,9 @@ const ropeRun = (gpu, forceF32 = false, qwen = false) => new Promise((resolve, r
   worker.onerror = e => { finish(); reject(new Error(e.message)); };
   worker.postMessage({ gpu, forceF32, qwen });
 });
-window.runCI = async ({ gpu = false, originalTokenizer = false } = {}) => {
+window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chromium' } = {}) => {
   const report = { passed: false, platform: navigator.platform, userAgent: navigator.userAgent,
-    stages: [], metrics: { backend: 'cpu', informational: true }, coverage: { chromium: 'running', firefox: 'not run', webkit: 'not run',
+    stages: [], metrics: { backend: 'cpu', informational: true }, coverage: { chromium: 'not run', firefox: 'not run', webkit: 'not run', [browser]: 'running',
       gpu: gpu ? 'required' : 'skipped: CPU job', independentReference: 'tokenizer pending; generation not implemented' } };
   const record = (name, detail = {}) => {
     report.stages.push({ name, status: 'passed', ...detail });
@@ -163,11 +163,11 @@ window.runCI = async ({ gpu = false, originalTokenizer = false } = {}) => {
       }
       report.coverage.gpu = 'passed';
     }
-    report.coverage.chromium = 'passed';
+    report.coverage[browser] = 'passed';
     report.passed = true;
   } catch (error) {
     report.error = { message: error.message, stack: error.stack };
-    report.coverage.chromium = 'failed';
+    report.coverage[browser] = 'failed';
   } finally {
     flare?.dispose();
     window.ciValidation = report;

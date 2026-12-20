@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.3.0] - not yet published
+
+Release candidate for the npm package (#447). The version is set in
+`flare-web/package.json`; publishing happens when a `flare-web-v0.3.0` GitHub
+release is created. Upgrading from 0.2.21:
+
+- New: the worker-backed SDK (`import { Flare } from '@sauravpanda/flare'`) and
+  the `./worker` entry. 0.2.x shipped only the low-level WASM bindings.
+- The package root still exports the low-level bindings (including the default
+  `init`), now alongside the SDK; `@sauravpanda/flare/wasm` exports only the
+  bindings.
+- Browser WebGPU decoding must use the async API (`next_token_async`).
+- Browser Q4_0 models are refused at preflight (#529).
+
+The entries below also cover the Rust crates, which are versioned separately.
+
 ### Added
 - Constrained JSON generation: a bounded JSON Schema subset compiled to a byte-level matcher that masks logits before sampling, in `flare_core::json_constraint` / `Generator::set_json_constraint`, the browser SDK (`jsonSchema`, `jsonComplete`, `json`) and the server (`response_format: json_schema`). Schema and vocabulary errors are recoverable (the model stays loaded); truncated output is never marked complete ([JSON.md](JSON.md), #524)
 - Browser SDK cooperative cancellation (#520): generation prefills in ~100 ms chunks (`FlareEngine.begin_stream_chunked` / `prefill_step`, backed by `Model::forward_prefill_chunk`) and yields between chunks and decode steps, so `cancel()` stops without terminating the worker and the model stays loaded. Termination remains a fallback after `cancelTimeoutMs` (default 2000 ms) and for cancelling a load. `cancel()` now returns a promise that resolves when the instance accepts a new request.
@@ -46,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Q4_K_M, Q6_K, Q5_K dequantization support (#12, #45, #60)
 
 ### Changed
+- Release benchmark harness (`benchmarks/run.mjs`, `release_bench` example): native CPU, browser WASM CPU and WebGPU load/TTFT/prefill/decode, single-pass vs chunked prefill on a long prompt, and peak memory (process-tree RSS, WASM heap, `measureUserAgentSpecificMemory`). CI runs it on a synthetic fixture (`perf` job, report-only until a variance-derived baseline is recorded).
+- npm publish workflow: tag/version check, tarball content check, and `npm publish --dry-run` on pull requests and manual runs; real publishes only from a `flare-web-v<version>` release.
+- Browser CI runs the packaged SDK checks in Firefox and WebKit as well as Chromium (`run.mjs --browser=`); `--gpu-system` uses full Chromium so macOS exposes the Metal adapter.
 - Browser SDK: invalid sampling options and prompts that exceed the context fail with reasons `INVALID_OPTIONS` / `CONTEXT_OVERFLOW` and keep the worker and model loaded instead of discarding them.
 - The text-assistant example counts tokens with `countTokens` instead of a second main-thread tokenizer, and Stop no longer reloads the model.
 - README roadmap and features now report delivered scope: LoRA is merge-only (no hot-swap), WebNN is detection-only, P2P provides `embed_token`/`output_projection` primitives without orchestration, OPFS helpers are low-level (the SDK uses Cache Storage), subgroup shaders are unvalidated, and `flare-edge` streaming is buffered (#522).
