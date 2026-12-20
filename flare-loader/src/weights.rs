@@ -3,12 +3,13 @@ use std::io::{Read, Seek};
 
 use flare_core::config::{Architecture, ModelConfig};
 use flare_core::model::{
-    ByteSource, ExpertWeights, LayerWeights, ModelWeights, MoeLayerWeights, RawLayerWeights,
+    ByteSource, ExpertWeights, LayerWeights, Model, ModelWeights, MoeLayerWeights, RawLayerWeights,
     RawWeight, WeightBytes, WeightFormat,
 };
 use flare_core::tensor::Tensor;
 
 use crate::gguf::{GgufError, GgufFile};
+use crate::quantize::QuantFormat;
 use crate::safetensors::{SafeTensorInfo, SafeTensorsError, SafeTensorsFile};
 
 /// Load ModelWeights from a parsed GGUF file.
@@ -66,6 +67,60 @@ where
         layers,
         output_norm,
         output_weight,
+    })
+}
+
+/// Give `model` a quantized logits projection when the GGUF is quantized.
+///
+/// Prefers the packed `output.weight` / `lm_head.weight` when it is Q8_0 or
+/// Q4_K.  Otherwise — tied embeddings, or a head stored in a format the CPU
+/// logits kernels cannot read (e.g. Q6_K) — the model's f32 output matrix is
+/// quantized to Q8_0, provided the source head was itself quantized.  F32,
+/// F16 and BF16 heads are left in f32 so unquantized models keep their
+/// precision.
+///
+/// Works whether or not per-layer raw weights are attached (mixed-quant files
+/// keep f32 layers but still benefit from a quantized head).
+///
+/// Returns whether a quantized output weight is attached afterwards.
+pub fn attach_quantized_output_weight<R: Read + Seek>(
+    gguf: &GgufFile,
+    reader: &mut R,
+    model: &mut Model,
+) -> Result<bool, GgufError> {
+    for name in ["output.weight", "lm_head.weight"] {
+        if let Some(rw) = gguf.read_raw_weight(reader, name)? {
+            if matches!(rw.format, WeightFormat::Q8_0 | WeightFormat::Q4K) {
+                model.set_raw_output_weight(rw);
+                return Ok(model.has_raw_output_weight());
+            }
+        }
+    }
+    if output_head_is_quantized(gguf) {
+        return Ok(model.ensure_quantized_output_weight());
+    }
+    Ok(model.has_raw_output_weight())
+}
+
+/// Whether the GGUF's logits head (`output.weight`, or the tied token
+/// embedding when there is none) is stored in a quantized format.
+///
+/// Gate for [`Model::ensure_quantized_output_weight`] in loaders that have no
+/// reader at hand (chunked/streaming assembly).
+pub fn output_head_is_quantized(gguf: &GgufFile) -> bool {
+    [
+        "output.weight",
+        "lm_head.weight",
+        "token_embd.weight",
+        "model.embed_tokens.weight",
+    ]
+    .iter()
+    .find_map(|name| gguf.tensors.iter().find(|t| t.name == *name))
+    .is_some_and(|t| {
+        !matches!(
+            t.dtype,
+            QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16
+        )
     })
 }
 

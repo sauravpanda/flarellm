@@ -9,7 +9,7 @@ use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_loader::gguf::GgufFile;
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
-use flare_loader::weights::load_model_weights;
+use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -77,12 +77,19 @@ fn main() {
     eprintln!("Context:      {}", config.max_seq_len);
 
     eprintln!("Loading weights...");
-    let weights = load_model_weights(&gguf, &mut file).unwrap_or_else(|e| {
+    let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut file).unwrap_or_else(|e| {
         eprintln!("Error loading weights: {}", e);
         std::process::exit(1);
     });
 
     let mut model = Model::new(config.clone(), weights);
+    if let Some(raw) = raw_layers {
+        model.set_raw_weights(raw);
+    }
+    if let Err(e) = attach_quantized_output_weight(&gguf, &mut file, &mut model) {
+        eprintln!("Warning: output projection load failed ({e}); using f32 logits");
+    }
+    model.build_fused_f32_weights();
     eprintln!("Model loaded in {:.1}s", start.elapsed().as_secs_f32());
 
     // Load tokenizer (from file or GGUF metadata)

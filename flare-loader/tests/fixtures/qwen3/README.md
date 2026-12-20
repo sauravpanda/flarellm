@@ -51,8 +51,9 @@ selected logits (every 384th vocabulary entry plus each step's reference top
 ten). The exporter also saves all 151,936 logits beside the local model for
 browser checks. Settings: temperature 0, no repetition penalty/filtering,
 256-token llama.cpp context, four CPU threads, no Metal/flash attention,
-default f16 KV. Flare uses f32 KV and exact scalar SiLU for Qwen3. Its Q8
-matmuls retain f32 activations instead of adding another quantization step.
+default f16 KV. Flare uses f32 KV and exact scalar SiLU for Qwen3. Like
+llama.cpp's CPU backend, its Q8 matmuls quantize activations to Q8_0 per
+32-element block, and the tied output head runs as Q8_0.
 The real-model bound is `0.8 + 0.02 * abs(reference)`, with exact tokens. This
 is a coarse numerical smoke check across different kernels, not a precision
 claim or general quality evaluation. It does not change prior model tolerances.

@@ -25,7 +25,7 @@ use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
-use flare_loader::weights::load_model_weights;
+use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
 
 use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat};
 
@@ -168,10 +168,25 @@ fn load_model_from_path(
     );
 
     eprintln!("Loading weights...");
-    let weights = load_model_weights(&gguf, &mut reader)
+    let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut reader)
         .map_err(|e| format!("Error loading weights: {e}"))?;
 
-    let model = Model::new(config, weights);
+    let mut model = Model::new(config, weights);
+    // Packed weights drive the int8 SIMD matvec kernels; without them every
+    // projection, including the vocab-sized logits head, streams f32.
+    match raw_layers {
+        Some(raw) => {
+            model.set_raw_weights(raw);
+            eprintln!("Quantized layer weights attached");
+        }
+        None => eprintln!("Layer weights stay f32 (no uniformly packed format)"),
+    }
+    match attach_quantized_output_weight(&gguf, &mut reader, &mut model) {
+        Ok(true) => eprintln!("Quantized output projection attached"),
+        Ok(false) => {}
+        Err(e) => eprintln!("Warning: output projection load failed ({e}); using f32 logits"),
+    }
+    model.build_fused_f32_weights();
 
     // Load tokenizer: prefer external tokenizer.json, fall back to GGUF vocab
     let tokenizer = if let Some(path) = tokenizer_path {

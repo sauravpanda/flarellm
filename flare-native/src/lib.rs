@@ -612,6 +612,8 @@ impl Core {
             model
                 .set_quantized_output_weight(output)
                 .map_err(|e| model_err(&e))?;
+            // Logits on the Q8xQ8 kernels; shares the mapped bytes.
+            model.ensure_quantized_output_weight();
         }
         Ok(Self {
             model,

@@ -138,8 +138,8 @@ result records prepare/cache/load/first-token/request timings and model hashes.
 Generation timings start after tokenization, at native request initialization;
 they include prefill, time between native steps, and previous callbacks. They
 exclude cache verification, queue wait, and prompt encoding. First-token time
-measures the first model decision, including EOS, rather than first visible text. Native f32 activations and packed Q8
-projection matrices match the existing correctness path. Embeddings/output
+measures the first model decision, including EOS, rather than first visible text. Projections and the tied output head run as Q8_0 activations × packed
+Q8_0 weights, the same kernels (and reference tolerances) as the other CPU paths. Embeddings/output
 storage still uses substantial f32 memory; this preview does not promise a low
 memory footprint just because the download is quantized.
 

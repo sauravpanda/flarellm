@@ -669,41 +669,6 @@ pub trait ComputeBackend: Send + Sync {
 /// Default CPU compute backend. Uses optimized scalar loops.
 pub struct CpuBackend;
 
-// Keep Qwen3 activations in f32 when multiplying packed Q8_0 weights.
-// This avoids adding platform-dependent input quantization to the model.
-struct Qwen3CpuBackend;
-impl ComputeBackend for Qwen3CpuBackend {
-    fn matmul(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) {
-        CpuBackend.matmul(a, b, out);
-    }
-    fn rmsnorm(&self, x: &Tensor, w: &Tensor, eps: f32, out: &mut Tensor) {
-        CpuBackend.rmsnorm(x, w, eps, out);
-    }
-    fn rope(&self, q: &mut Tensor, k: &mut Tensor, pos: usize, dim: usize, theta: f32) {
-        CpuBackend.rope(q, k, pos, dim, theta);
-    }
-    fn softmax(&self, x: &mut Tensor) {
-        CpuBackend.softmax(x);
-    }
-    fn silu_mul(&self, gate: &Tensor, up: &Tensor, out: &mut Tensor) {
-        CpuBackend.silu_mul(gate, up, out);
-    }
-    fn supports_dequant_matmul(&self) -> bool {
-        true
-    }
-    fn batched_dequant_matmul(&self, weight: &RawWeight, input: &[f32], batch: usize) -> Vec<f32> {
-        if weight.format != WeightFormat::Q8_0 {
-            return CpuBackend.batched_dequant_matmul(weight, input, batch);
-        }
-        let cols = weight.blocks_per_row * 32;
-        assert_eq!(input.len(), batch * cols);
-        input
-            .chunks_exact(cols)
-            .flat_map(|row| matvec_q8_0_f32(&weight.data, row, weight.num_rows, cols))
-            .collect()
-    }
-}
-
 /// Dispatch a 2-token Q8_0 matmul into the platform's best paired kernel.
 ///
 /// Centralised here so the rayon-parallel and serial loops in
@@ -1561,11 +1526,7 @@ impl Model {
         };
         let forward_buffers = ForwardBuffers::new(&config);
         let rope_table = RopeTable::new(config.head_dim, config.max_seq_len, config.rope_theta);
-        let backend: Box<dyn ComputeBackend> = if config.architecture == Architecture::Qwen3 {
-            Box::new(Qwen3CpuBackend)
-        } else {
-            Box::new(CpuBackend)
-        };
+        let backend: Box<dyn ComputeBackend> = Box::new(CpuBackend);
         Self {
             config,
             weights,
@@ -1669,13 +1630,13 @@ impl Model {
         // projections. This is done once at load time so forward() can use
         // a single matvec call instead of 3 (QKV) or 2 (gate/up).
         //
-        // Qwen3 decode multiplies each projection separately with f32
-        // activations and never reads the fused copies, and its batched
-        // prefill kernel computes every output row independently, so the
-        // fused bytes would only duplicate the projections in memory.
+        // Weights borrowed from a memory map (zero-copy native loads) skip the
+        // fused copies, which would duplicate most of the model in memory;
+        // decode then multiplies each projection separately on the shared
+        // quantized input (see `q8_qkv_into`), which is slower per token.
         if !raw.is_empty()
             && raw[0].wq.format == WeightFormat::Q8_0
-            && self.config.architecture != Architecture::Qwen3
+            && !raw[0].wq.data.is_borrowed()
         {
             let fused: Vec<FusedLayerWeights> = raw
                 .iter()
@@ -1720,13 +1681,72 @@ impl Model {
     /// When set, the final logits matvec in `forward()` uses
     /// `matvec_q8_0_preq_into` instead of f32, reducing memory bandwidth by ~4x
     /// for the output projection (often the largest single matvec).
+    ///
+    /// Weights in a format the CPU logits path cannot dispatch (anything other
+    /// than Q8_0 / Q4_K) or with the wrong shape are ignored, leaving any
+    /// previously attached output weight in place.
     pub fn set_raw_output_weight(&mut self, rw: RawWeight) {
-        if self.config.architecture == Architecture::Qwen3 {
-            // Keep the shared f32 embedding/output allocation and f32 activations.
-            log::debug!("Qwen3 retains its f32 output projection");
+        let cols_per_block = match rw.format {
+            WeightFormat::Q8_0 => Q8_0_BLOCK_SIZE,
+            WeightFormat::Q4K => 256,
+            _ => {
+                log::debug!(
+                    "ignoring raw output weight in {:?}; keeping the current logits path",
+                    rw.format
+                );
+                return;
+            }
+        };
+        if rw.num_rows != self.config.vocab_size
+            || rw.blocks_per_row * cols_per_block != self.config.hidden_dim
+        {
+            log::warn!("ignoring raw output weight with mismatched shape");
             return;
         }
         self.raw_output_weight = Some(rw);
+    }
+
+    /// Build a Q8_0 copy of the f32 output projection when no quantized output
+    /// weight is attached yet.
+    ///
+    /// Tied-embedding models (SmolLM2, Llama-3.2-1B, Qwen3-0.6B, ...) ship no
+    /// separate `output.weight`, and F16/F32 heads have no packed form, so
+    /// without this the logits matvec streams `vocab × dim × 4` bytes per
+    /// token — usually the largest single read in decode.  Quantizing it once
+    /// at load time cuts that ~3.8×.  Re-quantizing data that was already
+    /// Q8_0 in the GGUF reproduces the original blocks exactly.
+    ///
+    /// Only call this when the source head was quantized (see
+    /// `flare_loader::weights::output_head_is_quantized`): an F32/F16 head
+    /// would lose precision it was shipped with.
+    ///
+    /// Returns `true` when a quantized output weight is attached afterwards.
+    /// No-op (returns `false`) when the hidden size is not a multiple of 32 or
+    /// neither a packed (`set_quantized_output_weight`) nor an f32 output
+    /// weight is present.
+    pub fn ensure_quantized_output_weight(&mut self) -> bool {
+        if self.raw_output_weight.is_some() {
+            return true;
+        }
+        // A packed Q8_0 head set by `set_quantized_output_weight` (shape
+        // already checked) is reused as is; clones share its bytes.
+        if let Some(packed) = &self.quantized_output {
+            self.raw_output_weight = Some(RawWeight {
+                data: packed.data.clone(),
+                format: packed.format,
+                num_rows: packed.num_rows,
+                blocks_per_row: packed.blocks_per_row,
+            });
+            return true;
+        }
+        let rows = self.config.vocab_size;
+        let cols = self.config.hidden_dim;
+        let data = self.weights.output_weight.data();
+        if cols == 0 || !cols.is_multiple_of(Q8_0_BLOCK_SIZE) || data.len() != rows * cols {
+            return false;
+        }
+        self.raw_output_weight = Some(quantize_matrix_q8_0(data, rows, cols));
+        true
     }
 
     /// Returns `true` if a raw quantized output weight has been set.
@@ -1887,7 +1907,7 @@ impl Model {
             if backend.supports_gpu_forward() {
                 log::warn!("Qwen3 uses CPU: resident GPU Q/K normalization is not implemented");
             }
-            Box::new(Qwen3CpuBackend) as Box<dyn ComputeBackend>
+            Box::new(CpuBackend) as Box<dyn ComputeBackend>
         } else {
             backend
         };
@@ -2085,14 +2105,14 @@ impl Model {
         //
         // Run all transformer layers + final RMSNorm via forward_layers().
         // The result is left in self.forward_buffers.final_normed.
-        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_cpu_q4k) =
+        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_q4k_output) =
             self.forward_layers(token_id, pos);
         let t_logits = self.decode_tick();
 
         // Output logits: [vocab_size] = output_weight [vocab_size, dim] x normed [dim]
         // Use quantized path when raw output weight is available (bandwidth reduction).
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_cpu_q4k {
+            if row.format == WeightFormat::Q4K && use_q4k_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
@@ -2275,7 +2295,7 @@ impl Model {
 
         // Run all transformer layers + final RMSNorm, leaving the result in
         // forward_buffers.final_normed. Shared with forward().
-        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_cpu_q4k) =
+        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_q4k_output) =
             self.forward_layers(token_id, pos);
 
         let dim = self.config.hidden_dim;
@@ -2284,7 +2304,7 @@ impl Model {
 
         // Fused argmax output projection — no logits buffer allocation.
         let (best_idx, mut best_val) = if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_cpu_q4k {
+            if row.format == WeightFormat::Q4K && use_q4k_output {
                 // Fused Q4_K × Q8_0 argmax: no logits buffer write, no scan.
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
@@ -2332,6 +2352,47 @@ impl Model {
         (best_idx as u32, best_val)
     }
 
+    /// Pick the single-token decode kernels for the attached weights.
+    ///
+    /// Shared by `forward_layers`, `forward_partial` and `forward_skip_layers`
+    /// so all decode entry points route identically.
+    fn decode_dispatch(&self) -> DecodeDispatch {
+        let raw_format = self
+            .raw_weights
+            .as_ref()
+            .and_then(|rw| rw.first())
+            .map(|rw| rw.wq.format);
+
+        // `use_raw` is reserved for GPU-resident weights: CPU
+        // `batched_dequant_matmul` is a prefill/multi-batch optimisation, and
+        // for batch = 1 the fused Q8_0 / direct Q4_K kernels are faster.
+        let use_raw = self.backend.supports_dequant_matmul()
+            && self.backend.has_gpu_weights()
+            && raw_format.is_some();
+
+        // Packed weights always beat the f32 matrices on the CPU, including
+        // small L2-resident ones on Apple Silicon: on an M1 Max the former
+        // `dim >= 1024` / 16 MB Accelerate gates made SmolLM2-135M decode ~30%
+        // slower and Qwen3-0.6B ~2x slower than the int8 SDOT kernels.  It
+        // also matters for correctness: loaders may skip the f32 copies of
+        // the projection matrices once packed weights are attached.
+        let use_q8 = !use_raw && raw_format == Some(WeightFormat::Q8_0);
+        let use_cpu_q4k = !use_raw && raw_format == Some(WeightFormat::Q4K);
+
+        // The logits head (vocab × dim, the largest single matrix in small
+        // models) takes its quantized kernel whenever one is attached,
+        // independent of how the layers are dispatched.
+        let output_format = self.raw_output_weight.as_ref().map(|rw| rw.format);
+        DecodeDispatch {
+            use_raw,
+            use_q8_attn: use_q8,
+            use_q8_ffn: use_q8,
+            use_q8_output: output_format == Some(WeightFormat::Q8_0),
+            use_cpu_q4k,
+            use_q4k_output: output_format == Some(WeightFormat::Q4K),
+        }
+    }
+
     /// Run all transformer layers and final RMSNorm, leaving the result in
     /// `self.forward_buffers.final_normed`. Does NOT compute the output
     /// projection (logits). Also advances the KV cache.
@@ -2339,7 +2400,7 @@ impl Model {
     /// This is the shared prefix of `forward()` and `forward_greedy()`,
     /// extracted to avoid code duplication in the ~400-line layer loop.
     ///
-    /// Returns `(use_raw, use_q8_attn, use_q8_ffn, use_q8_output, use_cpu_q4k)`
+    /// Returns `(use_raw, use_q8_attn, use_q8_ffn, use_q8_output, use_q4k_output)`
     /// so the caller can dispatch the correct output projection variant without
     /// recomputing the flags.
     #[allow(clippy::needless_range_loop)]
@@ -2358,41 +2419,16 @@ impl Model {
         // `CpuBackend` now supports `batched_dequant_matmul`, it's strictly a
         // multi-batch optimisation for prefill / speculative verify; for
         // batch = 1 the fused single-token kernels below (fused QKV Q8_0,
-        // direct Q4_K) are faster. Qwen3 instead uses raw weights with f32
-        // activations on CPU to avoid additional input quantization.
-        let use_raw = self.backend.supports_dequant_matmul()
-            && (self.backend.has_gpu_weights() || config.architecture == Architecture::Qwen3)
-            && self.raw_weights.is_some();
-
-        // Base Q8_0 eligibility: raw weights present and in Q8_0 format.
-        let has_q8 = !use_raw
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q8_0);
-
-        // Per-operation hybrid compute: use Q8_0 only for matrices that exceed
-        // the L2 cache threshold (bandwidth-bound). Smaller matrices stay on the
-        // f32 Accelerate/BLAS path where AMX throughput dominates.
+        // direct Q4_K) are faster.
+        let DecodeDispatch {
+            use_raw,
+            use_q8_attn,
+            use_q8_ffn,
+            use_q8_output,
+            use_cpu_q4k,
+            use_q4k_output,
+        } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
-        let qkv_rows = q_dim + kv_dim + kv_dim;
-        let use_q8_attn = has_q8 && should_use_q8_for_size(qkv_rows, dim);
-        let use_q8_ffn = has_q8 && should_use_q8_for_size(config.intermediate_dim, dim);
-        let use_q8_output = has_q8 && should_use_q8_for_size(config.vocab_size, dim);
-
-        // CPU Q4_K direct path: compute 4-bit x f32 dot product directly on
-        // quantized data. ~4.5 bits/weight vs Q8_0's ~8.5 bits, roughly halving
-        // memory bandwidth requirements compared to Q8_0.
-        let use_cpu_q4k = !use_raw
-            && !has_q8
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q4K);
 
         // Process each transformer layer
         for layer_idx in 0..config.num_layers {
@@ -2410,11 +2446,11 @@ impl Model {
                     config.rms_norm_eps,
                     &mut self.forward_buffers.normed_q8,
                 );
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                matvec_q8_0_preq_into(
-                    &fused.qkv.data,
+                q8_qkv_into(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
                     &self.forward_buffers.normed_q8,
-                    fused.qkv.num_rows,
                     &mut self.forward_buffers.qkv,
                 );
                 self.forward_buffers
@@ -2760,8 +2796,11 @@ impl Model {
                 // memory, so issuing prefetch hints here lets the memory subsystem
                 // start pulling gate/up data into L2 before the matvec needs it.
                 if use_q8_ffn {
-                    let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                    prefetch_weight_bytes(&fused.gate_up.data);
+                    prefetch_q8_gate_up(
+                        self.fused_weights.as_deref(),
+                        self.raw_weights.as_deref(),
+                        layer_idx,
+                    );
                 } else if self.fused_f32_gate_up.is_some() {
                     prefetch_weight_f32(&self.fused_f32_gate_up.as_ref().unwrap()[layer_idx]);
                 } else {
@@ -2813,11 +2852,11 @@ impl Model {
                         config.rms_norm_eps,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                    matvec_q8_0_preq_into(
-                        &fused.gate_up.data,
+                    q8_gate_up_into(
+                        self.fused_weights.as_deref(),
+                        self.raw_weights.as_deref(),
+                        layer_idx,
                         &self.forward_buffers.ffn_normed_q8,
-                        fused.gate_up.num_rows,
                         &mut self.forward_buffers.gate_up,
                     );
                     self.forward_buffers
@@ -2883,8 +2922,11 @@ impl Model {
                     let next_layer = &self.weights.layers[layer_idx + 1];
                     prefetch_weight_f32(next_layer.attn_norm.data());
                     if use_q8_attn {
-                        let next_fused = &self.fused_weights.as_ref().unwrap()[layer_idx + 1];
-                        prefetch_weight_bytes(&next_fused.qkv.data);
+                        prefetch_q8_qkv(
+                            self.fused_weights.as_deref(),
+                            self.raw_weights.as_deref(),
+                            layer_idx + 1,
+                        );
                     } else if self.fused_f32_qkv.is_some() {
                         prefetch_weight_f32(&self.fused_f32_qkv.as_ref().unwrap()[layer_idx + 1]);
                     } else {
@@ -2974,7 +3016,13 @@ impl Model {
             &mut self.forward_buffers.final_normed,
         );
 
-        (use_raw, use_q8_attn, use_q8_ffn, use_q8_output, use_cpu_q4k)
+        (
+            use_raw,
+            use_q8_attn,
+            use_q8_ffn,
+            use_q8_output,
+            use_q4k_output,
+        )
     }
 
     /// Batched forward pass for a full prompt sequence.
@@ -3488,11 +3536,11 @@ impl Model {
         let use_output_q4k = self
             .raw_output_weight
             .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q4K && use_quant_for_dim(dim));
+            .is_some_and(|rw| rw.format == WeightFormat::Q4K);
         let use_output_q8 = self
             .raw_output_weight
             .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q8_0 && use_quant_for_dim(dim));
+            .is_some_and(|rw| rw.format == WeightFormat::Q8_0);
         let t_lm_head = self.tick();
         let mut logits = if use_output_q4k {
             let row = self.raw_output_weight.as_ref().unwrap();
@@ -3961,11 +4009,11 @@ impl Model {
         let use_output_q4k = self
             .raw_output_weight
             .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q4K && use_quant_for_dim(dim));
+            .is_some_and(|rw| rw.format == WeightFormat::Q4K);
         let use_output_q8 = self
             .raw_output_weight
             .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q8_0 && use_quant_for_dim(dim));
+            .is_some_and(|rw| rw.format == WeightFormat::Q8_0);
         let t_lm_head = self.tick();
         let mut logits = if use_output_q4k {
             let row = self.raw_output_weight.as_ref().unwrap();
@@ -4106,34 +4154,15 @@ impl Model {
         // CPU `batched_dequant_matmul` is strictly a prefill/multi-batch
         // optimisation; for batch = 1 the fused Q8_0 / direct Q4_K kernels
         // below are faster.
-        let use_raw = self.backend.supports_dequant_matmul()
-            && (self.backend.has_gpu_weights() || config.architecture == Architecture::Qwen3)
-            && self.raw_weights.is_some();
-
-        // Base Q8_0 eligibility: raw weights present and in Q8_0 format.
-        let has_q8 = !use_raw
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q8_0);
-
-        // Per-operation hybrid compute: use Q8_0 only for bandwidth-bound matrices.
+        let DecodeDispatch {
+            use_raw,
+            use_q8_attn,
+            use_q8_ffn,
+            use_q8_output,
+            use_cpu_q4k,
+            use_q4k_output,
+        } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
-        let qkv_rows = q_dim + kv_dim + kv_dim;
-        let use_q8_attn = has_q8 && should_use_q8_for_size(qkv_rows, dim);
-        let use_q8_ffn = has_q8 && should_use_q8_for_size(config.intermediate_dim, dim);
-        let use_q8_output = has_q8 && should_use_q8_for_size(config.vocab_size, dim);
-
-        let use_cpu_q4k = !use_raw
-            && !has_q8
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q4K);
 
         // Process only the first `num_layers` transformer layers
         // Uses pre-allocated ForwardBuffers to eliminate per-token heap allocations.
@@ -4150,11 +4179,11 @@ impl Model {
                     config.rms_norm_eps,
                     &mut self.forward_buffers.normed_q8,
                 );
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                matvec_q8_0_preq_into(
-                    &fused.qkv.data,
+                q8_qkv_into(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
                     &self.forward_buffers.normed_q8,
-                    fused.qkv.num_rows,
                     &mut self.forward_buffers.qkv,
                 );
                 self.forward_buffers
@@ -4451,8 +4480,11 @@ impl Model {
 
             // Prefetch FFN gate/up weights while computing FFN RMSNorm.
             if use_q8_ffn {
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                prefetch_weight_bytes(&fused.gate_up.data);
+                prefetch_q8_gate_up(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
+                );
             } else if self.fused_f32_gate_up.is_some() {
                 prefetch_weight_f32(&self.fused_f32_gate_up.as_ref().unwrap()[layer_idx]);
             } else if !use_raw {
@@ -4469,11 +4501,11 @@ impl Model {
                     config.rms_norm_eps,
                     &mut self.forward_buffers.ffn_normed_q8,
                 );
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                matvec_q8_0_preq_into(
-                    &fused.gate_up.data,
+                q8_gate_up_into(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
                     &self.forward_buffers.ffn_normed_q8,
-                    fused.gate_up.num_rows,
                     &mut self.forward_buffers.gate_up,
                 );
                 self.forward_buffers
@@ -4576,8 +4608,11 @@ impl Model {
                 let next_layer = &self.weights.layers[layer_idx + 1];
                 prefetch_weight_f32(next_layer.attn_norm.data());
                 if use_q8_attn {
-                    let next_fused = &self.fused_weights.as_ref().unwrap()[layer_idx + 1];
-                    prefetch_weight_bytes(&next_fused.qkv.data);
+                    prefetch_q8_qkv(
+                        self.fused_weights.as_deref(),
+                        self.raw_weights.as_deref(),
+                        layer_idx + 1,
+                    );
                 } else if self.fused_f32_qkv.is_some() {
                     prefetch_weight_f32(&self.fused_f32_qkv.as_ref().unwrap()[layer_idx + 1]);
                 } else if !use_raw {
@@ -4662,7 +4697,7 @@ impl Model {
         );
 
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_cpu_q4k {
+            if row.format == WeightFormat::Q4K && use_q4k_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
@@ -4763,34 +4798,15 @@ impl Model {
         // CPU `batched_dequant_matmul` is strictly a prefill/multi-batch
         // optimisation; for batch = 1 the fused Q8_0 / direct Q4_K kernels
         // below are faster.
-        let use_raw = self.backend.supports_dequant_matmul()
-            && (self.backend.has_gpu_weights() || config.architecture == Architecture::Qwen3)
-            && self.raw_weights.is_some();
-
-        // Base Q8_0 eligibility: raw weights present and in Q8_0 format.
-        let has_q8 = !use_raw
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q8_0);
-
-        // Per-operation hybrid compute: use Q8_0 only for bandwidth-bound matrices.
+        let DecodeDispatch {
+            use_raw,
+            use_q8_attn,
+            use_q8_ffn,
+            use_q8_output,
+            use_cpu_q4k,
+            use_q4k_output,
+        } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
-        let qkv_rows = q_dim + kv_dim + kv_dim;
-        let use_q8_attn = has_q8 && should_use_q8_for_size(qkv_rows, dim);
-        let use_q8_ffn = has_q8 && should_use_q8_for_size(config.intermediate_dim, dim);
-        let use_q8_output = has_q8 && should_use_q8_for_size(config.vocab_size, dim);
-
-        let use_cpu_q4k = !use_raw
-            && !has_q8
-            && use_quant_for_dim(dim)
-            && self.raw_weights.is_some()
-            && self
-                .raw_weights
-                .as_ref()
-                .is_some_and(|rw| !rw.is_empty() && rw[0].wq.format == WeightFormat::Q4K);
 
         // Process only the specified transformer layers
         for &layer_idx in layer_indices {
@@ -4805,11 +4821,11 @@ impl Model {
                     config.rms_norm_eps,
                     &mut self.forward_buffers.normed_q8,
                 );
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                matvec_q8_0_preq_into(
-                    &fused.qkv.data,
+                q8_qkv_into(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
                     &self.forward_buffers.normed_q8,
-                    fused.qkv.num_rows,
                     &mut self.forward_buffers.qkv,
                 );
                 self.forward_buffers
@@ -5106,8 +5122,11 @@ impl Model {
             // --- FFN block ---
 
             if use_q8_ffn {
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                prefetch_weight_bytes(&fused.gate_up.data);
+                prefetch_q8_gate_up(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
+                );
             } else if self.fused_f32_gate_up.is_some() {
                 prefetch_weight_f32(&self.fused_f32_gate_up.as_ref().unwrap()[layer_idx]);
             } else if !use_raw {
@@ -5123,11 +5142,11 @@ impl Model {
                     config.rms_norm_eps,
                     &mut self.forward_buffers.ffn_normed_q8,
                 );
-                let fused = &self.fused_weights.as_ref().unwrap()[layer_idx];
-                matvec_q8_0_preq_into(
-                    &fused.gate_up.data,
+                q8_gate_up_into(
+                    self.fused_weights.as_deref(),
+                    self.raw_weights.as_deref(),
+                    layer_idx,
                     &self.forward_buffers.ffn_normed_q8,
-                    fused.gate_up.num_rows,
                     &mut self.forward_buffers.gate_up,
                 );
                 self.forward_buffers
@@ -5303,7 +5322,7 @@ impl Model {
 
         let vocab_size = config.vocab_size;
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_cpu_q4k {
+            if row.format == WeightFormat::Q4K && use_q4k_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
@@ -5866,62 +5885,150 @@ fn f16_to_f32_inline(bits: u16) -> f32 {
 #[cfg(target_arch = "aarch64")]
 const PREFETCH_BYTES: usize = 8192;
 
-/// L2 cache threshold for hybrid compute strategy (bytes, f32 basis).
-///
-/// Matrices whose f32 representation exceeds this size are bandwidth-bound and
-/// benefit from Q8_0 quantized dot products (halving memory traffic).  Smaller
-/// matrices fit in L2 cache and are faster with Accelerate `cblas_sgemv` (AMX).
-///
-/// 16 MB is a conservative estimate for Apple M-series chips (~48 MB total L2)
-/// leaving headroom for activations, KV cache, and other working data.
-#[cfg(target_arch = "aarch64")]
-const Q8_MATRIX_BYTE_THRESHOLD: usize = 16 * 1024 * 1024;
+/// Kernel selection for one single-token decode step.
+#[derive(Clone, Copy, Debug)]
+struct DecodeDispatch {
+    use_raw: bool,
+    use_q8_attn: bool,
+    use_q8_ffn: bool,
+    use_q8_output: bool,
+    use_cpu_q4k: bool,
+    use_q4k_output: bool,
+}
 
-/// Decide whether a matvec with the given weight matrix dimensions should use
-/// the Q8_0 quantized dot-product path instead of f32 Accelerate/BLAS.
+/// Quantize a row-major f32 matrix into GGUF Q8_0 blocks (f16 scale + 32 i8).
 ///
-/// Returns `true` when the matrix is too large for L2 cache (bandwidth-bound),
-/// meaning Q8_0's ~2x bandwidth reduction outweighs the AMX f32 throughput
-/// advantage.  For cache-resident matrices, f32 BLAS is faster.
-///
-/// On non-aarch64 targets (notably WASM), there is no AMX / Accelerate f32
-/// path — f32 matmul is plain SIMD or scalar — so Q8_0's int8 SIMD always wins
-/// and this always returns `true`.
-#[inline]
-fn should_use_q8_for_size(rows: usize, cols: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        rows * cols * 4 > Q8_MATRIX_BYTE_THRESHOLD
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = (rows, cols);
-        true
+/// Matches llama.cpp's reference quantizer (`d = amax / 127`,
+/// `q = round(x / d)`), so data that was dequantized from Q8_0 round-trips to
+/// identical bytes.  `cols` must be a multiple of 32.
+/// Q8_0 matvec of the stacked `[wq; wk; wv]` projections into `out`
+/// (`q_dim + 2 * kv_dim` rows): one call on the fused copy when it was built,
+/// else one call per projection on the packed layer weights.
+fn q8_qkv_into(
+    fused: Option<&[FusedLayerWeights]>,
+    raw: Option<&[RawLayerWeights]>,
+    layer: usize,
+    input: &QuantizedInput,
+    out: &mut [f32],
+) {
+    if let Some(f) = fused.and_then(|f| f.get(layer)) {
+        matvec_q8_0_preq_into(&f.qkv.data, input, f.qkv.num_rows, out);
+    } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
+        q8_stacked_into(&[&rw.wq, &rw.wk, &rw.wv], input, out);
     }
 }
 
-/// Decide whether a given hidden dimension should route through the Q8_0 or
-/// Q4_K quantized path (vs the f32 path).
-///
-/// On aarch64, small matrices (dim < 1024) are L2-resident and the f32
-/// Accelerate/AMX path outperforms Q8_0's int8 SIMD — AMX matrix throughput
-/// dominates the ~2x bandwidth reduction.  On WASM and other non-AMX targets,
-/// there is no equivalent f32 acceleration, so Q8_0 int8 SIMD always wins for
-/// quantized models regardless of dim.
-///
-/// This helper replaces ad-hoc `dim >= 1024` checks so future dispatch changes
-/// stay consistent.
-#[inline]
-fn use_quant_for_dim(dim: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        dim >= 1024
+/// Q8_0 matvec of the stacked `[w_gate; w_up]` projections into `out`; see
+/// [`q8_qkv_into`].
+fn q8_gate_up_into(
+    fused: Option<&[FusedLayerWeights]>,
+    raw: Option<&[RawLayerWeights]>,
+    layer: usize,
+    input: &QuantizedInput,
+    out: &mut [f32],
+) {
+    if let Some(f) = fused.and_then(|f| f.get(layer)) {
+        matvec_q8_0_preq_into(&f.gate_up.data, input, f.gate_up.num_rows, out);
+    } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
+        q8_stacked_into(&[&rw.w_gate, &rw.w_up], input, out);
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = dim;
-        true
+}
+
+fn q8_stacked_into(parts: &[&RawWeight], input: &QuantizedInput, out: &mut [f32]) {
+    let mut rest = out;
+    for w in parts {
+        let (head, tail) = rest.split_at_mut(w.num_rows);
+        matvec_q8_0_preq_into(&w.data, input, w.num_rows, head);
+        rest = tail;
     }
+}
+
+fn prefetch_q8_qkv(
+    fused: Option<&[FusedLayerWeights]>,
+    raw: Option<&[RawLayerWeights]>,
+    layer: usize,
+) {
+    if let Some(f) = fused.and_then(|f| f.get(layer)) {
+        prefetch_weight_bytes(&f.qkv.data);
+    } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
+        prefetch_weight_bytes(&rw.wq.data);
+    }
+}
+
+fn prefetch_q8_gate_up(
+    fused: Option<&[FusedLayerWeights]>,
+    raw: Option<&[RawLayerWeights]>,
+    layer: usize,
+) {
+    if let Some(f) = fused.and_then(|f| f.get(layer)) {
+        prefetch_weight_bytes(&f.gate_up.data);
+    } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
+        prefetch_weight_bytes(&rw.w_gate.data);
+    }
+}
+
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+pub fn quantize_matrix_q8_0(data: &[f32], rows: usize, cols: usize) -> RawWeight {
+    assert_eq!(
+        cols % Q8_0_BLOCK_SIZE,
+        0,
+        "Q8_0 columns must align to blocks"
+    );
+    assert_eq!(data.len(), rows * cols, "Q8_0 matrix size mismatch");
+    let blocks_per_row = cols / Q8_0_BLOCK_SIZE;
+    let mut out = vec![0u8; rows * blocks_per_row * Q8_0_BLOCK_BYTES];
+    for (block, dst) in data
+        .chunks_exact(Q8_0_BLOCK_SIZE)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_BYTES))
+    {
+        let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        dst[..2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        for (q, &v) in dst[2..].iter_mut().zip(block) {
+            *q = ((v * id).round() as i8) as u8;
+        }
+    }
+    RawWeight {
+        data: out.into(),
+        format: WeightFormat::Q8_0,
+        num_rows: rows,
+        blocks_per_row,
+    }
+}
+
+/// Convert an f32 to IEEE half-precision bits, rounding to nearest even.
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0xff {
+        let nan = if mant != 0 { 0x200 } else { 0 };
+        return sign | 0x7c00 | nan;
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        // Subnormal half: shift the implicit-bit mantissa into place.
+        let m = mant | 0x80_0000;
+        let shift = (14 - half_exp) as u32;
+        let half = m >> shift;
+        let rem = m & ((1 << shift) - 1);
+        let midpoint = 1 << (shift - 1);
+        let round_up = rem > midpoint || (rem == midpoint && half & 1 == 1);
+        return sign | (half + u32::from(round_up)) as u16;
+    }
+    let half = ((half_exp as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+    // A carry out of the mantissa correctly bumps the exponent (up to inf).
+    sign | (half + u32::from(round_up)) as u16
 }
 
 /// Issue software prefetch hints for the first `PREFETCH_BYTES` of a byte slice.
@@ -11082,6 +11189,93 @@ fn cpu_gqa_softcap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f32_to_f16_bits_round_trips_every_finite_half() {
+        for h in 0..=u16::MAX {
+            if h & 0x7c00 == 0x7c00 {
+                continue; // inf / NaN
+            }
+            assert_eq!(f32_to_f16_bits(f16_to_f32_inline(h)), h, "half {h:#06x}");
+        }
+        // Ties round to even, overflow saturates to infinity.
+        assert_eq!(f32_to_f16_bits(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_f16_bits(1.0e6), 0x7c00);
+        assert_eq!(f32_to_f16_bits(-1.0e-9), 0x8000);
+    }
+
+    #[test]
+    fn split_q8_projections_match_fused_copy() {
+        let cols = 64;
+        let parts: Vec<RawWeight> = [5usize, 3, 4]
+            .iter()
+            .enumerate()
+            .map(|(p, &rows)| {
+                let data: Vec<f32> = (0..rows * cols)
+                    .map(|i| ((i * 7 + p * 13) % 23) as f32 / 11.0 - 1.0)
+                    .collect();
+                quantize_matrix_q8_0(&data, rows, cols)
+            })
+            .collect();
+        let input: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.37).sin()).collect();
+        let q = quantize_input_q8_0(&input);
+        let total: usize = parts.iter().map(|w| w.num_rows).sum();
+        let fused: Vec<u8> = parts.iter().flat_map(|w| w.data.iter().copied()).collect();
+        let mut want = vec![0.0f32; total];
+        matvec_q8_0_preq_into(&fused, &q, total, &mut want);
+        let mut got = vec![0.0f32; total];
+        q8_stacked_into(&parts.iter().collect::<Vec<_>>(), &q, &mut got);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn quantize_matrix_q8_0_reproduces_gguf_q8_0_blocks() {
+        // Blocks shaped like llama.cpp output: the largest magnitude maps to
+        // ±127.  Dequantizing then re-quantizing must give identical bytes,
+        // which is what lets a tied Q8_0 embedding serve as the output head.
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let (rows, cols) = (5, 96);
+        let mut original = vec![0u8; rows * cols / 32 * 34];
+        for block in original.chunks_exact_mut(34) {
+            let scale = 0x1c00 + (next() % 0x1800) as u16; // ~2^-8 .. ~2^-2
+            let sign = if next() & 1 == 0 { 0 } else { 0x8000 };
+            block[..2].copy_from_slice(&(scale | sign).to_le_bytes());
+            for q in &mut block[2..] {
+                *q = ((next() % 255) as i32 - 127) as i8 as u8;
+            }
+            let peak = 2 + (next() % 32) as usize;
+            block[peak] = if next() & 1 == 0 { 127 } else { (-127i8) as u8 };
+        }
+        let dequant: Vec<f32> = original
+            .chunks_exact(34)
+            .flat_map(|b| {
+                let d = f16_to_f32_inline(u16::from_le_bytes([b[0], b[1]]));
+                b[2..].iter().map(move |&q| d * f32::from(q as i8))
+            })
+            .collect();
+        let rw = quantize_matrix_q8_0(&dequant, rows, cols);
+        assert_eq!(rw.format, WeightFormat::Q8_0);
+        assert_eq!((rw.num_rows, rw.blocks_per_row), (rows, cols / 32));
+        // Only the scale sign may differ (llama.cpp keeps |d|).
+        for (a, b) in rw.data.chunks_exact(34).zip(original.chunks_exact(34)) {
+            let da = f16_to_f32_inline(u16::from_le_bytes([a[0], a[1]]));
+            let db = f16_to_f32_inline(u16::from_le_bytes([b[0], b[1]]));
+            let flip = da.to_bits() != db.to_bits();
+            assert_eq!(da.abs(), db.abs());
+            for (&qa, &qb) in a[2..].iter().zip(&b[2..]) {
+                let qb = if flip { -(qb as i8) } else { qb as i8 };
+                assert_eq!(qa as i8, qb);
+            }
+        }
+        // All-zero blocks stay zero rather than dividing by zero.
+        let zero = quantize_matrix_q8_0(&[0.0; 32], 1, 32);
+        assert!(zero.data.iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn q8_f32_matches_scalar_bits_with_unaligned_blocks_and_float_inputs() {

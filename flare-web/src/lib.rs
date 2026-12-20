@@ -37,8 +37,9 @@ use flare_gpu::WebGpuBackend;
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::GgufVocab;
 use flare_loader::weights::{
-    assemble_model_weights_from_maps, load_model_weights_with_progress,
-    load_model_weights_with_raw_opt, matmul_skip_set,
+    assemble_model_weights_from_maps, attach_quantized_output_weight,
+    load_model_weights_with_progress, load_model_weights_with_raw_opt, matmul_skip_set,
+    output_head_is_quantized,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -635,6 +636,10 @@ impl FlareLoader {
         }
 
         let mut model = Model::new(config.clone(), weights);
+        // Quantized logits head (tied embeddings included); F32/F16 heads stay.
+        if output_head_is_quantized(&gguf) {
+            model.ensure_quantized_output_weight();
+        }
         if let Some(rl) = raw_layers {
             model.set_raw_weights(rl);
         } else {
@@ -849,6 +854,10 @@ impl FlareEngine {
         };
 
         let mut model = Model::new(config.clone(), weights);
+        // Packed `output.weight` when dispatchable, else a Q8_0 copy of a
+        // quantized (possibly tied) head; F32/F16 heads stay f32.
+        attach_quantized_output_weight(&gguf, &mut Cursor::new(gguf_bytes), &mut model)
+            .map_err(|e| JsError::new(&format!("Output weight load error: {e}")))?;
 
         if let Some(raw_layers) = raw_layers {
             model.set_raw_weights(raw_layers);
@@ -1191,6 +1200,13 @@ impl FlareEngine {
 
         if raw_layers.len() == num_layers {
             self.model.set_raw_weights(raw_layers);
+            if let Err(e) = flare_loader::weights::attach_quantized_output_weight(
+                &gguf,
+                &mut reader,
+                &mut self.model,
+            ) {
+                web_sys::console::warn_1(&format!("flare: f32 logits head ({e})").into());
+            }
             // Upload weights to persistent GPU buffers for single-encoder forward
             self.model.upload_weights_to_gpu();
         }

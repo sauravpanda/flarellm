@@ -102,6 +102,8 @@ fn pinned_llama_cpp_logits_cover_prefill_and_fifteen_decode_steps() {
         let mut model = flare_core::model::Model::new(gguf.to_model_config().unwrap(), weights);
         if use_raw {
             model.set_raw_weights(raw.unwrap());
+            // The fixture's tied head is F32, so it must stay f32.
+            assert!(!attach_quantized_output_weight(&gguf, &mut reader, &mut model).unwrap());
         }
         let mut logits = model.forward_prefill(&ids);
         for (step, expected) in reference["steps"].as_array().unwrap().iter().enumerate() {
@@ -392,6 +394,8 @@ fn real_qwen3_reference_and_reset() {
             model
                 .set_quantized_output_weight(loaded.output.unwrap())
                 .unwrap();
+            // The logits head runs Q8xQ8 on the mapped bytes.
+            assert!(model.ensure_quantized_output_weight());
             model
         } else {
             let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
@@ -401,6 +405,8 @@ fn real_qwen3_reference_and_reset() {
             let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
             let mut model = flare_core::model::Model::new(config, weights);
             model.set_raw_weights(raw.unwrap());
+            // Tied Q8_0 embedding: the logits head runs on its packed Q8_0 copy.
+            assert!(attach_quantized_output_weight(&gguf, &mut reader, &mut model).unwrap());
             model
         };
         tokens.push(real_reference_tokens(&mut model));
@@ -410,6 +416,7 @@ fn real_qwen3_reference_and_reset() {
 
 fn real_reference_tokens(model: &mut flare_core::model::Model) -> Vec<u32> {
     let mut tokens = Vec::new();
+    let mut max_error = 0.0f32;
     for json in [
         include_str!("fixtures/qwen3/real-0.json"),
         include_str!("fixtures/qwen3/real-1.json"),
@@ -438,6 +445,7 @@ fn real_reference_tokens(model: &mut flare_core::model::Model) -> Vec<u32> {
             {
                 let actual = logits.data()[index.as_u64().unwrap() as usize];
                 let value = value.as_f64().unwrap() as f32;
+                max_error = max_error.max((actual - value).abs());
                 assert!(
                     (actual - value).abs() <= 0.8 + 0.02 * value.abs(),
                     "step={step}: {actual} vs {value}"
@@ -448,6 +456,7 @@ fn real_reference_tokens(model: &mut flare_core::model::Model) -> Vec<u32> {
             }
         }
     }
+    eprintln!("max selected-logit error vs llama.cpp: {max_error:.4}");
     tokens
 }
 

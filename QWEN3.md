@@ -36,7 +36,9 @@ recommendation. No model weights are included in the package or repository.
 - Head-shared Q/K RMSNorm precedes full split-half RoPE. Epsilon is 1e-6;
   RoPE base is 1,000,000 with no scaling. No attention biases. SiLU is computed
   without the existing native ARM approximation. Embedding/output storage is
-  shared with copy-on-write mutation semantics.
+  shared with copy-on-write mutation semantics. The logits projection reads a
+  packed Q8_0 copy of the tied head (~165 MB), re-quantized losslessly from the
+  file's Q8_0 embedding, instead of streaming the 622 MB f32 matrix per token.
 - The browser caps total context at **512 tokens**, including prompt and output.
   Reserve output space and use short histories. The source config's 40,960
   positions and model card's 32,768 context are not browser memory guarantees.
@@ -45,7 +47,8 @@ recommendation. No model weights are included in the package or repository.
 - The model download is **639,446,688 bytes** (639 MB / 610 MiB), plus the
   tokenizer. Expect several GB of free memory: parsing, JS download bytes,
   dequantized embeddings and WASM allocations exceed the file size. Measured
-  WASM linear-memory capacity reached 2,193,555,456 bytes (2.04 GiB); that excludes
+  WASM linear-memory capacity reached 2,352,087,040 bytes (2.19 GiB) in the
+  reference worker, including the Q8_0 output head; that excludes
   JS buffers and browser overhead and is not a peak process-memory measurement.
   Cache Storage is optional and needs additional disk space. Mobile devices
   and low-memory tabs have not been validated.
@@ -95,10 +98,28 @@ reset pass for all three prompts. Existing Llama layout/tokenizer/GPU tests
 retain their previous tolerances.
 
 Observed localhost SDK load was 1.26–1.41 seconds, TTFT 4.49–4.81 seconds, and
-decode 3.11–3.18 tokens/second. These are single-host observations from short
-prompts, excluding internet download time. CPU preserves f32 activations while
-reading packed Q8 weights; performance optimization can follow correctness.
-No stable performance threshold is claimed. Local Chrome through browser-harness
+decode 3.11–3.18 tokens/second with the original f32-activation kernels. These
+are single-host observations from short prompts, excluding internet download
+time. No stable performance threshold is claimed.
+
+CPU decode and prefill now use the same kernels as the other Q8_0 models:
+activations are quantized to Q8_0 per 32-element block (as llama.cpp's CPU
+`vec_dot_q8_0_q8_0` does) and multiplied by the packed weights with NEON SDOT
+or WASM SIMD128, and the output head is Q8_0. Against the same pinned
+llama.cpp references the largest observed logit error is 0.598 natively
+(0.618 before) and 0.42–0.68 in Chromium across the three prompts, inside the
+unchanged `0.8 + 0.02 * abs(reference)` bound, with every greedy token
+matching. The typed-decision reference in `evaluations/decision` also stays
+inside its bounds: maximum candidate-logit error 0.77 and score error 0.09
+(previously 0.18 / 0.02), with 31 of 32 native winners and 32 of 32 browser
+winners matching llama.cpp; the native miss is a near-tie. The
+memory-mapped native engine (`NativeEngine`, FlareKit) runs the same kernels
+on the mapped bytes, but multiplies Q/K/V and gate/up as separate matvecs
+instead of building fused copies, which keeps peak RSS near 1.2x the file
+size at some decode-speed cost. On the same loaded host, back to back, the
+browser reference runner
+decoded 4.5–7.9 steps/s versus 0.7–1.1 before, and prefill of the 19-token
+prompt fell from 14–23 s to 1.5–4.6 s. Local Chrome through browser-harness
 was not used; the browser actually executed was the isolated automated Chromium
 runner. See the validation record for software GPU fallback checks.
 
