@@ -101,18 +101,18 @@ fn main() {
             model.set_raw_weights(raw_layers);
             eprintln!("Raw quantized weights loaded");
 
-            // Also load raw output projection weight for Q8_0 logits path
-            match gguf2
-                .read_raw_weight(&mut reader2, "output.weight")
-                .or_else(|_| gguf2.read_raw_weight(&mut reader2, "lm_head.weight"))
-            {
-                Ok(Some(rw)) => {
-                    eprintln!("Raw output weight loaded ({:?})", rw.format);
-                    model.set_raw_output_weight(rw);
-                }
-                _ => {
-                    eprintln!("Warning: could not load raw output weight, using f32 path");
-                }
+            // Also load raw output projection weight for Q8_0 logits path.
+            // `read_raw_weight` returns Ok(None) for a missing tensor, so try
+            // each name in turn; tied-embedding models (SmolLM2) have no
+            // output.weight and project with token_embd.weight.
+            let raw_output = ["output.weight", "lm_head.weight", "token_embd.weight"]
+                .iter()
+                .find_map(|name| gguf2.read_raw_weight(&mut reader2, name).ok().flatten());
+            if let Some(rw) = raw_output {
+                eprintln!("Raw output weight loaded ({:?})", rw.format);
+                model.set_raw_output_weight(rw);
+            } else {
+                eprintln!("Warning: could not load raw output weight, using f32 path");
             }
         } else if !all_ok {
             eprintln!("Warning: could not load raw weights, using f32 path");

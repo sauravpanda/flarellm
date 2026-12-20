@@ -52,7 +52,7 @@ keep #520 open or move that requirement into #532 §3.
 | #521 actual browser inference and GPU checks with pass/skip reporting | Done (issue closed) | #537. Remaining gaps documented in `tests/browser/README.md`: Firefox/WebKit, physical GPU, GPU prefill, more quantizations |
 | Verify fresh install, load, first output, cancel, second request, reset/dispose, **cached offline reload** | Done | All steps are in CI. The offline phase of `tests/browser/run.mjs` warms the caches, kills the server, sets the context offline and reloads. It then runs init → load → generate with the WASM, tokenizer and model from the SDK's OPFS cache, the page and SDK modules from a service worker, and asserts that no request reached the network |
 | Cold/cached load, TTFT, decode throughput, peak memory | Partial | Load/TTFT/tok/s for tiny models in CI artifacts; the SDK now reports `timings` (load, TTFT, prefill/decode tok/s, total) on every generation. Qwen3 manual numbers in QWEN3.md. **Peak memory not measured** (only WASM heap capacity) |
-| Replace placeholders in `benchmarks/baseline.json`; establish variance | Open | File still states its numbers are placeholders |
+| Replace placeholders in `benchmarks/baseline.json`; establish variance | Partial | Harness done: `flare-bench` (median/p90 over N runs, raw samples), `scripts/bench_vs_llamacpp.sh`, browser `run.mjs --bench` (cached + warmed, CPU and WebGPU), all recording load and CPU idle. The only run so far was on a busy machine and is provisional; `baseline.json` stays placeholder until `scripts/record_baseline.sh` runs on an idle machine |
 | Correctness and task quality as release gates | Partial | Correctness fixtures gate CI. Task-quality gates depend on #531 |
 
 ### 4. Prove usefulness with one application
@@ -79,8 +79,9 @@ Still needed before #532 can close:
    install it from npm.
 2. ~~Fully offline reload, with WASM, tokenizer and model all served from cache.~~
    Done: `cache: true` / `offline: true`, checked in browser CI.
-3. Reproducible measurements on named hardware: replace `baseline.json`, add
-   peak memory, and measure physical-GPU WebGPU.
+3. Reproducible measurements on named hardware: run `scripts/record_baseline.sh`
+   on an idle machine to replace `baseline.json` (the harness exists), add peak
+   memory, and measure physical-GPU WebGPU.
 4. Task quality that meets the #531 rubric (the example exists, #548; the pinned
    135M model does not meet the bar, see #524).
 5. A decision on #529: fix it, or keep refusing Q4_0 at preflight.

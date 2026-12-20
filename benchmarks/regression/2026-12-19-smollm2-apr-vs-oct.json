@@ -1,0 +1,205 @@
+{
+  "schema": 1,
+  "tool": "e2e_bench interleaved A/B",
+  "question": "BENCHMARK_HISTORY.md shows SmolLM2-135M Q8_0 sustained decode ~175 tok/s (2026-04-15, d409693, Apple M5 Pro) and 54 tok/s (2026-10-02, 4cbbeab working tree, 'ARM64 dev machine'). Is this a code regression?",
+  "date": "2026-12-19",
+  "hardware": {
+    "cpu": "Apple M1 Max",
+    "perf_cores": 8,
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos"
+  },
+  "commits": {
+    "d409693": "2026-04-15 Release flare-web 0.1.1 (#462)",
+    "4cbbeab": "2026-10-02 Fix Llama GGUF Q/K rotary layout (#539)",
+    "HEAD": "7e22098 (main) plus this branch's decode-profiling hooks, disabled"
+  },
+  "workload": "Identical e2e_bench at all three commits: 6-token prompt, decode 16/32/64/128/256, sustained 512 tokens; same GGUF file",
+  "conditions": {
+    "provisional": true,
+    "caveat": "Machine was busy (1-minute load average 44-400, CPU ~60% busy from other processes). Absolute tok/s are depressed; only the per-round ratios and the single-thread instruction/cycle counts are meaningful."
+  },
+  "single_thread": {
+    "env": "RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1, /usr/bin/time -l, whole e2e_bench run",
+    "runs": [
+      {
+        "commit": "d409693",
+        "user_s": 29.65,
+        "instructions_retired": 93744300860,
+        "cycles": 32390476197
+      },
+      {
+        "commit": "4cbbeab",
+        "user_s": 29.53,
+        "instructions_retired": 88871025715,
+        "cycles": 31093491891
+      },
+      {
+        "commit": "HEAD",
+        "user_s": 30.15,
+        "instructions_retired": 89229229273,
+        "cycles": 32272533472
+      }
+    ]
+  },
+  "multi_thread_rounds": [
+    {
+      "commit": "d409693",
+      "round": 1,
+      "sustained_512": 12.54,
+      "decode": {
+        "16": 24.93,
+        "32": 30.07,
+        "64": 27.18,
+        "128": 26.54,
+        "256": 17.44
+      },
+      "loadavg_start": "{ 43.91 202.71 255.44 }"
+    },
+    {
+      "commit": "4cbbeab",
+      "round": 1,
+      "sustained_512": 16.38,
+      "decode": {
+        "16": 21.11,
+        "32": 19.98,
+        "64": 12.4,
+        "128": 10.21,
+        "256": 15.98
+      },
+      "loadavg_start": "{ 160.66 202.93 251.42 }"
+    },
+    {
+      "commit": "HEAD",
+      "round": 1,
+      "sustained_512": 13.53,
+      "decode": {
+        "16": 23.67,
+        "32": 28.96,
+        "64": 21.36,
+        "128": 19.91,
+        "256": 14.54
+      },
+      "loadavg_start": "{ 307.23 237.82 260.49 }"
+    },
+    {
+      "commit": "4cbbeab",
+      "round": 2,
+      "sustained_512": 18.48,
+      "decode": {
+        "16": 11.39,
+        "32": 25.08,
+        "64": 19.11,
+        "128": 12.69,
+        "256": 14.58
+      },
+      "loadavg_start": "{ 324.68 258.05 266.24 }"
+    },
+    {
+      "commit": "HEAD",
+      "round": 2,
+      "sustained_512": 17.21,
+      "decode": {
+        "16": 15.05,
+        "32": 12.5,
+        "64": 26.27,
+        "128": 22.66,
+        "256": 20.71
+      },
+      "loadavg_start": "{ 318.56 269.10 269.78 }"
+    },
+    {
+      "commit": "d409693",
+      "round": 2,
+      "sustained_512": 17.82,
+      "decode": {
+        "16": 11.89,
+        "32": 10.1,
+        "64": 21.77,
+        "128": 19.15,
+        "256": 18.37
+      },
+      "loadavg_start": "{ 349.86 286.98 276.41 }"
+    },
+    {
+      "commit": "HEAD",
+      "round": 3,
+      "sustained_512": 19.16,
+      "decode": {
+        "16": 32.3,
+        "32": 26.35,
+        "64": 21.66,
+        "128": 25.62,
+        "256": 16.89
+      },
+      "loadavg_start": "{ 375.96 307.01 284.71 }"
+    },
+    {
+      "commit": "d409693",
+      "round": 3,
+      "sustained_512": 16.48,
+      "decode": {
+        "16": 10.49,
+        "32": 12.92,
+        "64": 10.77,
+        "128": 16.84,
+        "256": 10.42
+      },
+      "loadavg_start": "{ 385.87 320.76 291.19 }"
+    },
+    {
+      "commit": "4cbbeab",
+      "round": 3,
+      "sustained_512": 15.62,
+      "decode": {
+        "16": 18.79,
+        "32": 18.01,
+        "64": 15.96,
+        "128": 8.13,
+        "256": 14.81
+      },
+      "loadavg_start": "{ 400.17 341.34 301.76 }"
+    },
+    {
+      "commit": "d409693",
+      "round": 4,
+      "sustained_512": 7.44,
+      "decode": {
+        "16": 17.19,
+        "32": 19.47,
+        "64": 16.26,
+        "128": 9.44,
+        "256": 6.36
+      },
+      "loadavg_start": "{ 379.94 347.24 307.29 }"
+    },
+    {
+      "commit": "4cbbeab",
+      "round": 4,
+      "sustained_512": 10.56,
+      "decode": {
+        "16": 19.17,
+        "32": 11.56,
+        "64": 11.58,
+        "128": 12.69,
+        "256": 11.54
+      },
+      "loadavg_start": "{ 375.10 361.74 319.31 }"
+    },
+    {
+      "commit": "HEAD",
+      "round": 4,
+      "sustained_512": 12.74,
+      "decode": {
+        "16": 8.47,
+        "32": 15.96,
+        "64": 15.39,
+        "128": 16.23,
+        "256": 12.53
+      },
+      "loadavg_start": "{ 380.77 364.41 324.85 }"
+    }
+  ],
+  "conclusion": "No regression. Single-threaded, the three commits retire 89-94G instructions in 29.5-30.2 s of CPU time on the same workload (October and HEAD do slightly less work than April). Multi-threaded, interleaved over 4 rounds with rotating order, sustained-512 ratios vs d409693 are median 1.17 (4cbbeab) and 1.12 (HEAD); a real 175 -> 54 regression would be 0.31. The 2026-10-02 entry's hardware string lacks a chip name, which e2e_bench writes only when `sysctl machdep.cpu.brand_string` fails, i.e. a non-macOS (Linux aarch64) host without Accelerate: a different platform from the April M5 Pro runs. No bisect needed."
+}

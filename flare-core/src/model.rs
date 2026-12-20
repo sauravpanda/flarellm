@@ -1324,6 +1324,59 @@ macro_rules! record_phase {
     };
 }
 
+/// Accumulate elapsed ms into `DecodeProfile.$field` when decode profiling is
+/// active.  Same disjoint-borrow trick as [`record_phase!`].
+macro_rules! record_decode {
+    ($self:expr, $start:expr, $field:ident) => {
+        if let (Some(clock), Some(t0)) = ($self.clock_fn, $start) {
+            if let Some(p) = $self.decode_profile.as_mut() {
+                p.$field += clock() - t0;
+            }
+        }
+    };
+}
+
+/// Wall-clock breakdown of single-token decode (`forward` / `forward_greedy`),
+/// summed over every token decoded since profiling was enabled or the profile
+/// was last taken.  Populated only while profiling is enabled via
+/// [`Model::enable_decode_profiling`].
+///
+/// Matvec fields include the input quantization that feeds each projection.
+/// `attention_ms` covers QK-norm, RoPE, KV-cache writes and the attention
+/// kernel.  `gpu_forward_ms` is the whole-token GPU-resident forward (encode,
+/// dispatch, submit and logits readback); the CPU cannot see inside it, so the
+/// per-op fields stay zero on that path.  Everything not attributed (RMSNorm,
+/// activation, residuals, embedding, biases) is `other_ms()`.
+#[derive(Debug, Default, Clone)]
+pub struct DecodeProfile {
+    pub tokens: usize,
+    pub qkv_ms: f64,
+    pub attn_out_ms: f64,
+    pub gate_up_ms: f64,
+    pub down_ms: f64,
+    pub attention_ms: f64,
+    pub logits_ms: f64,
+    pub gpu_forward_ms: f64,
+    pub total_ms: f64,
+}
+
+impl DecodeProfile {
+    /// Sum of all per-layer matvec phases (QKV, attention output, FFN).
+    pub fn matvec_ms(&self) -> f64 {
+        self.qkv_ms + self.attn_out_ms + self.gate_up_ms + self.down_ms
+    }
+
+    /// Time not attributed to any measured phase.
+    pub fn other_ms(&self) -> f64 {
+        (self.total_ms
+            - self.matvec_ms()
+            - self.attention_ms
+            - self.logits_ms
+            - self.gpu_forward_ms)
+            .max(0.0)
+    }
+}
+
 /// Wall-clock breakdown of a single `forward_prefill` call, grouped by phase.
 ///
 /// All per-layer fields are summed across layers.  Populated only while
@@ -1407,6 +1460,9 @@ pub struct Model {
     /// `forward_prefill` records per-phase timings.  When `None`, the
     /// profiling hooks compile to a single `is_some()` check per phase.
     clock_fn: Option<fn() -> f64>,
+    /// Accumulated per-op decode profile.  `None` means decode profiling is
+    /// disabled; shares `clock_fn` with the prefill profiler.
+    decode_profile: Option<DecodeProfile>,
 }
 
 impl Model {
@@ -1517,6 +1573,7 @@ impl Model {
             rope_table,
             prefill_profile: None,
             clock_fn: None,
+            decode_profile: None,
         }
     }
 
@@ -1534,8 +1591,45 @@ impl Model {
     /// Disable prefill profiling.  Subsequent `forward_prefill` calls run
     /// without any timing overhead.
     pub fn disable_prefill_profiling(&mut self) {
-        self.clock_fn = None;
         self.prefill_profile = None;
+        if self.decode_profile.is_none() {
+            self.clock_fn = None;
+        }
+    }
+
+    /// Enable per-op wall-clock profiling for single-token decode.
+    ///
+    /// Every subsequent `forward` / `forward_greedy` call adds its timings to
+    /// a [`DecodeProfile`] retrievable via [`Model::take_decode_profile`].
+    /// `clock` must be a monotonic millisecond timestamp.  Adds a handful of
+    /// clock reads per layer, so leave it off for throughput runs.
+    pub fn enable_decode_profiling(&mut self, clock: fn() -> f64) {
+        self.clock_fn = Some(clock);
+        self.decode_profile = Some(DecodeProfile::default());
+    }
+
+    /// Disable decode profiling.
+    pub fn disable_decode_profiling(&mut self) {
+        self.decode_profile = None;
+        if self.prefill_profile.is_none() {
+            self.clock_fn = None;
+        }
+    }
+
+    /// Return the accumulated decode profile and start a fresh one.  Returns
+    /// `None` if decode profiling is disabled.
+    pub fn take_decode_profile(&mut self) -> Option<DecodeProfile> {
+        self.decode_profile.as_mut().map(std::mem::take)
+    }
+
+    /// Start time for a decode phase, or `None` when decode profiling is off.
+    #[inline]
+    fn decode_tick(&self) -> Option<f64> {
+        if self.decode_profile.is_some() {
+            self.clock_fn.map(|f| f())
+        } else {
+            None
+        }
     }
 
     /// Consume and return the most recent prefill profile, leaving an empty
@@ -1908,8 +2002,18 @@ impl Model {
     /// Delegates heavy compute (matvec, rmsnorm, rope, silu_mul) to the
     /// active `ComputeBackend`. By default this is `CpuBackend`; call
     /// `set_backend` to use GPU acceleration.
-    #[allow(clippy::needless_range_loop)]
     pub fn forward(&mut self, token_id: u32, pos: usize) -> Tensor {
+        let t0 = self.decode_tick();
+        let logits = self.forward_inner(token_id, pos);
+        record_decode!(self, t0, total_ms);
+        if let Some(p) = self.decode_profile.as_mut() {
+            p.tokens += 1;
+        }
+        logits
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_inner(&mut self, token_id: u32, pos: usize) -> Tensor {
         // Copy config values we need for the GPU fast path (avoids holding
         // a borrow on self.config across the forward_layers call below).
         let dim = self.config.hidden_dim;
@@ -1927,7 +2031,8 @@ impl Model {
             let token_embed = token_embed.as_slice();
             let seq_len = self.kv_cache.len() + 1;
 
-            if let Some(mut logits) = self.backend.forward_single_token_gpu(
+            let t_gpu = self.decode_tick();
+            let gpu_logits = self.backend.forward_single_token_gpu(
                 token_embed,
                 pos,
                 dim,
@@ -1940,7 +2045,9 @@ impl Model {
                 self.config.rope_theta,
                 self.config.num_layers,
                 seq_len,
-            ) {
+            );
+            record_decode!(self, t_gpu, gpu_forward_ms);
+            if let Some(mut logits) = gpu_logits {
                 // Advance KV cache position counter
                 self.kv_cache.advance();
 
@@ -1962,6 +2069,7 @@ impl Model {
         // The result is left in self.forward_buffers.final_normed.
         let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_cpu_q4k) =
             self.forward_layers(token_id, pos);
+        let t_logits = self.decode_tick();
 
         // Output logits: [vocab_size] = output_weight [vocab_size, dim] x normed [dim]
         // Use quantized path when raw output weight is available (bandwidth reduction).
@@ -2017,6 +2125,7 @@ impl Model {
                 *l = (*l / cap).tanh() * cap;
             }
         }
+        record_decode!(self, t_logits, logits_ms);
 
         Tensor::from_vec(self.forward_buffers.logits.clone(), &[vocab_size]).unwrap()
     }
@@ -2120,10 +2229,20 @@ impl Model {
     ///
     /// Returns `(token_id, logit_value)` for the greedy-best token.
     pub fn forward_greedy(&mut self, token_id: u32, pos: usize) -> (u32, f32) {
+        let t0 = self.decode_tick();
+        let out = self.forward_greedy_inner(token_id, pos);
+        record_decode!(self, t0, total_ms);
+        if let Some(p) = self.decode_profile.as_mut() {
+            p.tokens += 1;
+        }
+        out
+    }
+
+    fn forward_greedy_inner(&mut self, token_id: u32, pos: usize) -> (u32, f32) {
         // GPU-resident fast path: fall back to full forward + argmax since
         // the GPU path returns all logits anyway.
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
-            let logits_tensor = self.forward(token_id, pos);
+            let logits_tensor = self.forward_inner(token_id, pos);
             let logits = logits_tensor.data();
             let mut best_idx = 0u32;
             let mut best_val = f32::NEG_INFINITY;
@@ -2143,6 +2262,7 @@ impl Model {
 
         let dim = self.config.hidden_dim;
         let vocab_size = self.config.vocab_size;
+        let t_logits = self.decode_tick();
 
         // Fused argmax output projection — no logits buffer allocation.
         let (best_idx, mut best_val) = if let Some(ref row) = self.raw_output_weight {
@@ -2189,6 +2309,7 @@ impl Model {
             let cap = self.config.final_logit_softcap;
             best_val = (best_val / cap).tanh() * cap;
         }
+        record_decode!(self, t_logits, logits_ms);
 
         (best_idx as u32, best_val)
     }
@@ -2259,6 +2380,7 @@ impl Model {
         for layer_idx in 0..config.num_layers {
             let layer = &self.weights.layers[layer_idx];
 
+            let t_qkv = self.decode_tick();
             // --- Attention block ---
             // When the Q8_0 attention path is active, fuse RMSNorm + quantization
             // into a single pass to eliminate the intermediate f32 normed buffer
@@ -2385,6 +2507,9 @@ impl Model {
                 }
             }
 
+            record_decode!(self, t_qkv, qkv_ms);
+            let t_attn = self.decode_tick();
+
             // Add attention biases if present (Qwen2)
             if let Some(bias) = &layer.attn_q_bias {
                 for (q, &b) in self
@@ -2508,6 +2633,9 @@ impl Model {
                 );
             }
 
+            record_decode!(self, t_attn, attention_ms);
+            let t_wo = self.decode_tick();
+
             // Output projection (wo) — uses same hybrid flag as QKV
             if use_raw {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
@@ -2551,6 +2679,8 @@ impl Model {
                     &mut self.forward_buffers.attn_proj,
                 );
             }
+
+            record_decode!(self, t_wo, attn_out_ms);
 
             // Gemma 2: apply post-attention RMSNorm before the residual add
             if let Some(ref post_norm) = layer.post_attn_norm {
@@ -2620,6 +2750,7 @@ impl Model {
                 }
 
                 // Gate and up projections
+                let t_gate_up = self.decode_tick();
                 let inter_dim = config.intermediate_dim;
                 if use_raw {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
@@ -2707,6 +2838,8 @@ impl Model {
                     );
                 }
 
+                record_decode!(self, t_gate_up, gate_up_ms);
+
                 // Gemma 2 uses GELU activation; Llama / Phi-3 use SiLU
                 if config.architecture == Architecture::Gemma2 {
                     gelu_mul_into(
@@ -2741,6 +2874,7 @@ impl Model {
                 }
 
                 // Down projection
+                let t_down = self.decode_tick();
                 if use_raw {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     let tmp = self.backend.batched_dequant_matmul(
@@ -2783,6 +2917,7 @@ impl Model {
                         &mut self.forward_buffers.ffn_out,
                     );
                 }
+                record_decode!(self, t_down, down_ms);
             } // end dense FFN path
 
             // Gemma 2: apply post-FFN RMSNorm before the residual add
