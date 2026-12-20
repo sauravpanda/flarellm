@@ -85,3 +85,12 @@ Still needed before #532 can close:
 4. Task quality that meets the #531 rubric (the example exists, #548; the pinned
    135M model does not meet the bar, see #524).
 5. A decision on #529: fix it, or keep refusing Q4_0 at preflight.
+
+## Model coverage after the 0.3.0 work
+
+A survey of small open-weight models released in 2026 is in
+[model-survey.md](model-survey.md). Granite 4.2 3B was added with independent
+references ([GRANITE.md](../GRANITE.md)). It is native-only: preflight
+estimates a browser peak above the WASM limit. Qwen2.5 and Phi-3 verification
+remains open in #448. Qwen3.5 (Gated DeltaNet) is the recommended next
+browser-sized architecture, and it needs new operators.

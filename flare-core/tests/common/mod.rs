@@ -22,6 +22,7 @@ pub fn make_model() -> Model {
         moe: false,
         num_experts: 0,
         num_experts_per_token: 0,
+        attention_scale: None,
     };
 
     let w = |n: usize| -> Vec<f32> { (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect() };

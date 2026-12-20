@@ -366,6 +366,21 @@ struct PendingPrefill {
     elapsed_ms: f64,
 }
 
+/// Architectures whose browser WebGPU path is not implemented: `init_gpu`
+/// returns false and inference stays on WASM CPU.
+fn browser_gpu_refusal(architecture: flare_core::config::Architecture) -> Option<&'static str> {
+    use flare_core::config::Architecture;
+    match architecture {
+        Architecture::Qwen3 => {
+            Some("Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented")
+        }
+        Architecture::Granite => {
+            Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
+        }
+        _ => None,
+    }
+}
+
 #[wasm_bindgen]
 pub struct FlareEngine {
     model: Model,
@@ -913,10 +928,8 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu(&mut self) -> bool {
-        if self.model.config().architecture == flare_core::config::Architecture::Qwen3 {
-            web_sys::console::warn_1(&JsValue::from_str(
-                "Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented",
-            ));
+        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+            web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
         if !webgpu_available() {
@@ -961,10 +974,8 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu_with_cache(&mut self, cache_data: &[u8]) -> bool {
-        if self.model.config().architecture == flare_core::config::Architecture::Qwen3 {
-            web_sys::console::warn_1(&JsValue::from_str(
-                "Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented",
-            ));
+        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+            web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
         if !webgpu_available() {
@@ -1367,6 +1378,7 @@ impl FlareEngine {
             ChatTemplate::Qwen3 => "Qwen3 (non-thinking)".to_string(),
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
+            ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }
@@ -3631,7 +3643,10 @@ mod tests;
 // The source context is a positional limit, not a browser allocation budget.
 // Applied only when the caller does not pass an explicit context length.
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
-    if config.architecture == flare_core::config::Architecture::Qwen3 {
+    if matches!(
+        config.architecture,
+        flare_core::config::Architecture::Qwen3 | flare_core::config::Architecture::Granite
+    ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }
 }

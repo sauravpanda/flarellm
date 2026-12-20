@@ -295,6 +295,7 @@ impl GgufFile {
             "mistral" => Architecture::Mistral,
             "phi3" => Architecture::Phi3,
             "gemma2" => Architecture::Gemma2,
+            "granite" => Architecture::Granite,
             other => return Err(GgufError::UnsupportedArchitecture(other.to_string())),
         };
 
@@ -427,6 +428,12 @@ impl GgufFile {
             }
         }
 
+        let attention_scale = if architecture == Architecture::Granite {
+            Some(self.granite_attention_scale(head_dim, moe)?)
+        } else {
+            None
+        };
+
         Ok(ModelConfig {
             architecture,
             vocab_size,
@@ -445,7 +452,72 @@ impl GgufFile {
             moe,
             num_experts,
             num_experts_per_token,
+            attention_scale,
         })
+    }
+
+    /// Validate the dense Granite subset Flare implements and return its
+    /// attention scale (pinned llama.cpp `llama_model_granite`): the Llama
+    /// graph, NORM (adjacent-pair) RoPE over the whole head, and four scalar
+    /// multipliers. Only the attention multiplier may differ from 1; Granite
+    /// 3.x embedding/residual/logit multipliers, MoE, biases, rope factors and
+    /// NoPE are rejected instead of being silently ignored.
+    fn granite_attention_scale(&self, head_dim: usize, moe: bool) -> Result<f32, GgufError> {
+        let unsupported = |what: &str| {
+            Err(GgufError::InvalidFormat(format!(
+                "Granite {what} is unsupported (dense Granite with unit embedding/residual/logit scales only)"
+            )))
+        };
+        if moe
+            || self
+                .meta_usize("granite.expert_shared_feed_forward_length")
+                .is_ok()
+        {
+            return unsupported("mixture-of-experts");
+        }
+        for key in ["embedding_scale", "residual_scale", "logit_scale"] {
+            let key = format!("granite.{key}");
+            if self.metadata.contains_key(&key) && self.meta_f32(&key)? != 1.0 {
+                return unsupported(&key);
+            }
+        }
+        if self
+            .metadata
+            .get("granite.rope.scaling.finetuned")
+            .is_some_and(|v| !matches!(v, MetadataValue::Bool(true)))
+        {
+            return unsupported("without RoPE (NoPE)");
+        }
+        if self
+            .metadata
+            .get("granite.rope.scaling.type")
+            .is_some_and(|v| !matches!(v, MetadataValue::String(s) if s == "none"))
+        {
+            return unsupported("RoPE scaling");
+        }
+        if self
+            .meta_usize("granite.rope.dimension_count")
+            .is_ok_and(|n| n != head_dim)
+        {
+            return unsupported("partial RoPE");
+        }
+        if self.tensors.iter().any(|t| {
+            t.name == "rope_freqs.weight"
+                || (t.name.starts_with("blk.") && t.name.ends_with(".bias"))
+                || t.name.contains("rope_freqs")
+        }) {
+            return unsupported("with biases or RoPE frequency factors");
+        }
+        let scale = match self.metadata.get("granite.attention.scale") {
+            None => return Ok(1.0 / (head_dim as f32).sqrt()),
+            Some(_) => self.meta_f32("granite.attention.scale")?,
+        };
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(GgufError::InvalidFormat(format!(
+                "invalid granite.attention.scale {scale}"
+            )));
+        }
+        Ok(scale)
     }
 
     /// Read a single tensor's data from the file, dequantizing to f32.

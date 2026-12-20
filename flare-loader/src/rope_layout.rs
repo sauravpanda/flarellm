@@ -1,10 +1,18 @@
-//! GGUF readers retain file order. Model-weight assembly converts Llama Q/K once
+//! GGUF readers retain file order. Model-weight assembly converts Llama (and
+//! Granite, whose converter inherits Llama's permutation) Q/K once
 //! to the split-half rotary convention used by every Flare compute backend.
 use std::collections::HashMap;
 
 use flare_core::{model::RawWeight, tensor::Tensor};
 
 use crate::gguf::{GgufError, GgufFile, TensorInfo};
+
+/// Architectures whose pinned llama.cpp converter applies `LlamaModel.permute`
+/// to Q/K rows (NORM, adjacent-pair RoPE). Granite inherits it.
+fn uses_llama_permutation(gguf: &GgufFile) -> bool {
+    gguf.architecture()
+        .is_some_and(|a| a.eq_ignore_ascii_case("llama") || a.eq_ignore_ascii_case("granite"))
+}
 
 fn invalid(name: &str) -> GgufError {
     GgufError::InvalidFormat(format!("invalid Llama GGUF rotary tensor: {name}"))
@@ -82,10 +90,7 @@ pub(crate) fn normalize_maps(
     tensors: &mut HashMap<String, Tensor>,
     raw: &mut HashMap<String, RawWeight>,
 ) -> Result<(), GgufError> {
-    if !gguf
-        .architecture()
-        .is_some_and(|a| a.eq_ignore_ascii_case("llama"))
-    {
+    if !uses_llama_permutation(gguf) {
         return Ok(());
     }
     let config = gguf.to_model_config()?;
@@ -131,10 +136,7 @@ pub(crate) fn normalize_raw_layer(
     layer: usize,
     raw: &mut flare_core::model::RawLayerWeights,
 ) -> Result<(), GgufError> {
-    if !gguf
-        .architecture()
-        .is_some_and(|a| a.eq_ignore_ascii_case("llama"))
-    {
+    if !uses_llama_permutation(gguf) {
         return Ok(());
     }
     let config = gguf.to_model_config()?;

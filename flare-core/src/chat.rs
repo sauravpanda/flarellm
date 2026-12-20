@@ -34,6 +34,8 @@ pub enum ChatTemplate {
     Phi3,
     /// Gemma 2 instruct format (`<start_of_turn>...<end_of_turn>`)
     Gemma,
+    /// Granite 4.2 text-only template with enable_thinking=false.
+    Granite,
     /// Alpaca-style format
     Alpaca,
     /// Raw — no formatting, just concatenate content
@@ -63,6 +65,7 @@ impl ChatTemplate {
             "qwen2" | "mistral" => ChatTemplate::ChatML,
             "phi3" => ChatTemplate::Phi3,
             "gemma2" => ChatTemplate::Gemma,
+            "granite" => ChatTemplate::Granite,
             _ => ChatTemplate::ChatML,
         }
     }
@@ -72,6 +75,8 @@ impl ChatTemplate {
     pub fn from_gguf_template(template_str: &str, arch: &str) -> Self {
         if arch.eq_ignore_ascii_case("qwen3") {
             ChatTemplate::Qwen3
+        } else if arch.eq_ignore_ascii_case("granite") && template_str.contains("<|im_start|>") {
+            ChatTemplate::Granite
         } else if template_str.contains("<|im_start|>") {
             ChatTemplate::ChatML
         } else if template_str.contains("<|start_header_id|>") {
@@ -96,6 +101,7 @@ impl ChatTemplate {
             ChatTemplate::Qwen3 => format_qwen3(messages),
             ChatTemplate::Phi3 => format_phi3(messages),
             ChatTemplate::Gemma => format_gemma(messages),
+            ChatTemplate::Granite => format_granite(messages),
             ChatTemplate::Alpaca => format_alpaca(messages),
             ChatTemplate::Raw => format_raw(messages),
         }
@@ -193,6 +199,48 @@ fn format_llama3(messages: &[ChatMessage]) -> String {
 /// {user}<|im_end|>
 /// <|im_start|>assistant
 /// ```
+/// Granite 4.2's official template for text messages without tools, with
+/// `enable_thinking=false` and the default `truncate_history_thinking`: an
+/// always-present (possibly empty) system turn, trimmed assistant turns whose
+/// reasoning is dropped before the last user turn, and an empty think block in
+/// the generation prompt.
+fn format_granite(messages: &[ChatMessage]) -> String {
+    let (system, rest) = match messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (first.content.as_str(), rest),
+        _ => ("", messages),
+    };
+    let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    let mut out = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    for (index, message) in rest.iter().enumerate() {
+        match message.role {
+            Role::Assistant => {
+                let mut content = message.content.clone();
+                if last_user.is_some_and(|last| index < last)
+                    && content.contains("<think>")
+                    && content.contains("</think>")
+                {
+                    let answer = content.rsplit("</think>").next().unwrap_or("");
+                    content = format!("<think></think>{answer}");
+                }
+                out.push_str(&format!(
+                    "<|im_start|>assistant\n{}<|im_end|>\n",
+                    content.trim()
+                ));
+            }
+            Role::User => out.push_str(&format!(
+                "<|im_start|>user\n{}<|im_end|>\n",
+                message.content
+            )),
+            Role::System => out.push_str(&format!(
+                "<|im_start|>system\n{}<|im_end|>\n",
+                message.content
+            )),
+        }
+    }
+    out.push_str("<|im_start|>assistant\n<think></think>");
+    out
+}
+
 fn format_chatml(messages: &[ChatMessage]) -> String {
     let mut out = String::new();
     for msg in messages {
