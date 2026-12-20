@@ -323,3 +323,110 @@ pub fn create_staging_buffer(device: &wgpu::Device, label: &str, size: u64) -> w
         mapped_at_creation: false,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Per-submit uniform arena
+// ---------------------------------------------------------------------------
+
+/// Bytes per arena chunk: 256 slots at the default 256-byte offset alignment.
+const ARENA_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// A uniform slot handed out by [`UniformArena::push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformSlot {
+    chunk: usize,
+    offset: u64,
+    size: u64,
+}
+
+/// Distinct uniform storage for every dispatch recorded into one submit.
+///
+/// `queue.write_buffer` is applied before *all* commands of the next submit,
+/// so a buffer that is rewritten while recording a single encoder holds only
+/// its last value for every dispatch bound to it. Pooled uniforms must
+/// therefore never be recycled until the encoder is submitted. The arena
+/// gives each dispatch its own aligned slot in a few persistent chunk
+/// buffers and uploads them with one write per chunk right before submit.
+///
+/// Reusing the chunks on the next token is safe: writes queued after a
+/// submit are ordered after that submit's commands.
+pub struct UniformArena {
+    align: u64,
+    chunks: Vec<wgpu::Buffer>,
+    /// CPU copy of each chunk's slots for the current submit.
+    data: Vec<Vec<u8>>,
+    used: usize,
+}
+
+impl UniformArena {
+    /// `align` must be the device's `min_uniform_buffer_offset_alignment`.
+    pub fn new(align: u32) -> Self {
+        Self {
+            align: u64::from(align.max(1)),
+            chunks: Vec::new(),
+            data: Vec::new(),
+            used: 0,
+        }
+    }
+
+    /// Start recording a new submit; slots from the previous one are reused.
+    pub fn reset(&mut self) {
+        for d in &mut self.data[..self.used] {
+            d.clear();
+        }
+        self.used = 0;
+    }
+
+    /// Reserve a slot holding `bytes` (at most one chunk).
+    pub fn push(&mut self, device: &wgpu::Device, bytes: &[u8]) -> UniformSlot {
+        let size = bytes.len() as u64;
+        debug_assert!(size > 0 && size <= ARENA_CHUNK_BYTES);
+        if self.used > 0 {
+            let chunk = self.used - 1;
+            let offset = (self.data[chunk].len() as u64).div_ceil(self.align) * self.align;
+            if offset + size <= ARENA_CHUNK_BYTES {
+                return self.write(chunk, offset, bytes);
+            }
+        }
+        if self.used == self.chunks.len() {
+            self.chunks
+                .push(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("uniform_arena"),
+                    size: ARENA_CHUNK_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            self.data.push(Vec::new());
+        }
+        self.used += 1;
+        self.write(self.used - 1, 0, bytes)
+    }
+
+    fn write(&mut self, chunk: usize, offset: u64, bytes: &[u8]) -> UniformSlot {
+        let data = &mut self.data[chunk];
+        data.resize(offset as usize, 0);
+        data.extend_from_slice(bytes);
+        UniformSlot {
+            chunk,
+            offset,
+            size: bytes.len() as u64,
+        }
+    }
+
+    /// Bind-group resource for `slot`.
+    pub fn binding(&self, slot: UniformSlot) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.chunks[slot.chunk],
+            offset: slot.offset,
+            size: wgpu::BufferSize::new(slot.size),
+        })
+    }
+
+    /// Queue the uploads for every slot. Call once, right before submit.
+    pub fn upload(&self, queue: &wgpu::Queue) {
+        for (buf, data) in self.chunks.iter().zip(&self.data[..self.used]) {
+            // write_buffer requires a multiple of 4 bytes; params are u32/f32.
+            queue.write_buffer(buf, 0, data);
+        }
+    }
+}

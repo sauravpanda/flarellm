@@ -64,8 +64,10 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
 2. `flare-gpu` ignored tests run every week in `GPU correctness (software Vulkan)`
    on Mesa llvmpipe. They compare individual kernels (dequant-matvec,
    attention, norms) with CPU, and check that GPU decode failures fall back to
-   CPU (`decode_errors.rs`). No native full-model GPU-vs-reference decode test
-   exists. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
+   CPU (`decode_errors.rs`). `resident_decode.rs` compares five steps of
+   native single-submit GPU decode (F16 weights, GQA, two layers) with CPU on
+   a synthetic model; no native GPU decode is compared with a real model or
+   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
    Metal runs record one known SiLU tolerance failure
    ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
 3. `CI / WASM build` installs the packed npm tarball into a consumer, then runs
@@ -179,8 +181,10 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - **Apple Accelerate** (macOS), **ARM NEON** (incl. `sdot` Q8_0 and Qwen3 f32-activation paths), **x86 AVX2/FMA**: native CPU.
 - **WebGPU / wgpu**: GPU-resident decode. Prefill runs on CPU in every validated path.
 - **WebGPU subgroups**: subgroup attention/matmul shaders are selected when the
-  adapter reports `subgroups`. Not validated: the CI adapters lack the feature,
-  and wgpu 24 fails to parse native f16/subgroup shaders ([#386](../../issues/386)).
+  adapter reports `subgroups`. Browser only and not validated: the CI adapters
+  lack the feature. wgpu 24 cannot parse `enable f16`/`enable subgroups`
+  natively, so native GPU never requests either feature and uses the f32
+  shaders ([#386](../../issues/386)).
 - **WASM SIMD128**: browser CPU path. Multi-worker matmul via SharedArrayBuffer is opt-in (`wasm_threads`) and not tested in CI.
 
 ### Browser / WASM
