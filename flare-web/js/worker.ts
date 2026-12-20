@@ -240,6 +240,20 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         }
         engine.reset();
         engine.set_rng_seed(args.seed ?? 0x12345678);
+        const constrained = args.jsonSchema !== undefined;
+        if (constrained) {
+          let schema: string | undefined;
+          try { schema = JSON.stringify(args.jsonSchema); } catch { /* reported below */ }
+          if (typeof schema !== 'string' || !args.jsonSchema || typeof args.jsonSchema !== 'object' || Array.isArray(args.jsonSchema)) {
+            throw new FlareError('INVALID_SCHEMA', 'jsonSchema must be a JSON Schema object');
+          }
+          try {
+            if (tokenizer) engine.set_json_schema_with_tokenizer(tokenizer, schema);
+            else engine.set_json_schema(schema);
+          } catch (error) {
+            throw new FlareError('INVALID_SCHEMA', typeof (error as Error)?.message === 'string' ? (error as Error).message : String(error));
+          }
+        }
         // Chunked prefill: each step targets PREFILL_SLICE_MS, then yields so
         // a cancel message is handled without terminating the worker.
         engine.begin_stream_chunked(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
@@ -257,7 +271,12 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         let text = '';
         let firstAt: number | undefined, lastAt: number | undefined;
         while (!engine.stream_done) {
-          const tokenId = await engine.next_token_async();
+          let tokenId: number | undefined;
+          try { tokenId = await engine.next_token_async(); } catch (error) {
+            const reason = constrained ? engine.json_error : undefined;
+            if (reason) throw new FlareError('UNSATISFIABLE', reason);
+            throw error;
+          }
           if (tokenId === undefined) break;
           lastAt = now(); firstAt ??= lastAt;
           tokenIds.push(tokenId);
@@ -275,6 +294,13 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           // The first token comes from the prefill logits; later ones cost a decode step each.
           decodeMs, decodeTokens: tokenIds.length, decodeTokensPerSecond: rate(tokenIds.length - 1, decodeMs),
           totalMs: now() - started } };
+        if (constrained) {
+          // Only a closed value that satisfied the schema is parsed; budget
+          // exhaustion leaves jsonComplete false and json undefined.
+          const jsonComplete = engine.json_complete;
+          engine.clear_json_schema();
+          value = jsonComplete ? { ...value as object, jsonComplete, json: JSON.parse(text) } : { ...value as object, jsonComplete };
+        }
       } else throw new Error(`Unknown operation: ${type}`);
     }
     post({ id, type: 'result', value });
@@ -295,7 +321,7 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
       const reason = error instanceof FlareError ? error.code : undefined;
       const code = type === 'inspect' && reason ? reason : type.toUpperCase();
       // Validation errors are raised before the engine runs, so it is intact.
-      const recoverable = reason === 'INVALID_OPTIONS' || reason === 'CONTEXT_OVERFLOW' || type === 'count';
+      const recoverable = reason === 'INVALID_OPTIONS' || reason === 'CONTEXT_OVERFLOW' || reason === 'INVALID_SCHEMA' || reason === 'UNSATISFIABLE' || type === 'count';
       post({ id, type: 'error', code, message: error instanceof Error ? error.message : String(error), reason, recoverable });
     }
   } finally { busy = false; active = undefined; }

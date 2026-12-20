@@ -243,3 +243,25 @@ test('assetUrls lists the SDK modules and WASM for service-worker precaching', (
     assert.ok(modules.some(url => url.endsWith(suffix)), suffix);
   }
 });
+test('jsonSchema is sent to the worker and json results are returned', async () => {
+  const f = await Flare.init({ modelUrl: '/model.gguf' });
+  FakeWorker.hold = 'generate';
+  const jsonSchema = { type: 'object', properties: { task: { type: 'string' } }, required: ['task'] };
+  const promise = f.chat({ message: 'extract', jsonSchema, maxTokens: 64 });
+  await new Promise(resolve => setImmediate(resolve));
+  const w = workers[0], sent = w.messages.at(-1);
+  assert.deepEqual(sent.args, { message: 'extract', jsonSchema, maxTokens: 64 });
+  w.emit(sent.id, { type: 'result', value: { text: '{"task":"x"}', tokenIds: [1], stopReason: 'eos', jsonComplete: true, json: { task: 'x' } } });
+  const result = await promise;
+  assert.equal(result.jsonComplete, true);
+  assert.deepEqual(result.json, { task: 'x' });
+  FakeWorker.hold = '';
+  // A schema error is a structured GENERATE error with a specific reason.
+  FakeWorker.hold = 'generate';
+  const bad = f.generate({ prompt: 'x', jsonSchema: { type: 'string', pattern: 'x' } });
+  await new Promise(resolve => setImmediate(resolve));
+  const id = workers[0].messages.at(-1).id;
+  workers[0].emit(id, { type: 'error', code: 'GENERATE', message: 'unsupported JSON schema feature', reason: 'INVALID_SCHEMA', recoverable: true });
+  await assert.rejects(bad, { code: 'GENERATE', reason: 'INVALID_SCHEMA' });
+  FakeWorker.hold = ''; f.dispose();
+});

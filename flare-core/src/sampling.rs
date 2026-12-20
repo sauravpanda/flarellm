@@ -96,6 +96,24 @@ pub fn apply_repeat_penalty(logits: &mut [f32], previous_tokens: &[u32], penalty
     }
 }
 
+/// Sample from already penalised and temperature-scaled logits using the
+/// same priority as the generators: greedy > top-p > min-p > top-k > full
+/// distribution. Masked (negative-infinity) logits are never chosen unless
+/// every logit is masked.
+pub fn sample_with_params(logits: &[f32], params: &SamplingParams, rng_val: f32) -> u32 {
+    if params.temperature == 0.0 {
+        sample_greedy(logits)
+    } else if params.top_p < 1.0 {
+        sample_top_p(logits, params.top_p, rng_val)
+    } else if params.min_p > 0.0 {
+        sample_min_p(logits, params.min_p, rng_val)
+    } else if params.top_k > 0 {
+        sample_top_k(logits, params.top_k, rng_val)
+    } else {
+        sample_top_p(logits, 1.0, rng_val)
+    }
+}
+
 /// Greedy sampling: return the index of the maximum logit.
 ///
 /// Uses a manual loop with f32::max for branch prediction-friendly behavior.

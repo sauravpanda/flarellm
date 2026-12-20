@@ -306,6 +306,22 @@ impl BpeTokenizer {
         Ok(bytes)
     }
 
+    /// Bytes of every token id below `len`, for constrained decoding
+    /// ([`crate::json_constraint::TokenBytes`]). Special tokens and ids the
+    /// tokenizer does not know map to `None`.
+    pub fn token_bytes_table(&self, len: usize) -> Vec<Option<Vec<u8>>> {
+        let special: std::collections::HashSet<u32> =
+            self.special_tokens.values().copied().collect();
+        (0..len as u32)
+            .map(|id| {
+                if special.contains(&id) {
+                    return None;
+                }
+                self.id_to_token.get(&id).map(|t| byte_level_bytes(t))
+            })
+            .collect()
+    }
+
     /// Load a BPE tokenizer from the contents of a HuggingFace `tokenizer.json`.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
         let tj: TokenizerJson =
@@ -715,6 +731,57 @@ fn byte_to_unicode(b: u8) -> char {
             REMAP[b as usize]
         }
     }
+}
+
+/// Bytes of a GPT-2 byte-level BPE token string. Characters outside the
+/// byte mapping are kept as UTF-8, as in [`BpeTokenizer::decode_bytes`].
+pub fn byte_level_bytes(token: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(token.len());
+    for c in token.chars() {
+        match unicode_to_byte(c) {
+            Some(b) => bytes.push(b),
+            None => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    bytes
+}
+
+/// Bytes of a SentencePiece token string: `<0xNN>` byte tokens become that
+/// byte and `\u{2581}` becomes a space.
+pub fn sentencepiece_bytes(token: &str) -> Vec<u8> {
+    if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
+        if let Ok(b) = u8::from_str_radix(&token[3..5], 16) {
+            return vec![b];
+        }
+    }
+    token.replace('\u{2581}', " ").into_bytes()
+}
+
+/// Token bytes for constrained decoding from a GGUF-style token list.
+/// `skip[id]` marks control/unknown/unused tokens (mapped to `None`).
+/// `byte_level` selects GPT-2 byte-level decoding, otherwise SentencePiece.
+pub fn token_bytes_from_strings(
+    tokens: &[String],
+    skip: &[bool],
+    byte_level: bool,
+    len: usize,
+) -> Vec<Option<Vec<u8>>> {
+    (0..len)
+        .map(|id| {
+            let text = tokens.get(id)?;
+            if skip.get(id).copied().unwrap_or(false) {
+                return None;
+            }
+            Some(if byte_level {
+                byte_level_bytes(text)
+            } else {
+                sentencepiece_bytes(text)
+            })
+        })
+        .collect()
 }
 
 /// Reverse mapping: GPT-2 unicode char back to byte.

@@ -17,6 +17,34 @@ pub struct ChatCompletionRequest {
     pub stream: bool,
     #[serde(default = "default_repeat_penalty")]
     pub repeat_penalty: f32,
+    /// `{"type":"text"}` (default) or
+    /// `{"type":"json_schema","json_schema":{"name":…,"schema":{…}}}` to
+    /// constrain the output to the documented JSON Schema subset.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
+}
+
+/// OpenAI-style `response_format`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    Text,
+    JsonSchema {
+        json_schema: JsonSchemaFormat,
+    },
+    /// Free-form JSON objects are not supported; rejected with 400.
+    JsonObject,
+}
+
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)] // `name` and `strict` are accepted for OpenAI compatibility.
+pub struct JsonSchemaFormat {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub schema: serde_json::Value,
+    /// Accepted for compatibility; the constraint is always strict.
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 fn default_max_tokens() -> usize {
@@ -114,6 +142,16 @@ impl ChatCompletionResponse {
                 total_tokens: prompt_tokens + completion_tokens,
             },
         }
+    }
+}
+
+impl ChatCompletionResponse {
+    /// Replace the finish reason (`stop` or `length`).
+    pub fn with_finish_reason(mut self, reason: &str) -> Self {
+        for choice in &mut self.choices {
+            choice.finish_reason = reason.into();
+        }
+        self
     }
 }
 
