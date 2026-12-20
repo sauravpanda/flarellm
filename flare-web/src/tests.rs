@@ -310,3 +310,62 @@ fn qwen3_async_prefill_and_decode_match_independent_fixture() {
         logits = pollster::block_on(model.try_forward_async(token, 3 + step)).unwrap();
     }
 }
+
+fn granite_fixture_model() -> Model {
+    let mut reader = std::io::Cursor::new(include_bytes!(
+        "../../flare-loader/tests/fixtures/granite/gqa.gguf"
+    ));
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let mut config = gguf.to_model_config().unwrap();
+    limit_browser_context(&mut config);
+    assert!(config.max_seq_len <= 512);
+    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let mut model = Model::new(config, weights);
+    model.set_raw_weights(raw.unwrap());
+    model
+}
+
+#[test]
+fn granite_async_prefill_and_decode_match_independent_fixture() {
+    let mut model = granite_fixture_model();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../flare-loader/tests/fixtures/granite/reference.json"
+    ))
+    .unwrap();
+    let mut logits = pollster::block_on(model.forward_prefill_async(&[2, 4, 7]));
+    for (step, expected) in reference["steps"].as_array().unwrap().iter().enumerate() {
+        let token = expected["token"].as_u64().unwrap() as u32;
+        let actual = logits
+            .data()
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        assert_eq!(actual, token, "step {step}");
+        for (actual, value) in logits
+            .data()
+            .iter()
+            .zip(expected["logits"].as_array().unwrap())
+        {
+            let value = value.as_f64().unwrap() as f32;
+            assert!((actual - value).abs() <= 0.04 + 0.002 * value.abs());
+        }
+        logits = pollster::block_on(model.try_forward_async(token, 3 + step)).unwrap();
+    }
+}
+
+#[test]
+fn granite_engine_uses_its_template_and_eos() {
+    let mut e = engine();
+    e.chat_template = ChatTemplate::from_gguf_template("<|im_start|>", "granite");
+    e.architecture = "granite".into();
+    assert_eq!(e.chat_template_name(), "Granite (non-thinking)");
+    let prompt = e
+        .apply_chat_messages(r#"[{"role":"user","content":"Hi"}]"#)
+        .expect("valid history");
+    assert_eq!(
+        prompt,
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
+}

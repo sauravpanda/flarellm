@@ -55,6 +55,7 @@ fn make_model() -> Model {
         moe: false,
         num_experts: 0,
         num_experts_per_token: 0,
+        attention_scale: None,
     };
     let q_dim = NUM_HEADS * HEAD_DIM;
     let kv_dim = NUM_KV_HEADS * HEAD_DIM;

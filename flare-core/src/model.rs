@@ -1160,8 +1160,19 @@ fn normalize_attention_heads(data: &mut [f32], weight: Option<&Tensor>, head_dim
     }
 }
 
+/// Apply a non-default attention scale (e.g. Granite) to query vectors before
+/// the shared `1 / sqrt(head_dim)` attention kernels. See
+/// [`ModelConfig::query_scale`].
+fn scale_queries(data: &mut [f32], factor: Option<f32>) {
+    if let Some(factor) = factor {
+        for x in data.iter_mut() {
+            *x *= factor;
+        }
+    }
+}
+
 fn dense_silu_mul_into(architecture: Architecture, gate: &[f32], up: &[f32], output: &mut [f32]) {
-    if architecture == Architecture::Qwen3 {
+    if matches!(architecture, Architecture::Qwen3 | Architecture::Granite) {
         // The existing native NEON approximation is too coarse for this model.
         for ((out, &g), &u) in output.iter_mut().zip(gate).zip(up) {
             *out = (g / (1.0 + (-g).exp())) * u;
@@ -1807,6 +1818,13 @@ impl Model {
     /// readback, reading logits only at the end.
     pub fn upload_weights_to_gpu(&self) {
         if !self.backend.supports_gpu_forward() {
+            return;
+        }
+        if self.config.attention_scale.is_some() {
+            // The resident single-submit decode computes Q on the GPU and
+            // applies the default 1/sqrt(head_dim) scale. Keep the per-op
+            // path, where queries pass through `scale_queries`.
+            log::warn!("GPU upload skipped: custom attention scale uses per-op dispatch");
             return;
         }
         if self.has_quantized_vocab_weights() {
@@ -2547,6 +2565,7 @@ impl Model {
                 head_dim,
                 config.rms_norm_eps,
             );
+            scale_queries(&mut self.forward_buffers.q_data, config.query_scale());
             normalize_attention_heads(
                 &mut self.forward_buffers.k_data,
                 layer.attn_k_norm.as_ref(),
@@ -3191,6 +3210,7 @@ impl Model {
                     head_dim,
                     config.rms_norm_eps,
                 );
+                scale_queries(&mut q_proj, config.query_scale());
                 normalize_attention_heads(
                     &mut k_proj,
                     self.weights.layers[layer_idx].attn_k_norm.as_ref(),
@@ -3674,6 +3694,7 @@ impl Model {
                     head_dim,
                     config.rms_norm_eps,
                 );
+                scale_queries(&mut q_proj, config.query_scale());
                 normalize_attention_heads(
                     &mut k_proj,
                     self.weights.layers[layer_idx].attn_k_norm.as_ref(),
@@ -4280,6 +4301,7 @@ impl Model {
                 head_dim,
                 config.rms_norm_eps,
             );
+            scale_queries(&mut self.forward_buffers.q_data, config.query_scale());
             normalize_attention_heads(
                 &mut self.forward_buffers.k_data,
                 layer.attn_k_norm.as_ref(),
@@ -4934,6 +4956,7 @@ impl Model {
                 head_dim,
                 config.rms_norm_eps,
             );
+            scale_queries(&mut self.forward_buffers.q_data, config.query_scale());
             normalize_attention_heads(
                 &mut self.forward_buffers.k_data,
                 layer.attn_k_norm.as_ref(),
@@ -11453,6 +11476,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         // Deterministic weight init: w[i] = (i % 7 - 3) * 0.1
@@ -11560,6 +11584,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         let make_weights =
@@ -11670,6 +11695,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         let dim = 4;
@@ -11755,6 +11781,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         let make_w =
@@ -12246,6 +12273,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         // Deterministic pseudo-random weights
@@ -12458,6 +12486,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         };
 
         // Start with placeholder (zero) weights for all layers

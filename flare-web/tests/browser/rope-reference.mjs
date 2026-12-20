@@ -2,8 +2,8 @@
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
-self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false } }) => {
-  const result = { passed: false, gpu, real, forceF32, qwen, paths: [], devices: [], errors: [] };
+self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false } }) => {
+  const result = { passed: false, gpu, real, forceF32, qwen, granite, paths: [], devices: [], errors: [] };
   let engine;
   try {
     if (gpu) {
@@ -18,8 +18,9 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       };
     }
     const wasm = await init();
-    const reference = await (await fetch(real ? '/real-reference.json' : (qwen ? '/qwen3-reference/reference.json' : '/rope-reference/reference.json'))).json();
-    const url = real ? '/real.gguf' : (qwen ? '/qwen3-reference/gqa.gguf' : '/rope-reference/gqa.gguf');
+    const fixture = qwen ? '/qwen3-reference' : (granite ? '/granite-reference' : '/rope-reference');
+    const reference = await (await fetch(real ? '/real-reference.json' : `${fixture}/reference.json`)).json();
+    const url = real ? '/real.gguf' : `${fixture}/gqa.gguf`;
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2,'0')).join('');
     assert(hash === reference.modelSha256, 'Reference model checksum');
@@ -76,7 +77,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         }
         steps.push({ token: expected.token, maxAbsoluteError });
       }
-      result.paths.push({ path, backend: onGpu && !qwen ? 'async WebGPU decode; CPU prefill' : 'CPU/WASM', gpuRejected: onGpu && qwen, loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
+      // Granite's attention scale keeps WebGPU on per-op dispatch (no resident decode).
+      result.paths.push({ path, backend: onGpu && !qwen ? (granite ? 'per-op WebGPU' : 'async WebGPU decode; CPU prefill') : 'CPU/WASM', gpuRejected: onGpu && qwen, loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
       engine.free(); engine = undefined;
     }
     if (qwen) {

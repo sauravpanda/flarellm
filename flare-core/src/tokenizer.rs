@@ -65,7 +65,7 @@ struct AddedToken {
 // ---------------------------------------------------------------------------
 
 /// Explicit tokenizer.json pipelines are deliberately limited to the independently
-/// tested SmolLM2 and Qwen3 sequences. Missing/null retains the historical whole-chunk BPE.
+/// tested SmolLM2, Qwen3 and Granite 4.2 sequences. Missing/null retains the historical whole-chunk BPE.
 enum PreTokenizer {
     Legacy,
     Qwen3 {
@@ -75,7 +75,15 @@ enum PreTokenizer {
         numbers: regex::Regex,
         byte_level: regex::Regex,
     },
+    /// Granite 4.2: a lone GPT-2 ByteLevel(add_prefix_space=false, use_regex=true).
+    ByteLevel {
+        byte_level: regex::Regex,
+    },
 }
+
+/// GPT-2 ByteLevel expression, with its `\s+(?!\S)` lookahead emulated in
+/// `PreTokenizer::pieces`. Contractions are intentionally case-sensitive.
+const GPT2_BYTE_LEVEL: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+";
 
 const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -98,6 +106,12 @@ impl PreTokenizer {
         {
             return Self::qwen3();
         }
+        if value["type"] == "ByteLevel"
+            && value["add_prefix_space"] == false
+            && value["use_regex"] == true
+        {
+            return Self::byte_level();
+        }
         let supported = value["type"] == "Sequence"
             && value["pretokenizers"].as_array().is_some_and(|parts| {
                 parts.len() == 2
@@ -109,7 +123,7 @@ impl PreTokenizer {
             });
         if !supported {
             return Err(TokenizerError::LoadError(
-                "unsupported pre_tokenizer: expected Digits(individual_digits=true) followed by ByteLevel(add_prefix_space=false, use_regex=true)".into(),
+                "unsupported pre_tokenizer: expected ByteLevel(add_prefix_space=false, use_regex=true), optionally preceded by Digits(individual_digits=true), or the Qwen split sequence".into(),
             ));
         }
         Self::digits_byte_level()
@@ -133,12 +147,15 @@ impl PreTokenizer {
         };
         Ok(Self::DigitsByteLevel {
             numbers: compile(r"\p{N}")?,
-            // GPT-2 ByteLevel expression, with its negative lookahead handled
-            // below. Contractions are intentionally case-sensitive.
-            byte_level: compile(
-                r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+",
-            )?,
+            byte_level: compile(GPT2_BYTE_LEVEL)?,
         })
+    }
+
+    /// Granite 4.2: GPT-2 ByteLevel regex over the whole text.
+    fn byte_level() -> Result<Self, TokenizerError> {
+        let byte_level = regex::Regex::new(GPT2_BYTE_LEVEL)
+            .map_err(|e| TokenizerError::LoadError(format!("pre-tokenizer regex: {e}")))?;
+        Ok(Self::ByteLevel { byte_level })
     }
 
     fn pieces<'a>(&self, text: &'a str) -> Vec<&'a str> {
@@ -160,27 +177,31 @@ impl PreTokenizer {
             }
             return pieces;
         }
-        let Self::DigitsByteLevel {
-            numbers,
-            byte_level,
-        } = self
-        else {
-            return vec![text];
-        };
-        // Digits isolates EACH Unicode Number (Nd, Nl, No), not only ASCII
-        // or decimal digits. ByteLevel then runs separately on each segment.
-        let mut segments = Vec::new();
-        let mut start = 0;
-        for number in numbers.find_iter(text) {
-            if start < number.start() {
-                segments.push(&text[start..number.start()]);
+        let (byte_level, segments) = match self {
+            Self::DigitsByteLevel {
+                numbers,
+                byte_level,
+            } => {
+                // Digits isolates EACH Unicode Number (Nd, Nl, No), not only
+                // ASCII or decimal digits. ByteLevel then runs separately on
+                // each segment.
+                let mut segments = Vec::new();
+                let mut start = 0;
+                for number in numbers.find_iter(text) {
+                    if start < number.start() {
+                        segments.push(&text[start..number.start()]);
+                    }
+                    segments.push(number.as_str());
+                    start = number.end();
+                }
+                if start < text.len() {
+                    segments.push(&text[start..]);
+                }
+                (byte_level, segments)
             }
-            segments.push(number.as_str());
-            start = number.end();
-        }
-        if start < text.len() {
-            segments.push(&text[start..]);
-        }
+            Self::ByteLevel { byte_level } => (byte_level, vec![text]),
+            _ => return vec![text],
+        };
         let mut pieces = Vec::new();
         for segment in segments {
             let mut offset = 0;
@@ -230,8 +251,8 @@ pub struct GgufBpeVocab<'a> {
 /// `tokenizer.json` files.
 ///
 /// Supports SmolLM2's Digits(individual_digits=true) -> ByteLevel(false, regex)
-/// and Qwen3's exact Split -> ByteLevel(false, no regex) with NFC normalization.
-/// pre-tokenizer. Other explicit pipelines return a load error; missing/null
+/// Qwen3's exact Split -> ByteLevel(false, no regex) with NFC normalization,
+/// and Granite 4.2's lone ByteLevel(false, regex) pre-tokenizer. Other explicit pipelines return a load error; missing/null
 /// retains legacy whole-chunk byte BPE. Encoding does not insert BOS/EOS or run
 /// post-processors. See tests/fixtures/tokenizer/README.md for the tested scope.
 #[allow(dead_code)]
@@ -373,7 +394,14 @@ impl BpeTokenizer {
             // Add to id_to_token so decoding works
             id_to_token.insert(at.id, at.content.clone());
 
-            if at.special || matches!(pre_tokenizer, PreTokenizer::Qwen3 { .. }) {
+            // Qwen3 and Granite match every added token whole, as the HF
+            // tokenizer does (e.g. Granite's non-special `<think>`).
+            if at.special
+                || matches!(
+                    pre_tokenizer,
+                    PreTokenizer::Qwen3 { .. } | PreTokenizer::ByteLevel { .. }
+                )
+            {
                 special_tokens.insert(at.content.clone(), at.id);
                 special_token_strings.insert(at.content.clone(), at.id);
             }
@@ -389,6 +417,11 @@ impl BpeTokenizer {
 
         if matches!(pre_tokenizer, PreTokenizer::Qwen3 { .. }) {
             eos_id = special_tokens.get("<|im_end|>").copied();
+        } else if matches!(pre_tokenizer, PreTokenizer::ByteLevel { .. }) {
+            // Granite's chat end-of-turn token; `</s>` is not its EOS.
+            if let Some(&id) = special_tokens.get("<|im_end|>") {
+                eos_id = Some(id);
+            }
         }
         Ok(Self {
             vocab,
@@ -860,6 +893,43 @@ mod tests {
             ]
         }"#
         .to_string()
+    }
+
+    #[test]
+    fn granite_byte_level_pipeline() {
+        let pre = PreTokenizer::from_json(Some(&serde_json::json!({
+            "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true
+        })))
+        .unwrap();
+        assert!(matches!(pre, PreTokenizer::ByteLevel { .. }));
+        // GPT-2 regex: digits stay grouped (no Digits splitter), contractions
+        // are case-sensitive and `\s+(?!\S)` leaves one space for the word.
+        assert_eq!(
+            pre.pieces("It's 2026  ok\n\n"),
+            vec!["It", "'s", " 2026", " ", " ok", "\n\n"]
+        );
+        assert_eq!(pre.pieces("We'LL"), vec!["We", "'", "LL"]);
+        // Other ByteLevel settings remain unsupported.
+        assert!(PreTokenizer::from_json(Some(&serde_json::json!({
+            "type": "ByteLevel", "add_prefix_space": true, "use_regex": true
+        })))
+        .is_err());
+
+        let json = r#"{
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "model": {"vocab": {"a": 0, "b": 1, "\u0120": 2}, "merges": []},
+            "added_tokens": [
+                {"id": 10, "content": "<|im_end|>", "special": true},
+                {"id": 11, "content": "<think>", "special": false},
+                {"id": 12, "content": "</s>", "special": true}
+            ]
+        }"#;
+        let tok = BpeTokenizer::from_json(json).unwrap();
+        assert_eq!(tok.eos_token_id(), Some(10));
+        assert_eq!(
+            tok.encode("a<think>b<|im_end|>").unwrap(),
+            vec![0, 11, 1, 10]
+        );
     }
 
     #[test]

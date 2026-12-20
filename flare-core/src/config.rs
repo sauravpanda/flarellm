@@ -51,6 +51,10 @@ pub struct ModelConfig {
     /// Only meaningful when `moe` is true.
     #[serde(default)]
     pub num_experts_per_token: usize,
+    /// Attention score multiplier replacing the default `1 / sqrt(head_dim)`
+    /// (Granite's `attention_multiplier`). `None` keeps the default.
+    #[serde(default)]
+    pub attention_scale: Option<f32>,
 }
 
 fn default_kv_cache_bits() -> u8 {
@@ -68,6 +72,10 @@ pub enum Architecture {
     Phi3,
     /// Gemma 2 — post-norms, logit soft-capping, GELU activation, alternating attention.
     Gemma2,
+    /// Dense IBM Granite (e.g. Granite 4.2): the Llama graph with a custom
+    /// attention scale. Embedding/residual/logit multipliers other than 1 are
+    /// rejected at load time.
+    Granite,
 }
 
 impl ModelConfig {
@@ -76,6 +84,15 @@ impl ModelConfig {
     pub fn is_eos_token(&self, token: u32, configured_eos: Option<u32>) -> bool {
         configured_eos == Some(token)
             || (self.architecture == Architecture::Qwen3 && token == 151643)
+    }
+
+    /// Factor applied to query vectors so that the standard
+    /// `1 / sqrt(head_dim)` attention kernels compute `attention_scale`.
+    /// RoPE is linear, so scaling before or after it is equivalent.
+    /// Returns `None` when the default scale is used.
+    pub fn query_scale(&self) -> Option<f32> {
+        self.attention_scale
+            .map(|scale| scale * (self.head_dim as f32).sqrt())
     }
 
     /// Estimate total memory needed for model weights at a given quantization.
@@ -135,6 +152,7 @@ impl Default for ModelConfig {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         }
     }
 }
@@ -164,6 +182,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         }
     }
 

@@ -440,6 +440,7 @@ mod tests {
             moe: false,
             num_experts: 0,
             num_experts_per_token: 0,
+            attention_scale: None,
         }
     }
 

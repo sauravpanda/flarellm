@@ -1367,6 +1367,7 @@ impl FlareEngine {
             ChatTemplate::Qwen3 => "Qwen3 (non-thinking)".to_string(),
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
+            ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }
@@ -3631,7 +3632,10 @@ mod tests;
 // The source context is a positional limit, not a browser allocation budget.
 // Applied only when the caller does not pass an explicit context length.
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
-    if config.architecture == flare_core::config::Architecture::Qwen3 {
+    if matches!(
+        config.architecture,
+        flare_core::config::Architecture::Qwen3 | flare_core::config::Architecture::Granite
+    ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }
 }

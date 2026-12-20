@@ -612,6 +612,12 @@ fn build_report(
                 "Qwen3 WebGPU execution is unsupported; select backend: cpu (no WebGPU Q/K normalization)",
             );
         }
+        if config.architecture == Architecture::Granite {
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "Granite WebGPU uses per-op dispatch (its attention scale disables resident decode); only the synthetic fixture is GPU-tested",
+            );
+        }
         if config.moe {
             cpu.downgrade(
                 SupportLevel::Experimental,
@@ -659,7 +665,7 @@ fn build_report(
         .as_ref()
         .map_or(trained_context.unwrap_or(2048), |c| {
             let ctx = c.max_seq_len as u64;
-            if browser && c.architecture == Architecture::Qwen3 {
+            if browser && matches!(c.architecture, Architecture::Qwen3 | Architecture::Granite) {
                 ctx.min(512)
             } else {
                 ctx
