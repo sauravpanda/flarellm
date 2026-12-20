@@ -1140,3 +1140,15 @@ bandwidth-bound and has clear headroom for SIMD tuning.
 This run measures the existing SmolLM2 benchmark with the Qwen3 changes applied.
 It is an informational local throughput observation, not a stable regression
 gate or native answer-quality claim. Qwen3 measurements are in `QWEN3.md`.
+
+> **Note (2026-12-19): the drop from ~175 tok/s (April) to 54 tok/s here is not
+> a code regression.** This entry was recorded on a different platform: its
+> hardware line has no chip name, which `e2e_bench` writes only when
+> `sysctl machdep.cpu.brand_string` fails (a non-macOS aarch64 host, without
+> Accelerate), while the April entries ran on an Apple M5 Pro. Re-running
+> `d409693` (April), `4cbbeab` (this entry) and current `main` on one Apple
+> M1 Max shows the same single-threaded CPU time and instruction count, and
+> interleaved multi-threaded sustained-decode ratios of ~1.1–1.2 against April.
+> Raw data: `benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json`.
+> Compare numbers only within one machine; use `flare-bench`, which records the
+> hardware, thread count and load with every result (see BENCHMARKS.md).

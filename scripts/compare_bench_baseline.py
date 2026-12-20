@@ -58,6 +58,8 @@ def browser_metrics(doc: dict) -> dict[str, dict[str, dict[str, float]]]:
         mid = r.get("model") or model_id(r.get("file", ""))
         dst = out.setdefault(mid, {}).setdefault(r["backend"], {})
         for t in r.get("tests", []):
+            if "prefillTokS" not in t:  # skipped or failed test
+                continue
             n = t["test"].split("+")[0].removeprefix("pp")
             if t["prefillTokS"]["median"] is not None:
                 dst[f"prefill_{n}"] = float(t["prefillTokS"]["median"])

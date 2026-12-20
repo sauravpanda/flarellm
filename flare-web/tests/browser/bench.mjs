@@ -86,6 +86,15 @@ async function benchOne(model, backend, opts, log) {
     for (let i = 0; i < warmup; i++) await flare.generate({ prompt: warm.text, maxTokens: Math.min(16, genTokens), temperature: 0 });
     out.tests = [];
     for (const target of promptLengths) {
+      const test = `pp${target}+tg${genTokens}`;
+      // The SDK may allocate less context than requested (Qwen3 is capped at
+      // 512 tokens in the browser): record the skip instead of failing.
+      if (target + genTokens > out.cachedLoad.contextLength) {
+        out.tests.push({ test, skipped: `prompt + generation exceeds the engine context (${out.cachedLoad.contextLength})` });
+        log(`${model.name} ${backend} ${test}: skipped (context ${out.cachedLoad.contextLength})`);
+        continue;
+      }
+      try {
       const prompt = await promptOfTokens(flare, target);
       const runs = [];
       for (let r = 0; r < reps; r++) {
@@ -95,8 +104,8 @@ async function benchOne(model, backend, opts, log) {
         const itl = arrivals.slice(1).map((t, i) => t - arrivals[i]);
         runs.push({ ...result.timings, stopReason: result.stopReason, itlMs: itl });
       }
-      const test = {
-        test: `pp${target}+tg${genTokens}`, promptTokens: prompt.tokens, genTokens,
+      const result = {
+        test, promptTokens: prompt.tokens, genTokens,
         runs: runs.map(({ itlMs, ...rest }) => rest),
         ttftMs: summary(runs.map(r => r.ttftMs)),
         prefillTokS: summary(runs.map(r => r.prefillTokensPerSecond)),
@@ -105,11 +114,15 @@ async function benchOne(model, backend, opts, log) {
         shortRuns: runs.filter(r => r.decodeTokens < genTokens).length,
       };
       // For a throughput metric "p90" is the slow tail: the 10th percentile rate.
-      test.prefillTokS.p90 = percentile(runs.map(r => r.prefillTokensPerSecond), 10);
-      test.decodeTokS.p90 = percentile(runs.map(r => r.decodeTokensPerSecond), 10);
-      out.tests.push(test);
-      log(`${model.name} ${backend} ${test.test}: ttft ${test.ttftMs.median?.toFixed(0)} ms, ` +
-        `prefill ${test.prefillTokS.median?.toFixed(1)} tok/s, decode ${test.decodeTokS.median?.toFixed(1)} tok/s`);
+      result.prefillTokS.p90 = percentile(runs.map(r => r.prefillTokensPerSecond), 10);
+      result.decodeTokS.p90 = percentile(runs.map(r => r.decodeTokensPerSecond), 10);
+      out.tests.push(result);
+      log(`${model.name} ${backend} ${test}: ttft ${result.ttftMs.median?.toFixed(0)} ms, ` +
+        `prefill ${result.prefillTokS.median?.toFixed(1)} tok/s, decode ${result.decodeTokS.median?.toFixed(1)} tok/s`);
+      } catch (error) {
+        out.tests.push({ test, error: { code: error?.code, reason: error?.reason, message: String(error?.message ?? error) } });
+        log(`${model.name} ${backend} ${test}: ${error?.message ?? error}`);
+      }
     }
   } finally { flare.dispose(); }
   return out;

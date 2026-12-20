@@ -15,7 +15,9 @@
 # Flare's does). Set LLAMA_NGL=99 to compare against llama.cpp on Metal/GPU
 # instead, together with FLARE_ARGS=--gpu.
 # llama-bench is looked up on PATH or via $LLAMA_BENCH. Without it, only the
-# Flare columns are filled.
+# Flare columns are filled. LLAMA_TIMEOUT (seconds, default 1800) stops a
+# llama-bench run that hangs; tests it completed before that are kept. Its
+# spin-waiting threads slow down drastically on an oversubscribed CPU.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -58,7 +60,12 @@ if [ -n "$LLAMA_BENCH" ]; then
   echo "== llama-bench ($LLAMA_BENCH, -ngl $LLAMA_NGL)" >&2
   # llama-bench does its own warmup run before measuring.
   "$LLAMA_BENCH" "${MODEL_ARGS[@]}" -p "$PP" -n "$TG" -t "$THREADS" -r "$REPS" \
-    -ngl "$LLAMA_NGL" -o json > "$LLAMA_JSON" 2>/dev/null
+    -ngl "$LLAMA_NGL" -o json > "$LLAMA_JSON" 2>/dev/null &
+  LLAMA_PID=$!
+  ( sleep "${LLAMA_TIMEOUT:-1800}"; kill "$LLAMA_PID" 2>/dev/null && echo "llama-bench timed out; keeping completed tests" >&2 ) &
+  WATCHDOG=$!
+  wait "$LLAMA_PID" || true
+  kill "$WATCHDOG" 2>/dev/null || true
 else
   echo "llama-bench not found; skipping llama.cpp columns" >&2
   rm -f "$LLAMA_JSON"
@@ -68,7 +75,19 @@ python3 - "$FLARE_JSON" "$LLAMA_JSON" "$TABLE" <<'PY'
 import json, os, statistics, sys
 flare_path, llama_path, table_path = sys.argv[1:4]
 flare = json.load(open(flare_path))
-llama = json.load(open(llama_path)) if os.path.exists(llama_path) else []
+llama = []
+if os.path.exists(llama_path):
+    # A timed-out run leaves a truncated array: keep the complete records.
+    raw, dec = open(llama_path).read(), json.JSONDecoder()
+    i = raw.find("{")
+    while i >= 0:
+        try:
+            rec, end = dec.raw_decode(raw, i)
+        except json.JSONDecodeError:
+            break
+        llama.append(rec)
+        i = raw.find("{", end)
+    json.dump(llama, open(llama_path, "w"), indent=2)
 
 def llama_row(model, test):
     for r in llama:
@@ -105,6 +124,10 @@ for r in flare["results"]:
 lines.append("")
 lines.append("Ratio uses the median of each engine's samples. Output head per model: " +
              ", ".join(sorted({f"{r['model']}: {r['output_head']}" for r in flare["results"]})) + ".")
+cond = flare.get("conditions") or {}
+if cond.get("provisional"):
+    lines += ["", f"> **Provisional:** {cond.get('caveat')} Load average {cond.get('load_avg_start')} -> "
+              f"{cond.get('load_avg_end')}, CPU idle {cond.get('cpu_idle_pct_start')}% -> {cond.get('cpu_idle_pct_end')}%."]
 open(table_path, "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 PY

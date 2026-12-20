@@ -1,0 +1,429 @@
+{
+  "schema": 1,
+  "tool": "flare-browser-bench",
+  "date": "2026-12-20",
+  "commit": "deac923",
+  "dirty": true,
+  "hardware": {
+    "cpu": "Apple M1 Max",
+    "logicalCpus": 10,
+    "memoryGiB": 64,
+    "os": "darwin",
+    "osVersion": "27.0.0",
+    "arch": "x64"
+  },
+  "node": "v24.8.0",
+  "options": {
+    "promptLengths": [
+      128,
+      512,
+      2048
+    ],
+    "genTokens": 64,
+    "backends": [
+      "cpu",
+      "webgpu"
+    ],
+    "reps": 2,
+    "warmup": 1
+  },
+  "browser": "Chromium 145.0.7632.6",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+  "hardwareConcurrency": 10,
+  "crossOriginIsolated": false,
+  "webgpu": {
+    "available": true,
+    "adapter": {
+      "vendor": "apple",
+      "architecture": "metal-3",
+      "device": "",
+      "description": "",
+      "isFallbackAdapter": false
+    },
+    "features": [
+      "bgra8unorm-storage",
+      "chromium-experimental-subgroup-matrix",
+      "clip-distances",
+      "core-features-and-limits",
+      "depth-clip-control",
+      "depth32float-stencil8",
+      "dual-source-blending",
+      "float32-blendable",
+      "float32-filterable",
+      "indirect-first-instance",
+      "primitive-index",
+      "rg11b10ufloat-renderable",
+      "shader-f16",
+      "subgroups",
+      "texture-component-swizzle",
+      "texture-compression-astc",
+      "texture-compression-astc-sliced-3d",
+      "texture-compression-bc",
+      "texture-compression-bc-sliced-3d",
+      "texture-compression-etc2",
+      "texture-formats-tier1",
+      "texture-formats-tier2",
+      "timestamp-query"
+    ],
+    "limits": {
+      "maxBufferSize": 4294967296,
+      "maxStorageBufferBindingSize": 4294967292,
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxComputeInvocationsPerWorkgroup": 1024,
+      "maxComputeWorkgroupsPerDimension": 65535
+    }
+  },
+  "results": [
+    {
+      "model": "smollm2-135m-q8_0",
+      "file": "smollm2-135m-instruct-q8_0.gguf",
+      "tokenizerSha256": "7694a148e2a0f12b26c883925d37403a89bd975b902021047fc9757d9d238e60",
+      "backend": "cpu",
+      "contextLength": 2144,
+      "firstLoad": {
+        "contextLength": 2144,
+        "loadMs": 2189.899999976158,
+        "source": "network"
+      },
+      "cachedLoad": {
+        "contextLength": 2144,
+        "loadMs": 911.7000000476837,
+        "source": "cache"
+      },
+      "deviceInfo": {
+        "webgpu": true,
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36"
+      },
+      "tests": [
+        {
+          "test": "pp128+tg64",
+          "promptTokens": 128,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 4466.399999976158,
+              "prefillMs": 4465.899999976158,
+              "prefillTokens": 128,
+              "prefillTokensPerSecond": 28.66163595259261,
+              "decodeMs": 5415.899999976158,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 11.632415665037637,
+              "totalMs": 9882.399999976158,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 4509.200000047684,
+              "prefillMs": 4508.800000071526,
+              "prefillTokens": 128,
+              "prefillTokensPerSecond": 28.38892831750565,
+              "decodeMs": 5611.799999952316,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 11.226344488494835,
+              "totalMs": 10121.300000071526,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 4466.399999976158,
+            "p90": 4509.200000047684
+          },
+          "prefillTokS": {
+            "median": 28.38892831750565,
+            "p90": 28.38892831750565
+          },
+          "decodeTokS": {
+            "median": 11.226344488494835,
+            "p90": 11.226344488494835
+          },
+          "itlMs": {
+            "median": 86.20000004768372,
+            "p90": 97.79999995231628
+          },
+          "shortRuns": 0
+        },
+        {
+          "test": "pp512+tg64",
+          "promptTokens": 512,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 26665.899999976158,
+              "prefillMs": 26665.5,
+              "prefillTokens": 512,
+              "prefillTokensPerSecond": 19.200840036751607,
+              "decodeMs": 7526.200000047684,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 8.370758151470975,
+              "totalMs": 34192.300000071526,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 26579.600000023842,
+              "prefillMs": 26579,
+              "prefillTokens": 512,
+              "prefillTokensPerSecond": 19.263328191429324,
+              "decodeMs": 7478.5,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 8.424149227786321,
+              "totalMs": 34058.39999997616,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 26579.600000023842,
+            "p90": 26665.899999976158
+          },
+          "prefillTokS": {
+            "median": 19.200840036751607,
+            "p90": 19.200840036751607
+          },
+          "decodeTokS": {
+            "median": 8.370758151470975,
+            "p90": 8.370758151470975
+          },
+          "itlMs": {
+            "median": 117.39999997615814,
+            "p90": 129
+          },
+          "shortRuns": 0
+        },
+        {
+          "test": "pp2048+tg64",
+          "promptTokens": 2048,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 223330.19999992847,
+              "prefillMs": 223329.69999992847,
+              "prefillTokens": 2048,
+              "prefillTokensPerSecond": 9.170298442171623,
+              "decodeMs": 14773.100000023842,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 4.264507787796625,
+              "totalMs": 238103.39999997616,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 182887.20000004768,
+              "prefillMs": 182886.80000007153,
+              "prefillTokens": 2048,
+              "prefillTokensPerSecond": 11.198183794561439,
+              "decodeMs": 10583.5,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 5.952662162800586,
+              "totalMs": 193470.80000007153,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 182887.20000004768,
+            "p90": 223330.19999992847
+          },
+          "prefillTokS": {
+            "median": 9.170298442171623,
+            "p90": 9.170298442171623
+          },
+          "decodeTokS": {
+            "median": 4.264507787796625,
+            "p90": 4.264507787796625
+          },
+          "itlMs": {
+            "median": 216.10000002384186,
+            "p90": 241.79999995231628
+          },
+          "shortRuns": 0
+        }
+      ]
+    },
+    {
+      "model": "smollm2-135m-q8_0",
+      "file": "smollm2-135m-instruct-q8_0.gguf",
+      "tokenizerSha256": "7694a148e2a0f12b26c883925d37403a89bd975b902021047fc9757d9d238e60",
+      "backend": "webgpu",
+      "contextLength": 2144,
+      "firstLoad": {
+        "contextLength": 2144,
+        "loadMs": 813.8000000715256,
+        "source": "cache"
+      },
+      "cachedLoad": {
+        "contextLength": 2144,
+        "loadMs": 859.1999999284744,
+        "source": "cache"
+      },
+      "deviceInfo": {
+        "webgpu": true,
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36"
+      },
+      "tests": [
+        {
+          "test": "pp128+tg64",
+          "promptTokens": 128,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 3861.7999999523163,
+              "prefillMs": 3861.5,
+              "prefillTokens": 128,
+              "prefillTokensPerSecond": 33.14774051534378,
+              "decodeMs": 3896.100000023842,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 16.17001616991722,
+              "totalMs": 7758.100000023842,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 3727.4000000953674,
+              "prefillMs": 3726.8000000715256,
+              "prefillTokens": 128,
+              "prefillTokensPerSecond": 34.34581946912724,
+              "decodeMs": 4055.5,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 15.534459376155837,
+              "totalMs": 7783.200000047684,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 3727.4000000953674,
+            "p90": 3861.7999999523163
+          },
+          "prefillTokS": {
+            "median": 33.14774051534378,
+            "p90": 33.14774051534378
+          },
+          "decodeTokS": {
+            "median": 15.534459376155837,
+            "p90": 15.534459376155837
+          },
+          "itlMs": {
+            "median": 63.700000047683716,
+            "p90": 74.20000004768372
+          },
+          "shortRuns": 0
+        },
+        {
+          "test": "pp512+tg64",
+          "promptTokens": 512,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 20057.100000023842,
+              "prefillMs": 20056.700000047684,
+              "prefillTokens": 512,
+              "prefillTokensPerSecond": 25.527629171238676,
+              "decodeMs": 8590.799999952316,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 7.333426456249672,
+              "totalMs": 28648.200000047684,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 20913.399999976158,
+              "prefillMs": 20912.800000071526,
+              "prefillTokens": 512,
+              "prefillTokensPerSecond": 24.482613518909417,
+              "decodeMs": 8583.5,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 7.339663307508592,
+              "totalMs": 29497.399999976158,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 20057.100000023842,
+            "p90": 20913.399999976158
+          },
+          "prefillTokS": {
+            "median": 24.482613518909417,
+            "p90": 24.482613518909417
+          },
+          "decodeTokS": {
+            "median": 7.333426456249672,
+            "p90": 7.333426456249672
+          },
+          "itlMs": {
+            "median": 137.5,
+            "p90": 153.30000007152557
+          },
+          "shortRuns": 0
+        },
+        {
+          "test": "pp2048+tg64",
+          "promptTokens": 2048,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 139345.69999992847,
+              "prefillMs": 139345.29999995232,
+              "prefillTokens": 2048,
+              "prefillTokensPerSecond": 14.69730231303604,
+              "decodeMs": 23251.600000023842,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 2.7094909597591306,
+              "totalMs": 162597.69999992847,
+              "loadMs": 0,
+              "stopReason": "length"
+            },
+            {
+              "ttftMs": 155110.79999995232,
+              "prefillMs": 155110.39999997616,
+              "prefillTokens": 2048,
+              "prefillTokensPerSecond": 13.203498927217742,
+              "decodeMs": 23315.800000071526,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 2.702030382822238,
+              "totalMs": 178426.79999995232,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 139345.69999992847,
+            "p90": 155110.79999995232
+          },
+          "prefillTokS": {
+            "median": 13.203498927217742,
+            "p90": 13.203498927217742
+          },
+          "decodeTokS": {
+            "median": 2.702030382822238,
+            "p90": 2.702030382822238
+          },
+          "itlMs": {
+            "median": 368,
+            "p90": 384.6999999284744
+          },
+          "shortRuns": 0
+        }
+      ]
+    }
+  ],
+  "conditions": {
+    "loadAvgStart": [
+      587.826171875,
+      602.3115234375,
+      581.1845703125
+    ],
+    "loadAvgEnd": [
+      16.587890625,
+      119.4345703125,
+      321.07421875
+    ],
+    "cpuIdlePctStart": 23.81,
+    "cpuIdlePctEnd": 58.31,
+    "provisional": true,
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for A/B ratios; do not use as a baseline.",
+    "note": "provisional: busy machine"
+  }
+}

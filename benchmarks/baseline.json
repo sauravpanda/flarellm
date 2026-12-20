@@ -5,5 +5,16 @@
     "decode_16": 35.0,
     "sustained_512": 25.0,
     "prefill_peak": 120.0
+  },
+  "_provisional": {
+    "status": "provisional, NOT a gate",
+    "why": "Recorded on a saturated Apple M1 Max (1-minute load average between 13 and 590 across the runs, CPU only 24-61% idle) while other workloads ran; absolute numbers are depressed and noisy.",
+    "native": "benchmarks/native/2026-12-19-apple-m1-max.json",
+    "native_vs_llamacpp": "benchmarks/native/2026-12-19-apple-m1-max.md",
+    "browser": [
+      "benchmarks/browser/2026-12-19-apple-m1-max.json",
+      "benchmarks/browser/2026-12-19-apple-m1-max-qwen3.json"
+    ],
+    "regression_ab": "benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json"
   }
 }

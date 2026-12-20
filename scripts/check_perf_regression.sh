@@ -82,7 +82,7 @@ if [ "$RUN_NATIVE" = 1 ]; then
     "${MODEL_ARGS[@]}" -p 512 -n 128 -r "${REPS:-5}" -o "$OUT" >&2
   cat "$OUT"
   if python3 scripts/compare_bench_baseline.py native "$OUT" "$BASELINE" >&2; then
-    echo "PASS: native throughput within tolerance of baseline." >&2
+    echo "PASS: no gating native regression (see the table above)." >&2
   else
     echo "FAIL: native throughput regression against $BASELINE." >&2
     STATUS=1
@@ -98,7 +98,7 @@ if [ "$RUN_BROWSER" = 1 ]; then
     exit 1
   fi
   if python3 scripts/compare_bench_baseline.py browser "$BROWSER_JSON" "$BASELINE" >&2; then
-    echo "PASS: browser throughput within tolerance of baseline." >&2
+    echo "PASS: no gating browser regression (see the table above)." >&2
   else
     echo "FAIL: browser throughput regression against $BASELINE." >&2
     STATUS=1
