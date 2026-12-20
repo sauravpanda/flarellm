@@ -257,3 +257,35 @@ The same CI runner includes the independent Qwen3 GQA/QK-normalization fixture
 and original-tokenizer subset. GPU jobs verify its explicit CPU fallback.
 See [Qwen3 reproduction](../../../QWEN3.md) for opt-in full-model, original
 tokenizer, normal/chunked loading and repeated SDK chat checks.
+
+## Browser benchmark (`run.mjs --bench`)
+
+Throughput of the installed SDK in Playwright Chromium, on the CPU (WASM) and
+WebGPU backends. Build and install the consumer as above, place the models
+locally, then:
+
+```sh
+node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
+node flare-web/tests/browser/run.mjs /tmp/flare-consumer --bench
+```
+
+Defaults: SmolLM2-135M Q8_0 (`models/smollm2-135m-instruct-q8_0.gguf` with its
+Hugging Face `tokenizer.json` at `models/smollm2-135m-tokenizer.json`; the SDK
+requires the original tokenizer for byte-level BPE GGUFs) and
+Qwen3-0.6B Q8_0 (`models/Qwen3-0.6B-Q8_0.gguf` with
+`models/qwen3-0.6b-tokenizer.json`), prompts of 128/512/2048 tokens, 64
+generated tokens, 3 measured runs after one warmup, both backends. Override
+with `BENCH_MODELS`, `BENCH_PROMPTS`, `BENCH_GEN`, `BENCH_BACKENDS`,
+`BENCH_REPS`, `BENCH_WARMUP`, `BENCH_OUT` (see `bench-driver.mjs`). Use
+`BENCH_HEADED=1` if headless Chromium exposes no WebGPU adapter.
+
+Each model is first downloaded into the SDK's persistent (OPFS) cache, then
+reloaded from it by a fresh worker; that cached load is the one reported.
+Prompts are deterministic word salad trimmed with `countTokens` to the target
+length (BOS included). Generation is greedy. Reported per test: TTFT, prefill
+tok/s and decode tok/s from the SDK's `GenerationTimings`, and inter-token
+latency measured from `onToken` arrivals on the page (worker→page messaging
+included), each as median and p90 (slow tail). The adapter's vendor,
+architecture, features and key limits are recorded. Output goes to
+`benchmarks/browser/<date>-<host>.json`; compare it with
+`./scripts/check_perf_regression.sh --browser`.

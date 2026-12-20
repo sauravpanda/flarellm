@@ -8,6 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
 const here = dirname(fileURLToPath(import.meta.url));
+// Throughput benchmark mode (see bench-driver.mjs); skips the CI checks below.
+if (process.argv.includes('--bench')) {
+  const { runBench } = await import('./bench-driver.mjs');
+  process.exit(await runBench(process.argv.slice(2)));
+}
 const consumer = resolve(process.argv[2] || '/tmp/flare-consumer');
 const output = resolve(process.env.BROWSER_ARTIFACTS || 'browser-artifacts');
 const systemGpu = process.argv.includes('--gpu-system');
