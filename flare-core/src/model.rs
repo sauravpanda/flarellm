@@ -9175,10 +9175,9 @@ pub fn dequant_q8_0_row_into(bytes: &[u8], out: &mut [f32]) {
         out.len(),
         "Q8_0 row length mismatch"
     );
-    for (block, values) in bytes
-        .chunks_exact(Q8_0_BLOCK_BYTES)
-        .zip(out.chunks_exact_mut(Q8_0_BLOCK_SIZE))
-    {
+    let (blocks, _) = bytes.as_chunks::<Q8_0_BLOCK_BYTES>();
+    let (outputs, _) = out.as_chunks_mut::<Q8_0_BLOCK_SIZE>();
+    for (block, values) in blocks.iter().zip(outputs) {
         let scale = f16_to_f32_inline(u16::from_le_bytes([block[0], block[1]]));
         for (value, &q) in values.iter_mut().zip(&block[2..]) {
             *value = q as i8 as f32 * scale;
@@ -9269,7 +9268,7 @@ pub fn matvec_q8_0_dequant_into(
 #[inline(always)]
 fn dot4_q8_0_dequant_seq(rows: [&[u8]; 4], vec: &[f32]) -> [f32; 4] {
     let mut sums = [0.0f32; 4];
-    for (block, x) in vec.chunks_exact(Q8_0_BLOCK_SIZE).enumerate() {
+    for (block, x) in vec.as_chunks::<Q8_0_BLOCK_SIZE>().0.iter().enumerate() {
         let offset = block * Q8_0_BLOCK_BYTES;
         let mut scales = [0.0f32; 4];
         let mut quants: [&[u8]; 4] = [&[]; 4];
@@ -13253,7 +13252,9 @@ mod tests {
             bytes.extend((0..32).map(|_| next() as u8));
         }
         let mut f32s = vec![0.0; rows * cols];
-        for (row, out) in bytes.chunks_exact(34).zip(f32s.chunks_exact_mut(32)) {
+        let (blocks, _) = bytes.as_chunks::<34>();
+        let (outputs, _) = f32s.as_chunks_mut::<32>();
+        for (row, out) in blocks.iter().zip(outputs) {
             let scale = f16_to_f32_inline(u16::from_le_bytes([row[0], row[1]]));
             for (o, &q) in out.iter_mut().zip(&row[2..]) {
                 *o = (q as i8) as f32 * scale;
