@@ -7,7 +7,7 @@ use flare_core::tensor::Tensor;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-use crate::buffers::{self, BufferPool};
+use crate::buffers::{self, BufferPool, UniformArena};
 use crate::kv_cache::GpuKvCache;
 use crate::pipeline::{try_create_wgpu_cache, CachedPipeline, PipelineCache};
 
@@ -229,6 +229,8 @@ pub struct WebGpuBackend {
     /// Pre-allocated intermediate buffers for `forward_single_token_gpu`.
     /// Allocated once when `upload_weights_to_gpu` is called.
     gpu_forward_buffers: Mutex<Option<GpuForwardBuffers>>,
+    /// Per-dispatch uniform params for the single-submit forward pass.
+    uniform_arena: Mutex<UniformArena>,
     /// Whether the GPU adapter supports the `subgroups` feature for
     /// warp-level SIMT reductions (subgroupAdd, subgroupMax, etc.).
     has_subgroups: bool,
@@ -283,14 +285,19 @@ impl WebGpuBackend {
         // SHADER_F16: native half-precision in WGSL (Chrome 120+, Vulkan, Metal).
         // Enables f16 KV cache and f16 norm weight shaders for reduced memory
         // bandwidth on memory-bound operations (attention, RMSNorm).
-        if adapter_features.contains(wgpu::Features::SHADER_F16) {
+        // Native wgpu 24 (Naga) rejects `enable f16;`, so every f16 shader
+        // would fail validation and abort GPU decode; request it only in
+        // browsers, where the browser's own WGSL compiler handles it.
+        if cfg!(target_arch = "wasm32") && adapter_features.contains(wgpu::Features::SHADER_F16) {
             extra_features |= wgpu::Features::SHADER_F16;
             log::info!("flare-gpu: shader-f16 extension available, enabling f16 KV cache path");
         }
 
         // Enable subgroup operations for warp-level reductions in attention
         // and matmul shaders.  Available on Vulkan, Metal, and Chrome 144+.
-        let has_subgroups = adapter_features.contains(wgpu::Features::SUBGROUP);
+        // Native Naga rejects `enable subgroups;` too; browsers only.
+        let has_subgroups =
+            cfg!(target_arch = "wasm32") && adapter_features.contains(wgpu::Features::SUBGROUP);
         if has_subgroups {
             extra_features |= wgpu::Features::SUBGROUP;
             log::info!("flare-gpu: subgroup operations enabled");
@@ -318,6 +325,9 @@ impl WebGpuBackend {
             None => PipelineCache::new(),
         };
 
+        let uniform_arena = Mutex::new(UniformArena::new(
+            device.limits().min_uniform_buffer_offset_alignment,
+        ));
         Ok(Self {
             device,
             queue,
@@ -326,6 +336,7 @@ impl WebGpuBackend {
             gpu_kv_cache: Mutex::new(None),
             gpu_weights: Mutex::new(None),
             gpu_forward_buffers: Mutex::new(None),
+            uniform_arena,
             has_subgroups,
         })
     }
@@ -2583,7 +2594,7 @@ impl WebGpuBackend {
         let data = if raw.data.len() % 4 == 0 {
             std::borrow::Cow::Borrowed(&raw.data[..])
         } else {
-            let mut padded = raw.data.clone();
+            let mut padded = raw.data.to_vec();
             padded.resize((padded.len() + 3) & !3, 0);
             std::borrow::Cow::Owned(padded)
         };
@@ -3275,6 +3286,7 @@ impl WebGpuBackend {
     fn dispatch_dequant_matvec(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         weight: &GpuWeightBuffer,
         input_buf: &wgpu::Buffer,
         output_buf: &wgpu::Buffer,
@@ -3286,9 +3298,7 @@ impl WebGpuBackend {
         let batch = 1u32;
 
         let params: [u32; 3] = [num_rows as u32, blocks_per_row as u32, batch];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::standard_layout();
         self.cache.with_pipeline(
@@ -3316,7 +3326,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3326,14 +3336,13 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(num_rows as u32, batch, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch an rmsnorm on an existing compute pass.
     fn dispatch_rmsnorm(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         input_buf: &wgpu::Buffer,
         weight_buf: &wgpu::Buffer,
         output_buf: &wgpu::Buffer,
@@ -3342,9 +3351,7 @@ impl WebGpuBackend {
         eps: f32,
     ) {
         let params: [u32; 3] = [dim as u32, batch as u32, eps.to_bits()];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::standard_layout();
         self.cache.with_pipeline(
@@ -3372,7 +3379,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3382,8 +3389,6 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(batch as u32, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch RMSNorm with f16 norm weights on an existing compute pass.
@@ -3397,6 +3402,7 @@ impl WebGpuBackend {
     fn dispatch_rmsnorm_f16(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         input_buf: &wgpu::Buffer,
         weight_buf: &wgpu::Buffer,
         output_buf: &wgpu::Buffer,
@@ -3405,9 +3411,7 @@ impl WebGpuBackend {
         eps: f32,
     ) {
         let params: [u32; 3] = [dim as u32, batch as u32, eps.to_bits()];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::standard_layout();
         self.cache.with_pipeline(
@@ -3435,7 +3439,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3445,14 +3449,13 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(batch as u32, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch a rope transform on an existing compute pass.
     fn dispatch_rope(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         input_buf: &wgpu::Buffer,
         output_buf: &wgpu::Buffer,
         num_heads: usize,
@@ -3467,9 +3470,7 @@ impl WebGpuBackend {
             pos as u32,
             theta.to_bits(),
         ];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::single_input_layout();
         self.cache.with_pipeline(
@@ -3493,7 +3494,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3506,14 +3507,13 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(dispatch_x, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch attention for a single head on an existing compute pass.
     fn dispatch_attention_head(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         q_buf: &wgpu::Buffer,
         q_offset_bytes: u64,
         k_cache_buf: &wgpu::Buffer,
@@ -3533,11 +3533,7 @@ impl WebGpuBackend {
             num_kv_heads as u32,
             kv_head_idx as u32,
         ];
-        let params_buf = self.pool.get_uniform(
-            &self.device,
-            &self.queue,
-            bytemuck::cast_slice(&params_data),
-        );
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params_data));
 
         let q_head_size = (head_dim * 4) as u64;
         let out_head_size = (head_dim * 4) as u64;
@@ -3581,7 +3577,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3591,8 +3587,6 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(1, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch f32-to-f16 conversion on an existing compute pass.
@@ -3603,15 +3597,14 @@ impl WebGpuBackend {
     fn dispatch_f32_to_f16(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         src_buf: &wgpu::Buffer,
         dst_buf: &wgpu::Buffer,
         count: usize,
         dst_elem_offset: usize,
     ) {
         let params: [u32; 2] = [count as u32, dst_elem_offset as u32];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::single_input_layout();
         self.cache.with_pipeline(
@@ -3635,7 +3628,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3646,8 +3639,6 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(workgroups, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch attention with f16 KV cache on an existing compute pass.
@@ -3661,6 +3652,7 @@ impl WebGpuBackend {
     fn dispatch_attention_head_f16(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         q_buf: &wgpu::Buffer,
         q_offset_bytes: u64,
         k_cache_buf: &wgpu::Buffer,
@@ -3680,11 +3672,7 @@ impl WebGpuBackend {
             num_kv_heads as u32,
             kv_head_idx as u32,
         ];
-        let params_buf = self.pool.get_uniform(
-            &self.device,
-            &self.queue,
-            bytemuck::cast_slice(&params_data),
-        );
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params_data));
 
         let q_head_size = (head_dim * 4) as u64; // f32
         let out_head_size = (head_dim * 4) as u64; // f32
@@ -3727,7 +3715,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3737,23 +3725,20 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(1, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch a silu_mul on an existing compute pass.
     fn dispatch_silu_mul(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         gate_buf: &wgpu::Buffer,
         up_buf: &wgpu::Buffer,
         output_buf: &wgpu::Buffer,
         size: usize,
     ) {
         let params: [u32; 1] = [size as u32];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::standard_layout();
         self.cache.with_pipeline(
@@ -3781,7 +3766,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3792,8 +3777,6 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(dispatch_x, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch fused SiLU-Mul + Q8_0 dequant matvec on an existing compute pass.
@@ -3805,6 +3788,7 @@ impl WebGpuBackend {
     fn dispatch_fused_silu_mul_dequant_matvec_q8_0(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         gate_buf: &wgpu::Buffer,
         up_buf: &wgpu::Buffer,
         weight: &GpuWeightBuffer,
@@ -3814,9 +3798,7 @@ impl WebGpuBackend {
         let blocks_per_row = weight.blocks_per_row;
 
         let params: [u32; 2] = [num_rows as u32, blocks_per_row as u32];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::fused_3in_layout();
         self.cache.with_pipeline(
@@ -3848,7 +3830,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3858,22 +3840,19 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(num_rows as u32, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// Dispatch add_residual on an existing compute pass.
     fn dispatch_add_residual(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
         residual_buf: &wgpu::Buffer,
         x_buf: &wgpu::Buffer,
         size: usize,
     ) {
         let params: [u32; 1] = [size as u32];
-        let params_buf =
-            self.pool
-                .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::single_input_layout();
         self.cache.with_pipeline(
@@ -3897,7 +3876,7 @@ impl WebGpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: params_buf.as_entire_binding(),
+                            resource: arena.binding(params_slot),
                         },
                     ],
                 });
@@ -3908,8 +3887,6 @@ impl WebGpuBackend {
                 pass.dispatch_workgroups(dispatch_x, 1, 1);
             },
         );
-
-        self.pool.return_uniform(params_buf);
     }
 
     /// GPU-resident single-token forward pass.
@@ -4139,6 +4116,14 @@ impl WebGpuBackend {
             .as_ref()
             .expect("forward_single_token_gpu called without forward buffers");
 
+        // Every dispatch below is recorded into ONE submit, so each needs its
+        // own uniform storage until that submit (see `UniformArena`).
+        let mut arena = self
+            .uniform_arena
+            .lock()
+            .expect("uniform_arena mutex poisoned");
+        arena.reset();
+
         let kv_dim = num_kv_heads * head_dim;
         let heads_per_kv = num_heads / num_kv_heads;
 
@@ -4184,6 +4169,7 @@ impl WebGpuBackend {
                 // 1. RMSNorm(x) -> normed
                 self.dispatch_rmsnorm(
                     &mut pass,
+                    &mut arena,
                     x_buf,
                     &layer.attn_norm,
                     normed_buf,
@@ -4193,16 +4179,17 @@ impl WebGpuBackend {
                 );
 
                 // 2. Q/K/V projections
-                self.dispatch_dequant_matvec(&mut pass, &layer.wq, normed_buf, q_buf);
-                self.dispatch_dequant_matvec(&mut pass, &layer.wk, normed_buf, k_buf);
-                self.dispatch_dequant_matvec(&mut pass, &layer.wv, normed_buf, v_buf);
+                self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wq, normed_buf, q_buf);
+                self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wk, normed_buf, k_buf);
+                self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wv, normed_buf, v_buf);
 
                 // 3. RoPE
                 self.dispatch_rope(
-                    &mut pass, q_buf, q_rope_buf, num_heads, head_dim, pos, rope_theta,
+                    &mut pass, &mut arena, q_buf, q_rope_buf, num_heads, head_dim, pos, rope_theta,
                 );
                 self.dispatch_rope(
                     &mut pass,
+                    &mut arena,
                     k_buf,
                     k_rope_buf,
                     num_kv_heads,
@@ -4223,6 +4210,7 @@ impl WebGpuBackend {
                 });
                 self.dispatch_f32_to_f16(
                     &mut pass,
+                    &mut arena,
                     k_rope_buf,
                     kv.key_buf(layer_idx),
                     kv_dim,
@@ -4230,6 +4218,7 @@ impl WebGpuBackend {
                 );
                 self.dispatch_f32_to_f16(
                     &mut pass,
+                    &mut arena,
                     v_buf,
                     kv.val_buf(layer_idx),
                     kv_dim,
@@ -4268,6 +4257,7 @@ impl WebGpuBackend {
                         let kv_head = h / heads_per_kv;
                         self.dispatch_attention_head_f16(
                             &mut pass,
+                            &mut arena,
                             q_rope_buf,
                             (h * head_dim * 4) as u64,
                             kv.key_buf(layer_idx),
@@ -4286,6 +4276,7 @@ impl WebGpuBackend {
                         let kv_head = h / heads_per_kv;
                         self.dispatch_attention_head(
                             &mut pass,
+                            &mut arena,
                             q_rope_buf,
                             (h * head_dim * 4) as u64,
                             kv.key_buf(layer_idx),
@@ -4301,12 +4292,19 @@ impl WebGpuBackend {
                 }
 
                 // 6. Output projection: wo @ attn_out -> attn_proj
-                self.dispatch_dequant_matvec(&mut pass, &layer.wo, attn_out_buf, attn_proj_buf);
+                self.dispatch_dequant_matvec(
+                    &mut pass,
+                    &mut arena,
+                    &layer.wo,
+                    attn_out_buf,
+                    attn_proj_buf,
+                );
 
                 // 7. Optional post-attention RMSNorm (Gemma 2) + residual
                 if let Some(ref post_norm_buf) = layer.post_attn_norm {
                     self.dispatch_rmsnorm(
                         &mut pass,
+                        &mut arena,
                         attn_proj_buf,
                         post_norm_buf,
                         ffn_normed_buf,
@@ -4314,9 +4312,9 @@ impl WebGpuBackend {
                         1,
                         rms_norm_eps,
                     );
-                    self.dispatch_add_residual(&mut pass, ffn_normed_buf, x_buf, dim);
+                    self.dispatch_add_residual(&mut pass, &mut arena, ffn_normed_buf, x_buf, dim);
                 } else {
-                    self.dispatch_add_residual(&mut pass, attn_proj_buf, x_buf, dim);
+                    self.dispatch_add_residual(&mut pass, &mut arena, attn_proj_buf, x_buf, dim);
                 }
             }
 
@@ -4330,6 +4328,7 @@ impl WebGpuBackend {
                 // 9. RMSNorm(x) -> ffn_normed
                 self.dispatch_rmsnorm(
                     &mut pass,
+                    &mut arena,
                     x_buf,
                     &layer.ffn_norm,
                     ffn_normed_buf,
@@ -4339,28 +4338,55 @@ impl WebGpuBackend {
                 );
 
                 // 10. Gate and up projections
-                self.dispatch_dequant_matvec(&mut pass, &layer.w_gate, ffn_normed_buf, gate_buf);
-                self.dispatch_dequant_matvec(&mut pass, &layer.w_up, ffn_normed_buf, up_buf);
+                self.dispatch_dequant_matvec(
+                    &mut pass,
+                    &mut arena,
+                    &layer.w_gate,
+                    ffn_normed_buf,
+                    gate_buf,
+                );
+                self.dispatch_dequant_matvec(
+                    &mut pass,
+                    &mut arena,
+                    &layer.w_up,
+                    ffn_normed_buf,
+                    up_buf,
+                );
 
                 // 11-12. SiLU(gate) * up → down projection.
                 // Use fused kernel for Q8_0 weights (saves 1 dispatch per layer).
                 if layer.w_down.format == WeightFormat::Q8_0 {
                     self.dispatch_fused_silu_mul_dequant_matvec_q8_0(
                         &mut pass,
+                        &mut arena,
                         gate_buf,
                         up_buf,
                         &layer.w_down,
                         ffn_out_buf,
                     );
                 } else {
-                    self.dispatch_silu_mul(&mut pass, gate_buf, up_buf, silu_buf, intermediate_dim);
-                    self.dispatch_dequant_matvec(&mut pass, &layer.w_down, silu_buf, ffn_out_buf);
+                    self.dispatch_silu_mul(
+                        &mut pass,
+                        &mut arena,
+                        gate_buf,
+                        up_buf,
+                        silu_buf,
+                        intermediate_dim,
+                    );
+                    self.dispatch_dequant_matvec(
+                        &mut pass,
+                        &mut arena,
+                        &layer.w_down,
+                        silu_buf,
+                        ffn_out_buf,
+                    );
                 }
 
                 // 13-14. Optional post-FFN RMSNorm + residual
                 if let Some(ref post_norm_buf) = layer.post_ffn_norm {
                     self.dispatch_rmsnorm(
                         &mut pass,
+                        &mut arena,
                         ffn_out_buf,
                         post_norm_buf,
                         normed_buf,
@@ -4368,9 +4394,9 @@ impl WebGpuBackend {
                         1,
                         rms_norm_eps,
                     );
-                    self.dispatch_add_residual(&mut pass, normed_buf, x_buf, dim);
+                    self.dispatch_add_residual(&mut pass, &mut arena, normed_buf, x_buf, dim);
                 } else {
-                    self.dispatch_add_residual(&mut pass, ffn_out_buf, x_buf, dim);
+                    self.dispatch_add_residual(&mut pass, &mut arena, ffn_out_buf, x_buf, dim);
                 }
             }
         }
@@ -4385,6 +4411,7 @@ impl WebGpuBackend {
             // 15. Final RMSNorm
             self.dispatch_rmsnorm(
                 &mut pass,
+                &mut arena,
                 x_buf,
                 &weights.output_norm,
                 final_normed_buf,
@@ -4397,9 +4424,7 @@ impl WebGpuBackend {
             for shard in &weights.output_weight_shards {
                 let shard_rows = shard.num_rows;
                 let params: [u32; 3] = [shard_rows as u32, dim as u32, 1u32];
-                let params_buf =
-                    self.pool
-                        .get_uniform(&self.device, &self.queue, bytemuck::cast_slice(&params));
+                let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
                 let logit_byte_offset = (shard.row_offset * 4) as u64;
                 let logit_byte_size = (shard_rows * 4) as u64;
@@ -4441,7 +4466,7 @@ impl WebGpuBackend {
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 3,
-                                        resource: params_buf.as_entire_binding(),
+                                        resource: arena.binding(params_slot),
                                     },
                                 ],
                             });
@@ -4451,8 +4476,6 @@ impl WebGpuBackend {
                         pass.dispatch_workgroups(shard_rows as u32, 1, 1);
                     },
                 );
-
-                self.pool.return_uniform(params_buf);
             }
         }
 
@@ -4464,7 +4487,9 @@ impl WebGpuBackend {
         let staging = self.pool.get_staging(&self.device, logits_size);
         encoder.copy_buffer_to_buffer(logits_buf, 0, &staging, 0, logits_size);
 
-        // Submit the ENTIRE forward pass as ONE command buffer.
+        // Upload all dispatch params, then submit the ENTIRE forward pass as
+        // ONE command buffer.
+        arena.upload(&self.queue);
         self.queue.submit(Some(encoder.finish()));
 
         (staging, logits_size)

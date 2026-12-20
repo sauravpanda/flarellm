@@ -48,11 +48,16 @@ jobs:
           chmod +x ./scripts/check_perf_regression.sh
           ./scripts/check_perf_regression.sh | tee bench_result.json
 
+      - name: Run flare-bench (pp512/tg128, informational on this runner)
+        run: ./scripts/check_perf_regression.sh --native > flare_bench_result.json
+
       - name: Upload benchmark JSON
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-${{ github.sha }}
-          path: bench_result.json
+          path: |
+            bench_result.json
+            flare_bench_result.json
           retention-days: 90
 
       - name: Append to history and open PR

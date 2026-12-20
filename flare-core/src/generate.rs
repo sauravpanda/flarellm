@@ -1478,4 +1478,32 @@ mod tests {
             "single-layer model should produce same output with self-spec enabled"
         );
     }
+
+    #[test]
+    fn decode_profile_counts_tokens_and_is_off_by_default() {
+        fn clock() -> f64 {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static T: AtomicU64 = AtomicU64::new(0);
+            T.fetch_add(1, Ordering::Relaxed) as f64
+        }
+        let mut model = tiny_model();
+        assert!(model.take_decode_profile().is_none());
+
+        model.enable_decode_profiling(clock);
+        let logits = model.forward(1, 0).data().to_vec();
+        let _ = model.forward_greedy(2, 1);
+        let p = model.take_decode_profile().expect("profiling enabled");
+        assert_eq!(p.tokens, 2);
+        assert!(p.total_ms > 0.0);
+        assert!(p.qkv_ms > 0.0 && p.down_ms > 0.0 && p.logits_ms > 0.0);
+        assert!(p.matvec_ms() + p.attention_ms + p.logits_ms <= p.total_ms);
+        // Taking the profile starts a fresh one.
+        assert_eq!(model.take_decode_profile().map(|p| p.tokens), Some(0));
+
+        // Profiling does not change results.
+        model.disable_decode_profiling();
+        assert!(model.take_decode_profile().is_none());
+        model.reset();
+        assert_eq!(model.forward(1, 0).data(), &logits[..]);
+    }
 }

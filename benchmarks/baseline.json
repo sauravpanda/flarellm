@@ -1,8 +1,20 @@
 {
-  "_comment": "Baseline performance numbers for the continuous benchmark CI workflow. Numbers are placeholders captured on the GitHub Actions macos-14 runner (not Apple Silicon on the free tier) and will need to be refreshed once we have a stable reading. The PR workflow treats mismatches as informational and does not fail CI. See .github/workflows/benchmark-pr.yml and .github/scripts/check_perf_regression.py.",
+  "_comment": "Performance baseline. STATUS: placeholder. The e2e_bench keys below (decode_16, sustained_512, prefill_peak) are the original placeholders read by .github/scripts/check_perf_regression.py, which is informational only. No clean flare-bench/browser baseline has been recorded yet: the only run so far was taken on a busy machine and lives under _provisional for reference, never as a gate. Record a clean one on an idle machine with ./scripts/record_baseline.sh (see BENCHMARKS.md), which fills _hardware, _recorded and per-model native/browser numbers and sets _baseline_status to clean.",
+  "_baseline_status": "placeholder",
   "smollm2-135m-q8_0": {
     "decode_16": 35.0,
     "sustained_512": 25.0,
     "prefill_peak": 120.0
+  },
+  "_provisional": {
+    "status": "provisional, NOT a gate",
+    "why": "Recorded on a saturated Apple M1 Max (1-minute load average between 13 and 590 across the runs, CPU only 24-61% idle) while other workloads ran; absolute numbers are depressed and noisy.",
+    "native": "benchmarks/native/2026-12-19-apple-m1-max.json",
+    "native_vs_llamacpp": "benchmarks/native/2026-12-19-apple-m1-max.md",
+    "browser": [
+      "benchmarks/browser/2026-12-19-apple-m1-max.json",
+      "benchmarks/browser/2026-12-19-apple-m1-max-qwen3.json"
+    ],
+    "regression_ab": "benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json"
   }
 }

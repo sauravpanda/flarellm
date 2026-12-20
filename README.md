@@ -64,8 +64,10 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
 2. `flare-gpu` ignored tests run every week in `GPU correctness (software Vulkan)`
    on Mesa llvmpipe. They compare individual kernels (dequant-matvec,
    attention, norms) with CPU, and check that GPU decode failures fall back to
-   CPU (`decode_errors.rs`). No native full-model GPU-vs-reference decode test
-   exists. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
+   CPU (`decode_errors.rs`). `resident_decode.rs` compares five steps of
+   native single-submit GPU decode (F16 weights, GQA, two layers) with CPU on
+   a synthetic model; no native GPU decode is compared with a real model or
+   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
    Metal runs record one known SiLU tolerance failure
    ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
 3. `CI / WASM build` installs the packed npm tarball into a consumer, then runs
@@ -124,6 +126,7 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
 | Native CPU | SmolLM2-135M Q8_0 | Apple M5 Pro, NEON, commit `1c2dd6c` (2026-04-14) | 224 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
 | Native CPU | Llama 3.2 1B Q8_0 | Apple M5 Pro, NEON (2026-04-14) | 38 tok/s decode (16–64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
 | Native CPU | SmolLM2-135M Q8_0 | ARM64 dev machine, Qwen3 branch (2026-10-02) | 57 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
+| WASM CPU (SDK) | SmolLM2-135M Q8_0 | Apple M1 Max, Chromium 145.0.7632.6, localhost | cached load 0.31 s, prefill ~270 tok/s (TTFT 0.72 s for 101 prompt tokens), 32–38 tok/s decode | [examples/text-assistant](examples/text-assistant/README.md#results) |
 | WASM CPU (SDK) | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6, macOS, localhost | load 1.3–1.4 s, TTFT 4.5–4.8 s, 3.1–3.2 tok/s decode | [QWEN3.md](QWEN3.md) / [VALIDATION.md](flare-web/tests/browser/VALIDATION.md) |
 
 These are single-host observations, not regression gates. The April native
@@ -168,6 +171,9 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - Ring-buffer KV cache with Q8 and KIVI-style 2-bit options.
 - Progressive inference with a partially loaded model (native core API).
 - Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md)).
+  Native hosts can also build it from GGUF metadata when the model declares
+  `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen). Unsupported tokenizer types fail at load.
+  The browser SDK still needs `tokenizerUrl` for these models.
 - Chat templates: Llama3, ChatML, Qwen3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Experimental bounded decisions](DECISIONS.md): scores 2–8 choices with one Qwen3 CPU prefill.
@@ -176,8 +182,10 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - **Apple Accelerate** (macOS), **ARM NEON** (incl. `sdot` Q8_0 and Qwen3 f32-activation paths), **x86 AVX2/FMA**: native CPU.
 - **WebGPU / wgpu**: GPU-resident decode. Prefill runs on CPU in every validated path.
 - **WebGPU subgroups**: subgroup attention/matmul shaders are selected when the
-  adapter reports `subgroups`. Not validated: the CI adapters lack the feature,
-  and wgpu 24 fails to parse native f16/subgroup shaders ([#386](../../issues/386)).
+  adapter reports `subgroups`. Browser only and not validated: the CI adapters
+  lack the feature. wgpu 24 cannot parse `enable f16`/`enable subgroups`
+  natively, so native GPU never requests either feature and uses the f32
+  shaders ([#386](../../issues/386)).
 - **WASM SIMD128**: browser CPU path. Multi-worker matmul via SharedArrayBuffer is opt-in (`wasm_threads`) and not tested in CI.
 
 ### Browser / WASM
@@ -199,8 +207,11 @@ Each item states its level of verification. See the [support matrix](#support-ma
   No WebTransport server ships, and the loader is not in the npm package.
 
 ### Native, server and edge
-- `flare-server`: OpenAI-compatible HTTP server. SSE tokens are buffered, not
-  incremental ([#519](../../issues/519)).
+- `flare-server`: OpenAI-compatible HTTP server, including `response_format`
+  JSON-schema output. `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens
+  are buffered, not incremental ([#519](../../issues/519)).
+- `flare-native`: in-process `NativeEngine` with a typed Rust API (see
+  [Embedding in a Rust app](#embedding-in-a-rust-app)) and a JSON C ABI used by FlareKit.
 - `flare-edge`: synchronous `EdgeEngine` (`from_gguf_bytes`,
   `chat_completion`, `chat_completion_stream`) with JSON handlers for edge
   runtimes. Its streaming call returns all chunks only after generation finishes.
@@ -336,7 +347,40 @@ cargo run --release -p flarellm-server --example e2e_bench -- --gpu         # GP
 cargo run --release -p flarellm-server --example e2e_bench -- --speculative # n-gram speculative A/B
 ```
 
-### Rust API
+### Embedding in a Rust app
+
+`flare_native::NativeEngine` (crate `flarellm-native`, in this workspace and not
+published) is the simplest way to run inference in-process, for example from a
+Tauri app. It takes typed requests, returns typed steps with usage and timing,
+and supports cancellation between tokens. **Preview scope:** CPU only, dense
+Qwen3 models up to 0.6B with Q8_0/F32 tensors, and a context of at most 512
+tokens. For other models, use the low-level API below.
+
+```rust
+use flare_native::{GenerationRequest, LoadOptions, NativeEngine, Step};
+
+let options = LoadOptions { context: 512, threads: std::num::NonZeroUsize::new(4) };
+let mut engine = NativeEngine::load("model.gguf", "tokenizer.json", options)?;
+
+engine.begin(GenerationRequest::prompt("Hello", 64))?;
+engine.prefill()?;
+loop {
+    match engine.next()? {
+        Step::Text { text, .. } => print!("{text}"),
+        Step::Done { text, reason, usage, .. } => {
+            println!("{text}\n{reason:?}: {} tokens", usage.generated_tokens);
+            break;
+        }
+    }
+}
+```
+
+`generate()` runs the whole loop with an `AtomicBool` cancel flag. Share an
+engine as `Arc<Mutex<NativeEngine>>`, because it handles one request at a time.
+A panic inside the model returns `EngineError::Panicked`, and the engine then
+refuses further calls. See the crate docs in [flare-native/src/lib.rs](flare-native/src/lib.rs).
+
+### Low-level Rust API
 
 ```rust
 use flare_core::generate::Generator;
@@ -361,6 +405,19 @@ let tokens = gen.generate(
     |token, _| { print!("{}", decode(token)); true },
 );
 ```
+
+### Examples
+
+- [`examples/text-assistant`](examples/text-assistant/README.md): a private
+  summarize/rewrite/extract app built on the worker SDK. It pins a model with a
+  checksum manifest, works offline after the first load and supports
+  Stop/Retry. It ships 24 held-out eval cases and recorded measurements. Its
+  results show that the app and SDK work, and that a 135M model is too weak
+  for reliable rewrites and action items.
+- [`flare-server/examples/json_extract.rs`](flare-server/examples/json_extract.rs):
+  schema-constrained JSON extraction ([JSON.md](JSON.md)).
+- [`examples/browser-chat`](examples/browser-chat/README.md): a minimal page
+  that checks WASM loading and WebGPU detection. It runs no inference.
 
 ### LoRA adapters (merge only)
 
@@ -389,7 +446,7 @@ flare-simd        WASM SIMD128 CPU fallback
 flare-web         Browser SDK + wasm-bindgen API (npm: @sauravpanda/flare)
 flare-server      Native server with OpenAI-compatible API
 flare-edge        Synchronous engine + JSON API for serverless/edge runtimes
-flare-native      C bridge used by the Apple FlareKit package
+flare-native      In-process NativeEngine: typed Rust API + JSON C ABI (used by FlareKit)
 apple/            FlareKit Swift package (iOS/macOS)
 ```
 
@@ -426,6 +483,11 @@ alone does not mean a feature is supported.
 - [x] LoRA **merge** (permanent, in place) ([#390](../../issues/390))
 - [x] OPFS model caching: the SDK's `ModelManager` and the low-level helpers ([#394](../../issues/394), [#523](../../issues/523))
 - [x] GGUF preflight inspection, memory estimate and resumable verified downloads ([#523](../../issues/523), #547)
+- [x] Cooperative cancel that keeps the model loaded, chunked prefill, `countTokens` and per-result timings (#551)
+- [x] Constrained JSON decoding with a JSON Schema subset in core, the SDK and the server ([#524](../../issues/524), #552)
+- [x] Typed public Rust API on `NativeEngine` (#550)
+- [x] GPT-2 byte-level BPE tokenizers built from GGUF metadata on native (#549)
+- [x] Private text-assistant example with task evaluations ([#531](../../issues/531), #548)
 
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))

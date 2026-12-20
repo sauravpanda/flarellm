@@ -1,0 +1,128 @@
+{
+  "backend": "cpu",
+  "commit": "deac923",
+  "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 34.6,
+    "cpu_idle_pct_start": 32.84,
+    "load_avg_end": [
+      437.67,
+      444.34,
+      421.26
+    ],
+    "load_avg_start": [
+      414.14,
+      387.52,
+      341.93
+    ],
+    "note": null,
+    "provisional": true
+  },
+  "date": "2026-12-19",
+  "decode_logits": "full",
+  "dirty": true,
+  "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+  },
+  "profiles": [],
+  "repetitions": 3,
+  "results": [
+    {
+      "mean_tok_s": 38.85900989302152,
+      "median_ms": 12313.516459,
+      "median_tok_s": 41.58032367965668,
+      "model": "smollm2-135m-instruct-q8_0.gguf",
+      "n_gen": 0,
+      "n_prompt": 512,
+      "output_head": "Q8_0 (tied token_embd)",
+      "p90_ms": 16775.304916,
+      "p90_tok_s": 30.521054762567275,
+      "runs_ms": [
+        16775.304916,
+        11511.916875,
+        12313.516459
+      ],
+      "stddev_tok_s": 7.36456734872785,
+      "test": "pp512",
+      "weight_type": "Q8_0"
+    },
+    {
+      "itl_ms": {
+        "p50": 62.81974999999999,
+        "p90": 113.581417,
+        "p99": 212.698958
+      },
+      "mean_tok_s": 13.805169000103596,
+      "median_ms": 9018.016833000001,
+      "median_tok_s": 14.193808058951978,
+      "model": "smollm2-135m-instruct-q8_0.gguf",
+      "n_gen": 128,
+      "n_prompt": 0,
+      "output_head": "Q8_0 (tied token_embd)",
+      "p90_ms": 9983.690334,
+      "p90_tok_s": 12.8209104767692,
+      "runs_ms": [
+        9018.016833000001,
+        9983.690334,
+        8888.402209
+      ],
+      "stddev_tok_s": 0.8586523467893064,
+      "test": "tg128",
+      "weight_type": "Q8_0"
+    },
+    {
+      "mean_tok_s": 1.9360919372036747,
+      "median_ms": 261933.192958,
+      "median_tok_s": 1.954696898922991,
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "n_gen": 0,
+      "n_prompt": 512,
+      "output_head": "f32 (raw Q8_0 refused by model)",
+      "p90_ms": 286270.97925,
+      "p90_tok_s": 1.7885152080081133,
+      "runs_ms": [
+        286270.97925,
+        247934.239917,
+        261933.192958
+      ],
+      "stddev_tok_s": 0.13920982796947903,
+      "test": "pp512",
+      "weight_type": "Q8_0"
+    },
+    {
+      "itl_ms": {
+        "p50": 357.21183299999996,
+        "p90": 646.497667,
+        "p99": 1043.5125
+      },
+      "mean_tok_s": 2.468554168460217,
+      "median_ms": 52255.561417000004,
+      "median_tok_s": 2.4495000441878036,
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "n_gen": 128,
+      "n_prompt": 0,
+      "output_head": "f32 (raw Q8_0 refused by model)",
+      "p90_ms": 58243.79125,
+      "p90_tok_s": 2.1976591367582032,
+      "runs_ms": [
+        52255.561417000004,
+        58243.79125,
+        46401.974167
+      ],
+      "stddev_tok_s": 0.28090718298301537,
+      "test": "tg128",
+      "weight_type": "Q8_0"
+    }
+  ],
+  "schema": 1,
+  "threads": 8,
+  "token_seed": 25482435118,
+  "tool": "flare-bench",
+  "warmup": 1
+}

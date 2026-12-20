@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "tool": "flare-browser-bench",
+  "date": "2026-12-20",
+  "commit": "deac923",
+  "dirty": true,
+  "hardware": {
+    "cpu": "Apple M1 Max",
+    "logicalCpus": 10,
+    "memoryGiB": 64,
+    "os": "darwin",
+    "osVersion": "27.0.0",
+    "arch": "x64"
+  },
+  "node": "v24.8.0",
+  "options": {
+    "promptLengths": [
+      128,
+      512
+    ],
+    "genTokens": 64,
+    "backends": [
+      "cpu",
+      "webgpu"
+    ],
+    "reps": 1,
+    "warmup": 1
+  },
+  "browser": "Chromium 145.0.7632.6",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36",
+  "hardwareConcurrency": 10,
+  "crossOriginIsolated": false,
+  "webgpu": {
+    "available": true,
+    "adapter": {
+      "vendor": "apple",
+      "architecture": "metal-3",
+      "device": "",
+      "description": "",
+      "isFallbackAdapter": false
+    },
+    "features": [
+      "bgra8unorm-storage",
+      "chromium-experimental-subgroup-matrix",
+      "clip-distances",
+      "core-features-and-limits",
+      "depth-clip-control",
+      "depth32float-stencil8",
+      "dual-source-blending",
+      "float32-blendable",
+      "float32-filterable",
+      "indirect-first-instance",
+      "primitive-index",
+      "rg11b10ufloat-renderable",
+      "shader-f16",
+      "subgroups",
+      "texture-component-swizzle",
+      "texture-compression-astc",
+      "texture-compression-astc-sliced-3d",
+      "texture-compression-bc",
+      "texture-compression-bc-sliced-3d",
+      "texture-compression-etc2",
+      "texture-formats-tier1",
+      "texture-formats-tier2",
+      "timestamp-query"
+    ],
+    "limits": {
+      "maxBufferSize": 4294967296,
+      "maxStorageBufferBindingSize": 4294967292,
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxComputeInvocationsPerWorkgroup": 1024,
+      "maxComputeWorkgroupsPerDimension": 65535
+    }
+  },
+  "results": [
+    {
+      "model": "qwen3-0.6b-q8_0",
+      "file": "Qwen3-0.6B-Q8_0.gguf",
+      "tokenizerSha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+      "backend": "cpu",
+      "contextLength": 608,
+      "firstLoad": {
+        "contextLength": 512,
+        "loadMs": 3991.899999976158,
+        "source": "network"
+      },
+      "cachedLoad": {
+        "contextLength": 512,
+        "loadMs": 1756.3999999761581,
+        "source": "cache"
+      },
+      "deviceInfo": {
+        "webgpu": true,
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.7632.6 Safari/537.36"
+      },
+      "tests": [
+        {
+          "test": "pp128+tg64",
+          "promptTokens": 128,
+          "genTokens": 64,
+          "runs": [
+            {
+              "ttftMs": 86846.5,
+              "prefillMs": 86845.79999995232,
+              "prefillTokens": 128,
+              "prefillTokensPerSecond": 1.473876687186603,
+              "decodeMs": 53941.09999990463,
+              "decodeTokens": 64,
+              "decodeTokensPerSecond": 1.1679405870497892,
+              "totalMs": 140787.89999997616,
+              "loadMs": 0,
+              "stopReason": "length"
+            }
+          ],
+          "ttftMs": {
+            "median": 86846.5,
+            "p90": 86846.5
+          },
+          "prefillTokS": {
+            "median": 1.473876687186603,
+            "p90": 1.473876687186603
+          },
+          "decodeTokS": {
+            "median": 1.1679405870497892,
+            "p90": 1.1679405870497892
+          },
+          "itlMs": {
+            "median": 876.6999999284744,
+            "p90": 1007.2999999523163
+          },
+          "shortRuns": 0
+        },
+        {
+          "test": "pp512+tg64",
+          "skipped": "prompt + generation exceeds the engine context (512)"
+        }
+      ]
+    },
+    {
+      "model": "qwen3-0.6b-q8_0",
+      "file": "Qwen3-0.6B-Q8_0.gguf",
+      "backend": "webgpu",
+      "error": {
+        "code": "LOAD",
+        "message": "Qwen3 WebGPU execution is unsupported; select backend: cpu for Q/K normalization"
+      }
+    }
+  ],
+  "conditions": {
+    "loadAvgStart": [
+      12.92578125,
+      54.5224609375,
+      233.70166015625
+    ],
+    "loadAvgEnd": [
+      69.978515625,
+      84.8671875,
+      202.25537109375
+    ],
+    "cpuIdlePctStart": 60.97,
+    "cpuIdlePctEnd": 38.4,
+    "provisional": true,
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for A/B ratios; do not use as a baseline.",
+    "note": "provisional: busy machine. Qwen3 is capped at 512 tokens of context in the browser, so only pp128 fits with tg64; 1 rep because its CPU prefill is single-threaded"
+  }
+}

@@ -40,3 +40,7 @@ clap = { workspace = true }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 pollster = "0.4"
+
+[[example]]
+name = "flare-bench"
+path = "examples/flare_bench.rs"

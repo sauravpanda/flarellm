@@ -1,10 +1,184 @@
 # Flare Benchmarks
 
+> **Start here:** the reproducible harness below (`flare-bench`, the llama.cpp
+> comparison and the browser bench) is the source of truth for performance
+> numbers. The historical tables further down were captured with older ad-hoc
+> tools on other hardware and are kept for context only.
+
+## Reproducible benchmarks
+
+Every number is recorded together with the commit, the hardware, the thread
+count, the load average and every raw sample, so a result can be checked and
+re-run. Run on an otherwise idle machine: the harness warns when the 1-minute
+load average exceeds a quarter of the core count, and records it in the JSON.
+
+### Native: `flare-bench` (llama-bench equivalent)
+
+```bash
+./scripts/download_baseline_model.sh
+cargo run -p flarellm-server --example flare-bench --release -- \
+  -m models/smollm2-135m-instruct-q8_0.gguf -p 512 -n 128 -t 8 -r 5
+```
+
+- `ppN`: N prompt tokens prefilled into an empty KV cache in one batch.
+- `tgN`: N tokens decoded one at a time from an empty cache, full logits per
+  token (`--greedy` switches to the fused-argmax path).
+- Same definitions as `llama-bench`, so the columns line up. Tokens are a fixed
+  seeded pseudo-random sequence.
+- `-t` pins the worker count (rayon and Accelerate); default is the number of
+  performance cores. `-w` warmup runs (default 1) precede `-r` measured runs
+  (default 5). Reported: median and p90 run time and the matching tok/s
+  (`p90_tok_s` is the slow tail), mean ± sd, inter-token latency percentiles for
+  `tg`, and all raw runs.
+- Models load exactly like the production paths: f32 weights, raw quantized
+  layer weights, and a raw quantized output head. For tied-embedding GGUFs
+  (no `output.weight`, e.g. SmolLM2) the head is `token_embd.weight`, so logits
+  use the Q8_0 kernel; the result records which head was used.
+- `--gpu` runs the wgpu backend (Metal/Vulkan/DX12) instead.
+- Output: `benchmarks/native/<date>-<cpu-slug>.json` (`-o` to override,
+  `--no-write` for stdout).
+
+**Per-op decode profile.** `--profile` adds one profiled prefill and one
+profiled decode after the measured runs and prints time per token for the QKV,
+attention-output, gate/up and down matvecs, attention (RoPE, KV write,
+attention kernel), logits, GPU dispatch + sync (whole GPU-resident forward) and
+everything else. The profile is stored under `profiles` in the JSON. Library
+users get the same data from `Model::enable_decode_profiling(clock)` /
+`take_decode_profile()`, the decode counterpart of the prefill profile used by
+`prefill_profile.rs`.
+
+### Flare vs llama.cpp
+
+```bash
+THREADS=8 REPS=5 ./scripts/bench_vs_llamacpp.sh \
+  models/smollm2-135m-instruct-q8_0.gguf models/Qwen3-0.6B-Q8_0.gguf
+```
+
+Runs `flare-bench` and, if `llama-bench` is on `PATH` (or `$LLAMA_BENCH`), the
+same files with the same pp/tg sizes, threads and repetitions. llama.cpp runs
+with `-ngl 0` (CPU; its Accelerate/BLAS path stays on, as Flare's does); use
+`LLAMA_NGL=99 FLARE_ARGS=--gpu` for a GPU comparison. Writes the Flare JSON, the
+raw llama-bench JSON and a Markdown table to `benchmarks/native/`.
+
+### Browser
+
+```bash
+node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
+node flare-web/tests/browser/run.mjs /tmp/flare-consumer --bench
+```
+
+Playwright Chromium with the system WebGPU adapter; SmolLM2-135M Q8_0 and
+Qwen3-0.6B Q8_0; prompts of 128/512/2048 tokens; 64 generated tokens; CPU (WASM)
+and WebGPU backends; the model is cached in OPFS, reloaded from the cache and
+warmed before measuring. Reports TTFT, prefill tok/s, decode tok/s and
+inter-token latency (median and p90), plus the adapter's vendor, architecture,
+features and limits. Output: `benchmarks/browser/<date>-<host>.json`. Details and
+overrides: `flare-web/tests/browser/README.md`.
+
+### Regression checks
+
+```bash
+./scripts/check_perf_regression.sh                    # e2e_bench sustained-decode floor (CI default)
+./scripts/check_perf_regression.sh --native           # flare-bench vs benchmarks/baseline.json
+./scripts/check_perf_regression.sh --browser [file]   # browser result vs benchmarks/baseline.json
+```
+
+A drop of more than 10% (`BENCH_TOLERANCE=0.90`) against
+`benchmarks/baseline.json` fails only when the baseline is clean, the current
+result is not provisional, and both come from the same hardware; otherwise the
+comparison is informational. The default mode (no flags) is the original
+`e2e_bench` floor that the nightly workflow uses.
+
+### Recording a clean baseline
+
+`benchmarks/baseline.json` is still a **placeholder**: no run has been recorded
+on an idle machine yet. On a quiet machine (close browsers, simulators and other
+builds), with both models and tokenizers under `models/`:
+
+```bash
+node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
+./scripts/record_baseline.sh /tmp/flare-consumer      # SKIP_BROWSER=1 for native only
+```
+
+It waits until the CPU has been at least 90% idle for three consecutive checks
+(`MIN_IDLE`, `MAX_WAIT_MIN`), runs the llama.cpp comparison and the browser
+bench, and writes their medians plus `_hardware`, `_recorded` and
+`"_baseline_status": "clean"` into `benchmarks/baseline.json`. If either run is
+marked provisional because the machine got busy, it leaves the file unchanged.
+Commit the result together with the JSON files it names.
+
+Results whose `conditions.provisional` is true were recorded on a busy machine.
+Their absolute numbers are depressed and noisy; they are only usable for
+interleaved A/B ratios, and the comparison script never gates on them.
+
+### Comparing commits on a noisy machine
+
+Absolute tok/s from different machines (or one busy machine) do not compare.
+To decide whether a change regressed performance, build both commits and run
+them interleaved on the same machine, comparing per-round ratios rather than
+absolute numbers; single-threaded runs under `/usr/bin/time -l`
+(`RAYON_NUM_THREADS=1`) add instruction and cycle counts, which barely move with
+background load. `benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json`
+is a worked example: it shows that the SmolLM2 drop from ~175 to 54 tok/s in
+`BENCHMARK_HISTORY.md` was a hardware change, not a code regression.
+
+### First recorded run (provisional)
+
+**Apple M1 Max** (8 performance + 2 efficiency cores, 64 GiB), macOS, 8 threads,
+2026-12-19, commit `deac923`. **Provisional:** the machine was saturated by
+other work (1-minute load average between 13 and 590 across the runs, CPU only 24–61% idle), so these numbers
+are depressed and noisy. They are not in the baseline and gate nothing; they
+show the harness end to end and some relative effects. Re-record with
+`./scripts/record_baseline.sh` on an idle machine.
+
+Native `flare-bench` (3 runs, median tok/s;
+`benchmarks/native/2026-12-19-apple-m1-max.json`):
+
+| model | output head | pp512 | tg128 | tg128 ITL p50 / p90 |
+|---|---|---:|---:|---:|
+| SmolLM2-135M Q8_0 | Q8_0 (tied `token_embd`) | 41.6 | 14.2 | 63 / 114 ms |
+| Qwen3-0.6B Q8_0 | f32 (raw head refused for Qwen3) | 2.0 | 2.4 | 357 / 646 ms |
+
+llama.cpp (build 8680, `-ngl 0`) completed only SmolLM2 pp512 (7.1 tok/s)
+before being stopped after 30 minutes: its spin-waiting threads collapse on an
+oversubscribed CPU, so no Flare/llama.cpp ratio from this run is meaningful
+(`benchmarks/native/2026-12-19-apple-m1-max.md`).
+
+Browser (Chromium 145, Metal adapter `apple / metal-3` with `shader-f16` and
+`subgroups`; model reloaded from OPFS in 0.86–1.8 s; median of 2 runs, 1 for
+Qwen3; `benchmarks/browser/2026-12-19-apple-m1-max*.json`):
+
+| model | backend | prompt | TTFT | prefill tok/s | decode tok/s | ITL p50 |
+|---|---|---:|---:|---:|---:|---:|
+| SmolLM2-135M | CPU (WASM) | 128 | 4.5 s | 28.4 | 11.2 | 86 ms |
+| SmolLM2-135M | CPU (WASM) | 512 | 26.6 s | 19.2 | 8.4 | 117 ms |
+| SmolLM2-135M | CPU (WASM) | 2048 | 183 s | 9.2 | 4.3 | 216 ms |
+| SmolLM2-135M | WebGPU | 128 | 3.7 s | 33.1 | 15.5 | 64 ms |
+| SmolLM2-135M | WebGPU | 512 | 20.1 s | 24.5 | 7.3 | 138 ms |
+| SmolLM2-135M | WebGPU | 2048 | 139 s | 13.2 | 2.7 | 368 ms |
+| Qwen3-0.6B | CPU (WASM) | 128 | 86.8 s | 1.5 | 1.2 | 877 ms |
+| Qwen3-0.6B | CPU (WASM) | 512 | skipped: the SDK caps Qwen3 at 512 tokens of browser context | | | |
+| Qwen3-0.6B | WebGPU | — | unsupported (SDK refuses Qwen3 on WebGPU) | | | |
+
+Observations that hold despite the load, because they compare runs taken
+minutes apart in the same process:
+
+- **Qwen3 CPU prefill is single-threaded.** A `sample` of the native pp512 run
+  shows `Qwen3CpuBackend::batched_dequant_matmul` calling `matvec_q8_0_f32` per
+  token on the main thread while every rayon worker sleeps.
+- **WebGPU prefill is no faster than CPU prefill** (24.5 vs 19.2 tok/s at 512
+  tokens), consistent with prefill not running on the GPU in the browser.
+- **Decode slows sharply with context**, worse on WebGPU (15.5 → 2.7 tok/s from
+  a 128- to a 2048-token prompt) than on CPU (11.2 → 4.3).
+
+
+## Historical measurements
+
 **Date:** 2026-04-10
 **Hardware:** Apple M5 Pro (ARM64)
 **Rust:** stable, `--release`
 
-## CPU MatVec (ARM NEON SIMD)
+### CPU MatVec (ARM NEON SIMD)
 
 The core inference bottleneck. Uses ARM NEON `vfmaq_f32` with 4-way accumulator unrolling (16 f32 elements/iteration).
 
