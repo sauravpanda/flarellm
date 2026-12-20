@@ -366,6 +366,21 @@ struct PendingPrefill {
     elapsed_ms: f64,
 }
 
+/// Architectures whose browser WebGPU path is not implemented: `init_gpu`
+/// returns false and inference stays on WASM CPU.
+fn browser_gpu_refusal(architecture: flare_core::config::Architecture) -> Option<&'static str> {
+    use flare_core::config::Architecture;
+    match architecture {
+        Architecture::Qwen3 => {
+            Some("Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented")
+        }
+        Architecture::Granite => {
+            Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
+        }
+        _ => None,
+    }
+}
+
 #[wasm_bindgen]
 pub struct FlareEngine {
     model: Model,
@@ -913,10 +928,8 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu(&mut self) -> bool {
-        if self.model.config().architecture == flare_core::config::Architecture::Qwen3 {
-            web_sys::console::warn_1(&JsValue::from_str(
-                "Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented",
-            ));
+        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+            web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
         if !webgpu_available() {
@@ -961,10 +974,8 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu_with_cache(&mut self, cache_data: &[u8]) -> bool {
-        if self.model.config().architecture == flare_core::config::Architecture::Qwen3 {
-            web_sys::console::warn_1(&JsValue::from_str(
-                "Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented",
-            ));
+        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+            web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
         if !webgpu_available() {

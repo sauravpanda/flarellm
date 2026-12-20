@@ -201,7 +201,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
           throw new Error(architecture === 'qwen3'
             ? 'Qwen3 WebGPU execution is unsupported; select backend: cpu for Q/K normalization'
-            : 'WebGPU initialization failed');
+            : architecture === 'granite'
+              ? 'Granite WebGPU execution is unsupported; select backend: cpu for its attention scale'
+              : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Cache failures surface to callers.
         if (cache && source === 'network') await cache.put(args.modelUrl, new Response(bytes));

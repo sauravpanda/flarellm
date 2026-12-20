@@ -43,8 +43,8 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
   `granite.attention.scale` replacing `1/sqrt(head_dim)`. Granite 4.2 3B uses
   1/64 with head_dim 64. The loader restores Q/K rows exactly as for Llama.
   Queries are multiplied by `attention_scale * sqrt(head_dim)` before the
-  shared attention kernels. RoPE is linear, so this is exact on every CPU and
-  per-op GPU path.
+  shared attention kernels. RoPE is linear, so this is exact on every CPU
+  path.
 - **Rejected at load** (instead of silently wrong): non-unit
   `embedding_scale`/`residual_scale`/`logit_scale` (Granite 3.x), MoE and
   shared experts, attention/FFN biases, `rope_freqs`, RoPE scaling, partial
@@ -64,10 +64,11 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
 - **Native CPU:** uses exact SiLU. The native ARM fast-SiLU approximation
   compounds over 40 layers and changed the first greedy token. Set
   `max_seq_len` yourself, as with Qwen3.
-- **WebGPU:** experimental. The attention scale disables resident
-  single-submit decode, so `init_gpu()` keeps the per-op GPU path, where
-  queries pass through the CPU. Only the synthetic fixture runs on (software)
-  WebGPU in CI.
+- **WebGPU:** unsupported. Resident single-submit decode does not apply the
+  attention scale, so it is disabled for Granite. In the browser `init_gpu()`
+  returns false and the SDK rejects `backend: 'webgpu'` (the per-op path did
+  not finish the fixture within the CI timeout on software WebGPU). Native
+  GPU keeps the per-op path, which no test covers.
 - **Browser:** the browser context is capped at 512 tokens, as for Qwen3.
   Preflight estimates a peak of 12.4 GB for Q8_0 and 7.9 GB for Q4_K_M,
   above the 4 GiB WASM ceiling, and reports that neither fits (`memory.fits`

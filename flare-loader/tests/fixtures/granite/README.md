@@ -65,4 +65,4 @@ GRANITE_GGUF=/path/to/granite-4.2-3b-Q8_0.gguf GRANITE_TOKENIZER=/path/to/tokeni
 ```
 
 The fixture runs in WASM through `flare-web` unit tests and the packaged
-browser runner (`ci.mjs`: CPU, and per-op WebGPU in the GPU job).
+browser runner (`ci.mjs`: WASM CPU; the GPU job checks that WebGPU is refused).

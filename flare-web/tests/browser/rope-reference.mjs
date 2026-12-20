@@ -50,7 +50,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       const onGpu = gpu && path !== 'f32';
       if (onGpu) {
         const enabled = await engine.init_gpu();
-        assert(qwen ? !enabled : enabled, qwen ? 'Qwen3 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
+        assert(qwen || granite ? !enabled : enabled, qwen || granite ? 'Qwen3 and Granite must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
       if (qwen) assert(engine.max_seq_len <= 512, 'Qwen3 browser context cap');
       const start = performance.now();
@@ -77,17 +77,17 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         }
         steps.push({ token: expected.token, maxAbsoluteError });
       }
-      // Granite's attention scale keeps WebGPU on per-op dispatch (no resident decode).
-      result.paths.push({ path, backend: onGpu && !qwen ? (granite ? 'per-op WebGPU' : 'async WebGPU decode; CPU prefill') : 'CPU/WASM', gpuRejected: onGpu && qwen, loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
+      result.paths.push({ path, backend: onGpu && !qwen && !granite ? 'async WebGPU decode; CPU prefill' : 'CPU/WASM', gpuRejected: onGpu && (qwen || granite), loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
       engine.free(); engine = undefined;
     }
-    if (qwen) {
+    if (qwen || granite) {
+      const name = qwen ? 'Qwen3' : 'Granite';
       const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false });
       let rejected = false;
-      try { await requestedGpu.loadModel('/qwen3-reference/gqa.gguf'); }
-      catch (error) { rejected = error.code === 'LOAD' && error.message.includes('Qwen3 WebGPU execution is unsupported'); }
+      try { await requestedGpu.loadModel(`${fixture}/gqa.gguf`); }
+      catch (error) { rejected = error.code === 'LOAD' && error.message.includes(`${name} WebGPU execution is unsupported`); }
       finally { requestedGpu.dispose(); }
-      assert(rejected, 'Explicit SDK Qwen3 GPU request must reject with a CPU diagnostic');
+      assert(rejected, `Explicit SDK ${name} GPU request must reject with a CPU diagnostic`);
       result.sdkGpuRejection = 'passed';
     }
     if (real && qwen) {

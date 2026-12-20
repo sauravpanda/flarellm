@@ -614,8 +614,8 @@ fn build_report(
         }
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
-                SupportLevel::Experimental,
-                "Granite WebGPU uses per-op dispatch (its attention scale disables resident decode); only the synthetic fixture is GPU-tested",
+                SupportLevel::Unsupported,
+                "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
             );
         }
         if config.moe {

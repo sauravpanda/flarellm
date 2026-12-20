@@ -40,7 +40,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Unsupported: CPU fallback ⁶ | Tested ⁵ | Unsupported: rejected ⁶ |
-| Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Experimental: per-op, fixture only ¹⁵ |
+| Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
 | Qwen2, Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
@@ -110,11 +110,12 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
     (attention scale 1/head_dim) against 16 steps of pinned llama.cpp logits
     on every load path in CI. The same fixture runs in the packaged browser
-    runner on WASM CPU and, in the GPU jobs, on per-op WebGPU. The official
+    runner on WASM CPU. In the browser `init_gpu()` returns false and the SDK
+    rejects `backend: 'webgpu'` for Granite, as for Qwen3. The official
     Granite 4.2 3B Q8_0 is an opt-in native test (`GRANITE_GGUF`): 19 greedy
     decisions match llama.cpp. At 3B it does not fit browser memory, and
-    preflight says so. Its attention scale disables resident GPU decode, and
-    no real-model GPU run exists. See [GRANITE.md](GRANITE.md).
+    preflight says so. Its attention scale disables resident GPU decode; native
+    GPU keeps the untested per-op path. See [GRANITE.md](GRANITE.md).
 
 ### Browsers and platforms
 
