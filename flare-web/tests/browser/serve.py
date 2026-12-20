@@ -10,11 +10,19 @@ parser.add_argument('consumer')
 parser.add_argument('model')
 parser.add_argument('--ci', action='store_true', help='Enable test-only model availability controls')
 parser.add_argument('--port', type=int, default=8520)
+parser.add_argument('--isolate', action='store_true',
+                    help='Send COOP/COEP so the page is cross-origin isolated (needed for measureUserAgentSpecificMemory)')
 args = parser.parse_args()
 model = Path(args.model)
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     model_offline = False
+
+    def end_headers(self):
+        if args.isolate:
+            self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+            self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+        super().end_headers()
 
     def do_POST(self):
         if not args.ci or self.path not in ('/__model_offline', '/__model_online'):

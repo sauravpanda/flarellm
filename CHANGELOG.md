@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- One benchmark harness (#557 and #556 merged): `flare-bench` gains `--chunked` (`ppN-chunked`, the TTFT cost of the SDK's cancellable prefill) and peak RSS / macOS footprint per model; the browser bench (`run.mjs --bench`) adds cold vs cached load, memory (process-tree RSS, WASM heap, `measureUserAgentSpecificMemory`) and engine-level rows for tokenizer-free models and one-pass vs chunked prefill. CI's `perf` job runs both on a synthetic fixture, and `benchmarks/check.mjs` gates on a variance-derived `ci` baseline once one is recorded (report-only until then). `benchmarks/run.mjs` and the `release_bench` example are removed.
+
 ## [@sauravpanda/flare 0.3.0] - not yet published
 
 Release candidate for the npm package (#447). The version is set in

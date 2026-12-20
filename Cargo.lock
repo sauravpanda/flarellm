@@ -502,6 +502,7 @@ dependencies = [
  "flarellm-loader",
  "futures",
  "http-body-util",
+ "libc",
  "log",
  "pollster",
  "serde",

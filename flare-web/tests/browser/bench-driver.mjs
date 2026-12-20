@@ -13,8 +13,12 @@
 //   BENCH_BACKENDS      cpu,webgpu
 //   BENCH_REPS          measured runs per test [3]
 //   BENCH_WARMUP        warmup generations per model [1]
+//   BENCH_CHUNKED       prompt length for the CPU one-pass vs chunked prefill
+//                       comparison (engine section); 0 skips it [0]
 //   BENCH_OUT           output JSON path [benchmarks/browser/<date>-<host>.json]
 //   BENCH_HOST          host label for the default path [CPU model slug]
+//   BENCH_CHANNEL       Playwright Chromium channel [chromium: full Chromium,
+//                       new headless]; empty selects the headless shell
 //   BENCH_HEADED=1      run a visible browser window (some GPUs are only
 //                       exposed to headed Chromium)
 //   BENCH_NOTE          free-form note stored with the result
@@ -23,8 +27,14 @@
 // `conditions` in the JSON records load averages and CPU idle share before
 // and after the run; a busy machine marks the result provisional (fine for
 // A/B ratios, never for a baseline).
+//
+// Memory: the driver samples the resident set of the browser's whole process
+// tree (browser, GPU, renderer and worker processes; the static server is
+// excluded) every 100 ms with `ps`. RSS counts pages shared between processes
+// once per process and leaves out compressed or swapped pages, so it
+// approximates the footprint; see BENCHMARKS.md.
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { copyFile, mkdir, rm, symlink, writeFile, access, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
@@ -55,6 +65,36 @@ const cpuIdle = () => {
 };
 const git = args => { try { return execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim(); } catch { return ''; } };
 
+// Resident bytes of every descendant of `root` except the `exclude` subtree.
+// Asynchronous: a synchronous `ps` every 100 ms would stall the event loop.
+const psTable = () => new Promise(done => execFile('ps', ['-A', '-o', 'pid=,ppid=,rss='], (error, stdout) => done(error ? null : stdout)));
+async function treeRss(root, exclude) {
+  const table = await psTable();
+  if (!table) return null;
+  const rows = table.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
+  const children = new Map();
+  for (const [pid, ppid] of rows) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+  const rss = new Map(rows.map(([pid, , kb]) => [pid, kb * 1024]));
+  let total = 0;
+  for (const stack = [...(children.get(root) ?? [])]; stack.length;) {
+    const pid = stack.pop();
+    if (pid === exclude) continue;
+    total += rss.get(pid) ?? 0;
+    stack.push(...(children.get(pid) ?? []));
+  }
+  return total;
+}
+function rssSampler(exclude) {
+  let idle = null, peak = 0, pending = null;
+  const tick = () => pending ??= treeRss(process.pid, exclude).then(v => { if (v) peak = Math.max(peak, v); pending = null; return v; });
+  const timer = setInterval(tick, 100);
+  return {
+    start: async () => { await pending; idle = await tick(); peak = idle ?? 0; },
+    end: async () => { await pending; await tick(); return { idleBytes: idle, peakBytes: peak, peakOverIdleBytes: idle === null ? null : peak - idle }; },
+    stop: () => clearInterval(timer),
+  };
+}
+
 const freePort = () => new Promise((ok, fail) => {
   const probe = createServer().once('error', fail).listen(0, '127.0.0.1', () => {
     const { port } = probe.address();
@@ -78,11 +118,12 @@ export async function runBench(argv) {
     backends: list(env.BENCH_BACKENDS, 'cpu,webgpu'),
     reps: Number(env.BENCH_REPS || 3),
     warmup: Number(env.BENCH_WARMUP || 1),
+    chunkedPrompt: Number(env.BENCH_CHUNKED || 0),
   };
 
   // Stage the bench page and models into the consumer. Models are symlinked
   // (python's static server follows links), so nothing large is copied.
-  for (const name of ['bench.html', 'bench.mjs']) await copyFile(resolve(here, name), resolve(consumer, name));
+  for (const name of ['bench.html', 'bench.mjs', 'bench-engine-worker.mjs']) await copyFile(resolve(here, name), resolve(consumer, name));
   await access(resolve(consumer, 'node_modules/@sauravpanda/flare/dist/index.js'));
   const staged = resolve(consumer, 'bench-models');
   await rm(staged, { recursive: true, force: true });
@@ -112,11 +153,12 @@ export async function runBench(argv) {
   };
   const start = { load: loadavg(), idle: cpuIdle() };
 
-  const server = spawn('python3', [resolve(here, 'serve.py'), consumer, models[0].gguf, '--port', String(port)]);
+  const server = spawn('python3', [resolve(here, 'serve.py'), consumer, models[0].gguf, '--port', String(port), '--isolate']);
   const logs = [];
   server.stdout.on('data', d => logs.push(String(d)));
   server.stderr.on('data', d => logs.push(String(d)));
   let browser;
+  const rss = rssSampler(server.pid);
   try {
     const url = `http://127.0.0.1:${port}`;
     for (let attempt = 0; ; attempt++) {
@@ -124,10 +166,23 @@ export async function runBench(argv) {
       assert(server.exitCode === null && attempt < 300, `bench server did not start: ${logs.join('')}`);
       await new Promise(r => setTimeout(r, 100));
     }
-    browser = await chromium.launch({ headless: env.BENCH_HEADED !== '1',
+    // Full Chromium in new headless mode by default: Playwright's headless
+    // shell refuses measureUserAgentSpecificMemory. BENCH_CHANNEL= (empty)
+    // selects the headless shell.
+    const channel = env.BENCH_CHANNEL ?? 'chromium';
+    browser = await chromium.launch({ headless: env.BENCH_HEADED !== '1', ...(channel ? { channel } : {}),
       args: ['--enable-unsafe-webgpu', '--enable-gpu', '--ignore-gpu-blocklist'] });
-    report.browser = `Chromium ${browser.version()}`;
+    report.browser = `Chromium ${browser.version()}${channel ? ` (${channel})` : ' (headless shell)'}`;
     const page = await (await browser.newContext()).newPage();
+    await page.exposeFunction('benchMemory', phase => phase === 'start' ? rss.start() : rss.end());
+    // WASM memory of the newest SDK worker; it only grows, so this is its peak.
+    await page.exposeFunction('benchWasmHeap', async () => {
+      const worker = page.workers().filter(w => w.url().endsWith('/dist/worker.js')).at(-1);
+      return worker?.evaluate(async () => {
+        const module = await import(new URL('../pkg/flare_web.js', self.location.href).href);
+        return (await module.default()).memory.buffer.byteLength;
+      }).catch(() => null) ?? null;
+    });
     page.on('console', m => { const t = m.text(); if (t.startsWith('bench:')) console.error(t); });
     page.on('pageerror', e => console.error(`pageerror: ${e}`));
     await page.goto(`${url}/bench.html`);
@@ -138,6 +193,7 @@ export async function runBench(argv) {
       console.error('warning: no WebGPU adapter in this browser; webgpu rows are errors (try BENCH_HEADED=1)');
     }
   } finally {
+    rss.stop();
     await browser?.close();
     server.kill();
   }

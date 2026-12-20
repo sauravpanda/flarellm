@@ -128,7 +128,7 @@ jobs:
       - name: Build WASM (release) and the native benchmark
         run: |
           wasm-pack build flare-web --target web --release
-          cargo build --release -p flarellm-server --example release_bench
+          cargo build --release -p flarellm-server --example flare-bench
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -142,19 +142,32 @@ jobs:
       - name: Install Chromium
         working-directory: flare-web
         run: npx playwright install --with-deps chromium
-      - name: Benchmark native CPU and browser WASM CPU (5 runs each)
+      - name: Benchmark native CPU (flare-bench, 5 runs)
         run: >-
-          node benchmarks/run.mjs --consumer /tmp/flare-consumer --runs 5
-          --targets native,browser-cpu --model fixture=/tmp/bench-fixture.gguf
-          --prompt 64 --decode 128 --long 1024 --out perf.json
+          target/release/examples/flare-bench -m /tmp/bench-fixture.gguf
+          -p 64,1024 -n 128 -r 5 -t 2 --chunked -o perf-native.json
+          --note "CI ubuntu-24.04 runner, synthetic fixture"
+      - name: Benchmark browser WASM CPU (run.mjs --bench, 5 runs)
+        env:
+          BENCH_MODELS: fixture=/tmp/bench-fixture.gguf
+          BENCH_BACKENDS: cpu
+          BENCH_PROMPTS: "64"
+          BENCH_GEN: "128"
+          BENCH_REPS: "5"
+          BENCH_CHUNKED: "1024"
+          BENCH_OUT: ${{ github.workspace }}/perf-browser.json
+          BENCH_NOTE: CI ubuntu-24.04 runner, synthetic fixture
+        run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer --bench
       - name: Compare with the variance-derived baseline
-        run: node benchmarks/check.mjs perf.json
+        run: >-
+          node benchmarks/check.mjs --fixture /tmp/bench-fixture.gguf
+          --native perf-native.json --browser perf-browser.json
       - name: Save benchmark results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: perf-${{ github.run_attempt }}
-          path: perf.json
+          path: perf-*.json
           if-no-files-found: warn
 
   doc:

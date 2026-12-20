@@ -35,6 +35,15 @@ cargo run -p flarellm-server --example flare-bench --release -- \
   (no `output.weight`, e.g. SmolLM2) the head is `token_embd.weight`, so logits
   use the Q8_0 kernel; the result records which head was used.
 - `--gpu` runs the wgpu backend (Metal/Vulkan/DX12) instead.
+- `--chunked` adds a `ppN-chunked` row after each `ppN`: the same prompt
+  prefilled the way the browser SDK does it, in adaptive chunks sized to about
+  100 ms (`worker.ts`), which is what makes generation cancellable. The ratio of
+  the two rows is the TTFT cost of cancellable prefill.
+- Load time (`load_s`, from the OS file cache after the first run) and memory:
+  `peak_rss_bytes` (resident high-water mark) and, on Apple platforms,
+  `phys_footprint_bytes` after each model's tests. The mark never decreases, so
+  it is per model only for the first `-m`: run one model per invocation to
+  measure memory.
 - Output: `benchmarks/native/<date>-<cpu-slug>.json` (`-o` to override,
   `--no-write` for stdout).
 
@@ -70,10 +79,62 @@ node flare-web/tests/browser/run.mjs /tmp/flare-consumer --bench
 Playwright Chromium with the system WebGPU adapter; SmolLM2-135M Q8_0 and
 Qwen3-0.6B Q8_0; prompts of 128/512/2048 tokens; 64 generated tokens; CPU (WASM)
 and WebGPU backends; the model is cached in OPFS, reloaded from the cache and
-warmed before measuring. Reports TTFT, prefill tok/s, decode tok/s and
-inter-token latency (median and p90), plus the adapter's vendor, architecture,
-features and limits. Output: `benchmarks/browser/<date>-<host>.json`. Details and
-overrides: `flare-web/tests/browser/README.md`.
+warmed before measuring. Reports cold (empty storage) and cached load, TTFT,
+prefill tok/s, decode tok/s and inter-token latency (median and p90), memory
+(below), plus the adapter's vendor, architecture, features and limits.
+`BENCH_CHUNKED=N` adds engine-level `ppN` vs `ppN-chunked` rows on the CPU (the
+SDK's cancellable prefill against one pass). Output:
+`benchmarks/browser/<date>-<host>.json`. Details and overrides:
+`flare-web/tests/browser/README.md`.
+
+TTFT in the SDK rows includes tokenization, the chat template and the SDK's
+chunked prefill; engine and native rows start from token IDs. With
+`backend: 'webgpu'` the SDK prefills on the CPU and decodes on the GPU.
+
+### Peak memory: method and limits
+
+No single number captures peak memory, so several are recorded:
+
+- **Native** (`flare-bench`): `peak_rss_bytes` from `getrusage` (`ru_maxrss`)
+  and, on macOS, `phys_footprint_bytes` (what Activity Monitor and jetsam
+  count). Both include the model weights, mapped or copied, and the KV cache.
+- **Browser process-tree RSS** (`memory.treeRss`): the driver samples `ps`
+  every 100 ms over all of the browser's processes (browser, renderer, GPU,
+  network and utility; the static server is excluded) and records the idle
+  value before the load, the peak during the model's tests, and the difference.
+  It includes everything the user pays for: the WASM heap, the JS copy of the
+  download (the SDK buffers the whole GGUF before parsing), OPFS write buffers
+  and GPU buffers in the GPU process. Limits: RSS counts shared pages once per
+  process, leaves out compressed or swapped pages, and a 100 ms sample can miss
+  a short spike.
+- **WASM heap high-water mark** (`memory.wasmHeapBytes`): the SDK worker's
+  `WebAssembly.Memory` size after the tests. WASM memory never shrinks, so this
+  is the heap's peak. It excludes JS objects and GPU memory.
+- **`performance.measureUserAgentSpecificMemory()`** (`memory.uaMemoryBytes`):
+  Chromium only, and only in a cross-origin isolated page (the bench server
+  sends COOP/COEP). It covers JS and WASM memory of the page and its workers,
+  not GPU buffers or browser-process memory; when the browser refuses,
+  `uaMemoryError` says why. Firefox and Safari do not implement it.
+- **GPU allocations** are not measured separately. With WebGPU they show up as a
+  larger process-tree peak: the GPU process holds the uploaded weights while
+  the WASM heap keeps the CPU copy used for prefill.
+
+### CI regression check (synthetic fixture)
+
+`benchmarks/make_bench_fixture.py` writes a deterministic 8.7 MB Llama-shaped
+Q8_0 model (4 layers, 256 hidden, 4096 vocabulary): no download, no trained
+weights. The `perf` job in `ci.yml` runs `flare-bench` (`-p 64,1024 -n 128 -r 5
+--chunked`) and the browser bench's engine rows (`BENCH_CHUNKED=1024`) on it,
+uploads both JSON files, and `benchmarks/check.mjs` compares them with
+`benchmarks/baseline.json` → `ci.metrics`. Each metric's baseline and tolerance
+come from several CI runs on the hosted runner
+(`node benchmarks/check.mjs derive --fixture F --native a.json,b.json,... --browser a.json,b.json,...`):
+baseline = median across runs, tolerance = max(15%, 4 × the relative standard
+deviation between runs). A value worse than its baseline by more than the
+tolerance fails the job; faster never fails. Re-derive the section after a real
+speed-up or a runner image change, and say why in the PR. Until a `ci` section
+exists the job only reports; `PERF_CHECK_MODE=report` also turns failures into
+a report.
 
 ### Regression checks
 

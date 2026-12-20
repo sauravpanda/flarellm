@@ -8,6 +8,18 @@
 // worker-side `GenerationTimings`; ITL is the gap between `onToken` callbacks
 // on the page, so it includes worker -> page message latency, which is what an
 // application observes.
+//
+// Storage is emptied before each model x backend, so `firstLoad` is a cold
+// download from the local server; the timed `cachedLoad` reads OPFS.
+// Memory per model x backend: process-tree RSS of the browser (idle before,
+// peak during, sampled by the driver), the SDK worker's WASM heap after the
+// tests (WASM memory only grows, so this is its high-water mark) and
+// `performance.measureUserAgentSpecificMemory()` when the page is isolated.
+//
+// A model without a tokenizer runs only the engine section
+// (bench-engine-worker.mjs: WASM CPU timings on token IDs). With
+// `chunkedPrompt`, the CPU engine section also compares one-pass prefill
+// against the SDK's chunked, cancellable prefill (`ppN` vs `ppN-chunked`).
 import { Flare } from '@sauravpanda/flare';
 
 // Deterministic word salad: avoids a natural sentence end, so models rarely
@@ -50,6 +62,54 @@ const percentile = (values, p) => {
 };
 const summary = values => ({ median: percentile(values, 50), p90: percentile(values, 90) });
 
+/** Median/p90 summary of generation runs; for a rate "p90" is the slow tail (10th percentile). */
+function summarizeRuns(runs) {
+  const rate = key => ({ ...summary(runs.map(r => r[key])), p90: percentile(runs.map(r => r[key]), 10) });
+  return {
+    ttftMs: summary(runs.map(r => r.ttftMs)),
+    prefillTokS: rate('prefillTokensPerSecond'),
+    decodeTokS: rate('decodeTokensPerSecond'),
+    itlMs: summary(runs.flatMap(r => r.itlMs ?? [])),
+  };
+}
+
+async function uaMemory() {
+  if (!self.crossOriginIsolated) return { error: 'page is not cross-origin isolated' };
+  if (!performance.measureUserAgentSpecificMemory) return { error: 'measureUserAgentSpecificMemory is unavailable' };
+  try { return { bytes: (await performance.measureUserAgentSpecificMemory()).bytes }; }
+  catch (error) { return { error: `${error?.name}: ${error?.message}` }; }
+}
+
+/** Empty the origin's OPFS and Cache Storage, so the first load is a cold download. */
+async function clearStorage() {
+  const root = await navigator.storage?.getDirectory?.().catch(() => null);
+  if (root) for await (const name of root.keys()) await root.removeEntry(name, { recursive: true });
+  for (const key of await caches.keys()) await caches.delete(key);
+}
+
+/** Engine-level CPU timings on token IDs (no tokenizer needed). */
+function benchEngine(model, opts, promptLengths, log) {
+  const contextLength = Math.max(opts.chunkedPrompt || 0, ...promptLengths.map(n => n + opts.genTokens)) + 32;
+  return new Promise((resolve, reject) => {
+    const worker = new Worker('./bench-engine-worker.mjs', { type: 'module' });
+    worker.onerror = e => { worker.terminate(); reject(new Error(e.message)); };
+    worker.onmessage = ({ data }) => {
+      worker.terminate();
+      if (data.error) { reject(new Error(data.error)); return; }
+      for (const test of data.tests) {
+        if (test.skipped) continue;
+        Object.assign(test, summarizeRuns(test.runs));
+        test.runs = test.runs.map(({ itlMs, first, ...rest }) => rest);
+        log(`${model.name} engine ${test.test}: ttft ${test.ttftMs.median?.toFixed(0)} ms` +
+          (test.decodeTokS.median ? `, decode ${test.decodeTokS.median.toFixed(1)} tok/s` : ''));
+      }
+      resolve({ contextLength, ...data });
+    };
+    worker.postMessage({ modelUrl: model.url, contextLength, promptLengths, genTokens: opts.genTokens,
+      reps: opts.reps, warmup: opts.warmup, chunkedPrompt: opts.chunkedPrompt });
+  });
+}
+
 async function adapterReport() {
   if (!navigator.gpu) return { available: false };
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -74,7 +134,9 @@ async function benchOne(model, backend, opts, log) {
     ...(model.tokenizerUrl ? { tokenizerUrl: model.tokenizerUrl } : {}) };
   const out = { model: model.name, file: model.file, tokenizerSha256: model.tokenizerSha256 ?? null, backend, contextLength };
 
-  // 1) Populate the persistent cache (network or already cached).
+  await clearStorage();
+  await window.benchMemory?.('start');
+  // 1) Populate the persistent cache: a cold download into empty storage.
   let flare = await Flare.init(config);
   try { out.firstLoad = await flare.loadModel(model.url); } finally { flare.dispose(); }
   // 2) The timed load: a fresh worker reading the cached model.
@@ -107,15 +169,9 @@ async function benchOne(model, backend, opts, log) {
       const result = {
         test, promptTokens: prompt.tokens, genTokens,
         runs: runs.map(({ itlMs, ...rest }) => rest),
-        ttftMs: summary(runs.map(r => r.ttftMs)),
-        prefillTokS: summary(runs.map(r => r.prefillTokensPerSecond)),
-        decodeTokS: summary(runs.map(r => r.decodeTokensPerSecond)),
-        itlMs: summary(runs.flatMap(r => r.itlMs)),
+        ...summarizeRuns(runs),
         shortRuns: runs.filter(r => r.decodeTokens < genTokens).length,
       };
-      // For a throughput metric "p90" is the slow tail: the 10th percentile rate.
-      result.prefillTokS.p90 = percentile(runs.map(r => r.prefillTokensPerSecond), 10);
-      result.decodeTokS.p90 = percentile(runs.map(r => r.decodeTokensPerSecond), 10);
       out.tests.push(result);
       log(`${model.name} ${backend} ${test}: ttft ${result.ttftMs.median?.toFixed(0)} ms, ` +
         `prefill ${result.prefillTokS.median?.toFixed(1)} tok/s, decode ${result.decodeTokS.median?.toFixed(1)} tok/s`);
@@ -124,7 +180,13 @@ async function benchOne(model, backend, opts, log) {
         log(`${model.name} ${backend} ${test}: ${error?.message ?? error}`);
       }
     }
-  } finally { flare.dispose(); }
+    const ua = await uaMemory();
+    out.memory = { wasmHeapBytes: await window.benchWasmHeap?.() ?? null, uaMemoryBytes: ua.bytes ?? null,
+      ...(ua.error ? { uaMemoryError: ua.error } : {}) };
+  } finally {
+    flare.dispose();
+    out.memory = { ...out.memory, treeRss: await window.benchMemory?.('end') ?? null };
+  }
   return out;
 }
 
@@ -134,7 +196,24 @@ window.runBench = async opts => {
     crossOriginIsolated: self.crossOriginIsolated, webgpu: await adapterReport(), results: [] };
   for (const backend of opts.backends) {
     for (const model of opts.models) {
-      try { report.results.push(await benchOne(model, backend, opts, log)); }
+      const engineTests = !model.tokenizerUrl || (backend === 'cpu' && opts.chunkedPrompt);
+      if (engineTests && backend === 'cpu') {
+        try {
+          await window.benchMemory?.('start');
+          const engine = await benchEngine(model, opts, model.tokenizerUrl ? [] : opts.promptLengths, log);
+          report.results.push({ model: model.name, file: model.file, backend: 'cpu', api: 'engine', ...engine,
+            memory: { treeRss: await window.benchMemory?.('end') ?? null } });
+        } catch (error) {
+          log(`${model.name} engine: ${error?.message ?? error}`);
+          report.results.push({ model: model.name, file: model.file, backend: 'cpu', api: 'engine',
+            error: { message: String(error?.message ?? error) } });
+        }
+      }
+      if (!model.tokenizerUrl) {
+        if (backend !== 'cpu') report.results.push({ model: model.name, file: model.file, backend, skipped: 'no tokenizer: engine section is CPU only' });
+        continue;
+      }
+      try { report.results.push({ api: 'sdk', ...await benchOne(model, backend, opts, log) }); }
       catch (error) {
         log(`${model.name} ${backend}: ${error?.message ?? error}`);
         report.results.push({ model: model.name, file: model.file, backend,
