@@ -15,7 +15,9 @@ Baseline layout (per model id):
 A metric regresses when current < baseline * TOLERANCE (env BENCH_TOLERANCE,
 default 0.90). Numbers are only comparable on the hardware the baseline was
 recorded on (`_hardware.cpu`); on other hardware the comparison is printed
-but never fails. Exit status: 0 ok/informational, 1 regression, 2 usage.
+but never fails. Likewise it never fails when either side is provisional: a
+current result whose `conditions.provisional` is true (recorded on a busy
+machine), or a baseline whose `_baseline_status` is not "clean". Exit status: 0 ok/informational, 1 regression, 2 usage.
 """
 
 from __future__ import annotations
@@ -95,6 +97,12 @@ def main() -> int:
     same_hw = bool(base_cpu) and base_cpu == cur_cpu
     print(f"current hardware: {cur_cpu}; baseline hardware: {base_cpu}"
           + ("" if same_hw else " — different hardware, informational only"))
+    if (current.get("conditions") or {}).get("provisional"):
+        print("current result is provisional (busy machine) — informational only")
+        same_hw = False
+    if baseline.get("_baseline_status", "clean") != "clean":
+        print(f"baseline status is {baseline.get('_baseline_status')!r} — informational only")
+        same_hw = False
     print(f"tolerance: {TOLERANCE:.2f} of baseline\n")
 
     rows: list[tuple[str, float | None, float]] = []

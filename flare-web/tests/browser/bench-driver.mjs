@@ -17,13 +17,18 @@
 //   BENCH_HOST          host label for the default path [CPU model slug]
 //   BENCH_HEADED=1      run a visible browser window (some GPUs are only
 //                       exposed to headed Chromium)
+//   BENCH_NOTE          free-form note stored with the result
 //   BROWSER_PORT        [a free port]
+//
+// `conditions` in the JSON records load averages and CPU idle share before
+// and after the run; a busy machine marks the result provisional (fine for
+// A/B ratios, never for a baseline).
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { copyFile, mkdir, rm, symlink, writeFile, access, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
-import { cpus, totalmem, platform, release, arch } from 'node:os';
+import { cpus, totalmem, platform, release, arch, loadavg } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -33,6 +38,21 @@ const repo = resolve(here, '../../..');
 const env = process.env;
 const list = (value, fallback) => (value ?? fallback).split(',').map(s => s.trim()).filter(Boolean);
 const slug = s => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+/** CPU idle share (%) from `top` (macOS) or /proc/stat (Linux), else null. */
+const cpuIdle = () => {
+  try {
+    const out = execFileSync('top', ['-l', '2', '-s', '1', '-n', '0'], { encoding: 'utf8' });
+    const line = out.split('\n').filter(l => l.startsWith('CPU usage')).pop();
+    const m = line && line.match(/([\d.]+)% idle/);
+    if (m) return Number(m[1]);
+  } catch {}
+  try {
+    const read = () => execFileSync('head', ['-1', '/proc/stat'], { encoding: 'utf8' }).trim().split(/\s+/).slice(1).map(Number);
+    const a = read(); execFileSync('sleep', ['1']); const b = read();
+    const total = b.reduce((x, y) => x + y, 0) - a.reduce((x, y) => x + y, 0);
+    return 100 * ((b[3] + b[4]) - (a[3] + a[4])) / Math.max(1, total);
+  } catch { return null; }
+};
 const git = args => { try { return execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim(); } catch { return ''; } };
 
 const freePort = () => new Promise((ok, fail) => {
@@ -90,6 +110,7 @@ export async function runBench(argv) {
     hardware: { cpu, logicalCpus: cpus().length, memoryGiB: Math.round(totalmem() / 2 ** 30), os: platform(), osVersion: release(), arch: arch() },
     node: process.version, options: opts,
   };
+  const start = { load: loadavg(), idle: cpuIdle() };
 
   const server = spawn('python3', [resolve(here, 'serve.py'), consumer, models[0].gguf, '--port', String(port)]);
   const logs = [];
@@ -120,6 +141,15 @@ export async function runBench(argv) {
     await browser?.close();
     server.kill();
   }
+  const end = { load: loadavg(), idle: cpuIdle() };
+  const busy = [start, end].some(c => c.load[0] > cpus().length * 0.25 || (c.idle !== null && c.idle < 80));
+  report.conditions = {
+    loadAvgStart: start.load, loadAvgEnd: end.load, cpuIdlePctStart: start.idle, cpuIdlePctEnd: end.idle,
+    provisional: busy,
+    caveat: busy ? 'Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for A/B ratios; do not use as a baseline.' : null,
+    note: env.BENCH_NOTE ?? null,
+  };
+  if (busy) console.error('warning: machine was busy; result marked provisional');
   await mkdir(dirname(out), { recursive: true });
   await writeFile(out, JSON.stringify(report, null, 2) + '\n');
   console.error(`wrote ${out}`);

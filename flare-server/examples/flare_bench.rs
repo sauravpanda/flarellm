@@ -25,6 +25,13 @@
 //!   -o, --output PATH     JSON output [benchmarks/native/<date>-<host>.json]
 //!       --host NAME       label used in the default output name [CPU model slug]
 //!       --no-write        print JSON to stdout instead of writing a file
+//!       --note TEXT       free-form note stored with the result
+//!
+//! The JSON's `conditions` block records the 1/5/15-minute load averages and
+//! CPU idle share at start and end. When the machine was busy (1-minute load
+//! above a quarter of the logical CPUs, or under 80% idle) the result is
+//! marked `"provisional": true` with a caveat: such numbers are fine for
+//! interleaved A/B ratios but must not become a baseline.
 //!
 //! Reported per test: median and p90 wall time over the measured runs, and the
 //! matching tok/s (`p90_tok_s` is the throughput of the p90-slowest run, i.e.
@@ -62,6 +69,7 @@ struct Args {
     output: Option<String>,
     host: Option<String>,
     no_write: bool,
+    note: Option<String>,
 }
 
 fn usage_exit(msg: &str) -> ! {
@@ -95,6 +103,7 @@ fn parse_args() -> Args {
         output: None,
         host: None,
         no_write: false,
+        note: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -121,6 +130,7 @@ fn parse_args() -> Args {
             "--greedy" => a.greedy = true,
             "--profile" => a.profile = true,
             "--no-write" => a.no_write = true,
+            "--note" => a.note = Some(val()),
             "-h" | "--help" => usage_exit("help"),
             other => usage_exit(&format!("unknown flag {other}")),
         }
@@ -147,6 +157,8 @@ fn main() {
     std::env::set_var("OMP_NUM_THREADS", args.threads.to_string());
 
     let hw = hardware();
+    let load_start = load_avg();
+    let idle_start = cpu_idle_pct();
     let (commit, dirty) = git_commit();
     let date = run_cmd("date", &["+%Y-%m-%d"]).unwrap_or_else(|| "unknown-date".into());
     let backend = if args.gpu { "wgpu" } else { "cpu" };
@@ -221,7 +233,7 @@ fn main() {
         "warmup": args.warmup,
         "repetitions": args.reps,
         "token_seed": TOKEN_SEED,
-        "load_avg_at_end": load_avg(),
+        "conditions": conditions(load_start, idle_start, args.note.as_deref()),
         "results": results,
         "profiles": profiles,
     });
@@ -634,10 +646,65 @@ fn hardware() -> Value {
         "logical_cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
         "perf_cores": run_cmd("sysctl", &["-n", "hw.perflevel0.physicalcpu"]).and_then(|s| s.parse::<u64>().ok()),
         "memory_gib": mem,
-        "load_avg_at_start": load_avg(),
         "os": std::env::consts::OS,
         "os_version": run_cmd("uname", &["-r"]),
         "arch": std::env::consts::ARCH,
+    })
+}
+
+/// CPU idle share (%) over a short window, from `top` on macOS or
+/// `/proc/stat` on Linux; `None` when unavailable.
+fn cpu_idle_pct() -> Option<f64> {
+    if let Some(out) = run_cmd("top", &["-l", "2", "-s", "1", "-n", "0"]) {
+        let line = out.lines().rev().find(|l| l.starts_with("CPU usage"))?;
+        let idle = line.split(',').find(|p| p.contains("idle"))?;
+        return idle.trim().split('%').next()?.trim().parse().ok();
+    }
+    let read = || -> Option<(u64, u64)> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let v: Vec<u64> = stat
+            .lines()
+            .next()?
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        Some((v.iter().sum(), v.get(3)? + v.get(4).unwrap_or(&0)))
+    };
+    let (t0, i0) = read()?;
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (t1, i1) = read()?;
+    Some(100.0 * (i1 - i0) as f64 / (t1 - t0).max(1) as f64)
+}
+
+/// Machine state around the run, and whether it is clean enough to serve as
+/// a baseline.
+fn conditions(load_start: Value, idle_start: Option<f64>, note: Option<&str>) -> Value {
+    let load_end = load_avg();
+    let idle_end = cpu_idle_pct();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1) as f64;
+    let busy_load = [&load_start, &load_end]
+        .iter()
+        .any(|l| l[0].as_f64().is_some_and(|one| one > cores * 0.25));
+    let busy_idle = [idle_start, idle_end]
+        .iter()
+        .any(|i| i.is_some_and(|pct| pct < 80.0));
+    let provisional = busy_load || busy_idle;
+    json!({
+        "load_avg_start": load_start,
+        "load_avg_end": load_end,
+        "cpu_idle_pct_start": idle_start,
+        "cpu_idle_pct_end": idle_end,
+        "provisional": provisional,
+        "caveat": if provisional {
+            Value::from("Recorded on a busy machine: absolute tok/s are depressed and noisy. \
+                Use only for interleaved A/B ratios; do not use as a baseline.")
+        } else {
+            Value::Null
+        },
+        "note": note,
     })
 }
 

@@ -1,10 +1,101 @@
 # Flare Benchmarks
 
+> **Start here:** the reproducible harness below (`flare-bench`, the llama.cpp
+> comparison and the browser bench) is the source of truth for performance
+> numbers. The historical tables further down were captured with older ad-hoc
+> tools on other hardware and are kept for context only.
+
+## Reproducible benchmarks
+
+Every number is recorded together with the commit, the hardware, the thread
+count, the load average and every raw sample, so a result can be checked and
+re-run. Run on an otherwise idle machine: the harness warns when the 1-minute
+load average exceeds a quarter of the core count, and records it in the JSON.
+
+### Native: `flare-bench` (llama-bench equivalent)
+
+```bash
+./scripts/download_baseline_model.sh
+cargo run -p flarellm-server --example flare-bench --release -- \
+  -m models/smollm2-135m-instruct-q8_0.gguf -p 512 -n 128 -t 8 -r 5
+```
+
+- `ppN`: N prompt tokens prefilled into an empty KV cache in one batch.
+- `tgN`: N tokens decoded one at a time from an empty cache, full logits per
+  token (`--greedy` switches to the fused-argmax path).
+- Same definitions as `llama-bench`, so the columns line up. Tokens are a fixed
+  seeded pseudo-random sequence.
+- `-t` pins the worker count (rayon and Accelerate); default is the number of
+  performance cores. `-w` warmup runs (default 1) precede `-r` measured runs
+  (default 5). Reported: median and p90 run time and the matching tok/s
+  (`p90_tok_s` is the slow tail), mean ± sd, inter-token latency percentiles for
+  `tg`, and all raw runs.
+- Models load exactly like the production paths: f32 weights, raw quantized
+  layer weights, and a raw quantized output head. For tied-embedding GGUFs
+  (no `output.weight`, e.g. SmolLM2) the head is `token_embd.weight`, so logits
+  use the Q8_0 kernel; the result records which head was used.
+- `--gpu` runs the wgpu backend (Metal/Vulkan/DX12) instead.
+- Output: `benchmarks/native/<date>-<cpu-slug>.json` (`-o` to override,
+  `--no-write` for stdout).
+
+**Per-op decode profile.** `--profile` adds one profiled prefill and one
+profiled decode after the measured runs and prints time per token for the QKV,
+attention-output, gate/up and down matvecs, attention (RoPE, KV write,
+attention kernel), logits, GPU dispatch + sync (whole GPU-resident forward) and
+everything else. The profile is stored under `profiles` in the JSON. Library
+users get the same data from `Model::enable_decode_profiling(clock)` /
+`take_decode_profile()`, the decode counterpart of the prefill profile used by
+`prefill_profile.rs`.
+
+### Flare vs llama.cpp
+
+```bash
+THREADS=8 REPS=5 ./scripts/bench_vs_llamacpp.sh \
+  models/smollm2-135m-instruct-q8_0.gguf models/Qwen3-0.6B-Q8_0.gguf
+```
+
+Runs `flare-bench` and, if `llama-bench` is on `PATH` (or `$LLAMA_BENCH`), the
+same files with the same pp/tg sizes, threads and repetitions. llama.cpp runs
+with `-ngl 0` (CPU; its Accelerate/BLAS path stays on, as Flare's does); use
+`LLAMA_NGL=99 FLARE_ARGS=--gpu` for a GPU comparison. Writes the Flare JSON, the
+raw llama-bench JSON and a Markdown table to `benchmarks/native/`.
+
+### Browser
+
+```bash
+node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
+node flare-web/tests/browser/run.mjs /tmp/flare-consumer --bench
+```
+
+Playwright Chromium with the system WebGPU adapter; SmolLM2-135M Q8_0 and
+Qwen3-0.6B Q8_0; prompts of 128/512/2048 tokens; 64 generated tokens; CPU (WASM)
+and WebGPU backends; the model is cached in OPFS, reloaded from the cache and
+warmed before measuring. Reports TTFT, prefill tok/s, decode tok/s and
+inter-token latency (median and p90), plus the adapter's vendor, architecture,
+features and limits. Output: `benchmarks/browser/<date>-<host>.json`. Details and
+overrides: `flare-web/tests/browser/README.md`.
+
+### Regression checks
+
+```bash
+./scripts/check_perf_regression.sh                    # e2e_bench sustained-decode floor (CI default)
+./scripts/check_perf_regression.sh --native           # flare-bench vs benchmarks/baseline.json
+./scripts/check_perf_regression.sh --browser [file]   # browser result vs benchmarks/baseline.json
+```
+
+`benchmarks/baseline.json` holds the recorded numbers below. A drop of more
+than 10% (`BENCH_TOLERANCE=0.90`) fails only on the hardware the baseline was
+recorded on; elsewhere the comparison is informational.
+
+RECORDED_RUN_PLACEHOLDER
+
+## Historical measurements
+
 **Date:** 2026-04-10
 **Hardware:** Apple M5 Pro (ARM64)
 **Rust:** stable, `--release`
 
-## CPU MatVec (ARM NEON SIMD)
+### CPU MatVec (ARM NEON SIMD)
 
 The core inference bottleneck. Uses ARM NEON `vfmaq_f32` with 4-way accumulator unrolling (16 f32 elements/iteration).
 
