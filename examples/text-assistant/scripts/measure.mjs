@@ -3,7 +3,10 @@
 // Optionally runs the evaluation set too.
 //
 //   npm run serve &            # in another terminal
-//   node scripts/measure.mjs [--backend cpu|webgpu] [--evals] [--headed] [--base http://127.0.0.1:8531/]
+//   node scripts/measure.mjs [--backend cpu|webgpu] [--model <id>] [--evals | --evals-only [--set dev]] [--headed] [--base http://127.0.0.1:8531/]
+//
+// --model picks a pinned model from src/config.js (default: the app default).
+// --evals-only skips the app measurements; --set dev runs the prompt-tuning cases.
 //
 // Needs Playwright. It uses the repository's pinned copy in flare-web/node_modules
 // (npm ci --prefix flare-web && npx --prefix flare-web playwright install chromium).
@@ -16,6 +19,14 @@ const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : fallback; };
 const backend = option('--backend', 'cpu');
 const base = option('--base', 'http://127.0.0.1:8531/');
+const modelId = option('--model', '');
+const evalsOnly = args.includes('--evals-only');
+const set = option('--set', 'eval');
+const query = `backend=${backend}${modelId ? `&model=${encodeURIComponent(modelId)}` : ''}`;
+const { MODEL, MODELS } = await import('../src/config.js');
+const model = modelId ? MODELS[modelId] : MODEL;
+if (!model) throw new Error(`Unknown --model ${modelId}; one of ${Object.keys(MODELS).join(', ')}`);
+const tag = `${model.id}-${backend}`;
 const root = fileURLToPath(new URL('..', import.meta.url));
 
 async function importPlaywright() {
@@ -37,7 +48,11 @@ context.on('request', r => requests.push({ method: r.method(), url: r.url(), bod
 let currentPhase = 'start';
 const page = context.pages()[0] ?? await context.newPage();
 const consoleErrors = [];
-page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+page.on('console', m => {
+  if (m.type() === 'error') consoleErrors.push(m.text());
+  if (m.text().startsWith('[eval] ')) console.log(m.text().slice(7));
+});
+page.on('pageerror', e => console.log('pageerror', e.message));
 const report = {
   schema: 1, at: new Date().toISOString(), backend, base,
   environment: { browser: `Chromium ${context.browser()?.version() ?? ''}`.trim(), os: `${platform()} ${release()} ${arch()}`, cpu: cpus()[0]?.model, cores: cpus().length },
@@ -64,8 +79,9 @@ async function runTask(id, label = id) {
 }
 
 try {
+  if (!evalsOnly) {
   currentPhase = 'cold-load';
-  await page.goto(`${base}?backend=${backend}`);
+  await page.goto(`${base}?${query}`);
   await page.waitForFunction(() => document.querySelector('#status').textContent.includes('not loaded'));
   await page.click('#load');
   await waitLoaded(1);
@@ -123,13 +139,14 @@ try {
   report.checks.offlineRun = await runTask('act-01-full', 'offline');
   await context.setOffline(false);
   void loads;
+  }
 
-  if (args.includes('--evals')) {
+  if (args.includes('--evals') || evalsOnly) {
     currentPhase = 'evals';
-    await page.goto(`${base}evals/?backend=${backend}`);
+    await page.goto(`${base}evals/?${query}&set=${set}`);
     const results = await page.evaluate(() => window.runEvals(), undefined);
     results.environment = report.environment;
-    const file = join(root, `evals/results/smollm2-135m-q8_0-${backend}.json`);
+    const file = join(root, `evals/results/${set === 'dev' ? 'dev-' : ''}${tag}.json`);
     await writeFile(file, `${JSON.stringify(results, null, 2)}\n`);
     console.log('eval summary', JSON.stringify(results.summary, null, 2), `-> ${file}`);
   }
@@ -147,7 +164,7 @@ try {
     byPhase: requests.reduce((acc, r) => { (acc[r.phase] ??= []).push(`${r.method} ${new URL(r.url).pathname}`); return acc; }, {}),
   };
   report.consoleErrors = consoleErrors;
-  const file = join(root, `evals/results/measurements-${backend}.json`);
+  const file = join(root, `evals/results/measurements-${tag}${evalsOnly ? '-evals' : ''}.json`);
   await writeFile(file, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`requests: ${requests.length}, non-GET ${report.requests.nonGet.length}, bodies ${report.requests.withBody.length}, other origins ${report.requests.otherOrigins.length} -> ${file}`);
   await context.close();

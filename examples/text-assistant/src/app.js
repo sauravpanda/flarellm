@@ -1,6 +1,6 @@
 import { Flare, ModelManager } from '@sauravpanda/flare';
 import { MODEL, BUDGET, SAMPLING, DEFAULT_BACKEND } from './config.js';
-import { TASKS, buildMessages, checkBudget, checkActionItems, formatActionItems, cleanOutput, samplingFor } from './tasks.js';
+import { TASKS, buildMessages, checkBudget, checkActionItems, formatActionItems, outputText, requestOptions, samplingFor } from './tasks.js';
 
 // The SDK caches models in OPFS (ModelManager) and falls back to this Cache
 // Storage bucket when OPFS is unavailable.
@@ -235,6 +235,7 @@ async function run(task, { retry = false } = {}) {
       messages: buildMessages(task, text),
       maxTokens: check.maxTokens,
       ...samplingFor(task, SAMPLING),
+      ...requestOptions(task),
       signal: controller.signal,
       onToken: chunk => {
         firstToken ??= performance.now();
@@ -253,8 +254,10 @@ async function run(task, { retry = false } = {}) {
       // The SDK's own measurements (in the worker; loadMs when this run loaded the model).
       timings: result.timings,
     });
-    let finalText = cleanOutput(result.text);
-    if (task === 'actions') {
+    let finalText = outputText(task, result);
+    if (task === 'actions' && result.jsonComplete === false) {
+      els.note.textContent = 'The action list reached its length limit before it was complete. Shorten the text or split it.';
+    } else if (task === 'actions') {
       const checked = checkActionItems(finalText, text);
       finalText = formatActionItems(checked);
       const flagged = checked.items.filter(i => i.flags.some(f => f.endsWith('not-in-text'))).length;

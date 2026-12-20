@@ -1,9 +1,9 @@
 // Offline cache for the application shell and the SDK's JavaScript modules
-// (Flare.assetUrls().modules). The WASM binary, tokenizer and ~145 MB GGUF are
+// (Flare.assetUrls().modules). The WASM binary, tokenizer and GGUF (640 MB for the default model) are
 // NOT stored here: with `cache: true` the SDK keeps them in OPFS and verifies
 // them (the WASM against its build hash, the tokenizer and model against the
 // pinned SHA-256), so the service worker passes those requests straight through.
-const VERSION = 'text-assistant-v3';
+const VERSION = 'text-assistant-v4';
 const SHELL = [
   './',
   './index.html',

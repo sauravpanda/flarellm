@@ -85,7 +85,7 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 5. Native and WASM CPU match a pinned llama.cpp reference on a small
    redistributable fixture in CI (`flare-loader/tests/qwen3.rs`, browser runner).
    The full Qwen3-0.6B Q8_0 model is an opt-in test (`QWEN3_GGUF`). The browser
-   caps context at 512 tokens. See [QWEN3.md](QWEN3.md).
+   caps context at 512 tokens unless `contextLength` asks for more. See [QWEN3.md](QWEN3.md).
 6. Qwen3 Q/K normalization is not implemented on GPU. `init_gpu()` returns false,
    SDK `backend: 'webgpu'` rejects loading, and native code falls back to CPU.
 7. Forward pass, config and chat-template code exist. The only test is

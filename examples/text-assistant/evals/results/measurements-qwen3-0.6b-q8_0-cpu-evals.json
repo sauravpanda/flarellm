@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "at": "2026-12-20T09:00:36.693Z",
+  "backend": "cpu",
+  "base": "http://127.0.0.1:8541/",
+  "environment": {
+    "browser": "Chromium 145.0.7632.6",
+    "os": "darwin 27.0.0 x64",
+    "cpu": "Apple M1 Max",
+    "cores": 10
+  },
+  "loads": [],
+  "runs": [],
+  "checks": {},
+  "requests": {
+    "total": 24,
+    "nonGet": [],
+    "withBody": [],
+    "otherOrigins": [],
+    "urlsWithInputText": [],
+    "distinctPaths": [
+      "/evals/",
+      "/evals/cases.jsonl",
+      "/evals/runner.js",
+      "/evals/scoring.js",
+      "/models/Qwen3-0.6B-Q8_0.gguf",
+      "/models/qwen3-0.6b-tokenizer.json",
+      "/node_modules/@sauravpanda/flare/dist/errors.js",
+      "/node_modules/@sauravpanda/flare/dist/index.js",
+      "/node_modules/@sauravpanda/flare/dist/models.js",
+      "/node_modules/@sauravpanda/flare/dist/sha256.js",
+      "/node_modules/@sauravpanda/flare/dist/worker.js",
+      "/node_modules/@sauravpanda/flare/pkg/flare_web.js",
+      "/node_modules/@sauravpanda/flare/pkg/flare_web_bg.wasm",
+      "/node_modules/@sauravpanda/flare/pkg/flare_web_manifest.js",
+      "/src/config.js",
+      "/src/tasks.js",
+      "/styles.css"
+    ],
+    "byPhase": {
+      "evals": [
+        "GET /evals/",
+        "GET /styles.css",
+        "GET /evals/runner.js",
+        "GET /node_modules/@sauravpanda/flare/dist/index.js",
+        "GET /node_modules/@sauravpanda/flare/pkg/flare_web.js",
+        "GET /src/config.js",
+        "GET /src/tasks.js",
+        "GET /evals/scoring.js",
+        "GET /node_modules/@sauravpanda/flare/dist/errors.js",
+        "GET /node_modules/@sauravpanda/flare/dist/models.js",
+        "GET /node_modules/@sauravpanda/flare/dist/sha256.js",
+        "GET /evals/cases.jsonl",
+        "GET /node_modules/@sauravpanda/flare/pkg/flare_web_bg.wasm",
+        "GET /models/qwen3-0.6b-tokenizer.json",
+        "GET /node_modules/@sauravpanda/flare/dist/worker.js",
+        "GET /node_modules/@sauravpanda/flare/pkg/flare_web.js",
+        "GET /node_modules/@sauravpanda/flare/pkg/flare_web_manifest.js",
+        "GET /node_modules/@sauravpanda/flare/dist/errors.js",
+        "GET /node_modules/@sauravpanda/flare/dist/models.js",
+        "GET /node_modules/@sauravpanda/flare/dist/sha256.js",
+        "GET /node_modules/@sauravpanda/flare/pkg/flare_web_bg.wasm",
+        "GET /models/Qwen3-0.6B-Q8_0.gguf",
+        "GET /models/Qwen3-0.6B-Q8_0.gguf",
+        "GET /models/qwen3-0.6b-tokenizer.json"
+      ]
+    }
+  },
+  "consoleErrors": [
+    "Loading the image 'data:,' violates the following Content Security Policy directive: \"default-src 'self'\". Note that 'img-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+  ]
+}
