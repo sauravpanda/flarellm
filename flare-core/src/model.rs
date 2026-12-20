@@ -11,6 +11,7 @@ use crate::config::{Architecture, ModelConfig};
 use crate::error::ModelError;
 use crate::kv_cache::{KvCache, QuantizedKvCache};
 use crate::tensor::Tensor;
+pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
 /// A failed GPU step must not be sampled or advance the conversation.
 #[derive(Debug, thiserror::Error)]
@@ -129,7 +130,8 @@ impl WeightFormat {
 /// the correct GPU shader.  Memory footprint is ~4× smaller than the
 /// equivalent f32 `Tensor` for 4-bit quantized weights.
 pub struct RawWeight {
-    pub data: Vec<u8>,
+    /// Packed bytes: owned, or borrowed from a memory-mapped model file.
+    pub data: WeightBytes,
     pub format: WeightFormat,
     /// Number of output rows (size of the output vector for a single matvec).
     pub num_rows: usize,
@@ -1366,6 +1368,13 @@ pub struct Model {
     /// When set, the final logits matvec uses `matvec_q8_0_preq_into` instead
     /// of the f32 `output_weight`, reducing memory bandwidth by ~4x.
     raw_output_weight: Option<RawWeight>,
+    /// Packed Q8_0 token embedding. When set, rows are dequantized on demand
+    /// and `weights.token_embedding` may be an empty placeholder.
+    quantized_embedding: Option<RawWeight>,
+    /// Packed Q8_0 output projection evaluated with f32 activations. When
+    /// set, it replaces the f32 `weights.output_weight` bit for bit, and that
+    /// tensor may be an empty placeholder.
+    quantized_output: Option<RawWeight>,
     kv_cache: KvCache,
     /// Optional 2-bit quantized KV cache (KIVI).  When `Some`, writes go to
     /// both the full-precision cache (for GPU path compatibility) and the
@@ -1408,10 +1417,32 @@ impl Model {
     /// collaborative inference scenarios where one peer runs the embedding
     /// step and streams the hidden state to downstream peers.
     pub fn embed_token(&self, token_id: u32) -> Vec<f32> {
+        let mut row = vec![0.0; self.config.hidden_dim];
+        self.embed_token_into(token_id, &mut row);
+        row
+    }
+
+    /// Write the embedding row for `token_id` into `out` (`hidden_dim` long),
+    /// dequantizing a single row when the embedding is kept packed.
+    ///
+    /// # Panics
+    /// Panics if `token_id` is outside the vocabulary.
+    pub fn embed_token_into(&self, token_id: u32, out: &mut [f32]) {
         let dim = self.config.hidden_dim;
-        let offset = token_id as usize * dim;
-        let embed = self.weights.token_embedding.data();
-        embed[offset..offset + dim].to_vec()
+        let row = token_id as usize;
+        match &self.quantized_embedding {
+            Some(raw) => {
+                let bytes_per_row = raw.blocks_per_row * Q8_0_BLOCK_BYTES;
+                dequant_q8_0_row_into(
+                    &raw.data[row * bytes_per_row..(row + 1) * bytes_per_row],
+                    out,
+                );
+            }
+            None => {
+                let embed = self.weights.token_embedding.data();
+                out.copy_from_slice(&embed[row * dim..(row + 1) * dim]);
+            }
+        }
     }
 
     /// Apply the final RMSNorm + output weight matvec to compute logits
@@ -1431,7 +1462,8 @@ impl Model {
             self.weights.output_norm.data(),
             self.config.rms_norm_eps,
         );
-        matvec(
+        output_matvec(
+            self.quantized_output.as_ref(),
             self.weights.output_weight.data(),
             &normed,
             self.config.vocab_size,
@@ -1472,6 +1504,8 @@ impl Model {
             weights,
             raw_weights: None,
             raw_output_weight: None,
+            quantized_embedding: None,
+            quantized_output: None,
             kv_cache,
             quantized_kv_cache,
             backend,
@@ -1529,7 +1563,15 @@ impl Model {
         // Build fused Q8_0 weights by concatenating bytes for shared-input
         // projections. This is done once at load time so forward() can use
         // a single matvec call instead of 3 (QKV) or 2 (gate/up).
-        if !raw.is_empty() && raw[0].wq.format == WeightFormat::Q8_0 {
+        //
+        // Qwen3 decode multiplies each projection separately with f32
+        // activations and never reads the fused copies, and its batched
+        // prefill kernel computes every output row independently, so the
+        // fused bytes would only duplicate the projections in memory.
+        if !raw.is_empty()
+            && raw[0].wq.format == WeightFormat::Q8_0
+            && self.config.architecture != Architecture::Qwen3
+        {
             let fused: Vec<FusedLayerWeights> = raw
                 .iter()
                 .map(|rw| {
@@ -1542,7 +1584,7 @@ impl Model {
                     qkv_data.extend_from_slice(&rw.wk.data);
                     qkv_data.extend_from_slice(&rw.wv.data);
                     let qkv = RawWeight {
-                        data: qkv_data,
+                        data: qkv_data.into(),
                         format: rw.wq.format,
                         num_rows: rw.wq.num_rows + rw.wk.num_rows + rw.wv.num_rows,
                         blocks_per_row: rw.wq.blocks_per_row,
@@ -1554,7 +1596,7 @@ impl Model {
                     gate_up_data.extend_from_slice(&rw.w_gate.data);
                     gate_up_data.extend_from_slice(&rw.w_up.data);
                     let gate_up = RawWeight {
-                        data: gate_up_data,
+                        data: gate_up_data.into(),
                         format: rw.w_gate.format,
                         num_rows: rw.w_gate.num_rows + rw.w_up.num_rows,
                         blocks_per_row: rw.w_gate.blocks_per_row,
@@ -1585,6 +1627,54 @@ impl Model {
     /// Returns `true` if a raw quantized output weight has been set.
     pub fn has_raw_output_weight(&self) -> bool {
         self.raw_output_weight.is_some()
+    }
+
+    /// Keep the token embedding packed as Q8_0 instead of f32.
+    ///
+    /// Each lookup dequantizes one row, producing exactly the values of the
+    /// f32 table, so `weights.token_embedding` may then be an empty
+    /// placeholder. CPU only: GPU-resident upload is skipped while set.
+    pub fn set_quantized_token_embedding(&mut self, rw: RawWeight) -> Result<(), ModelError> {
+        self.check_vocab_matrix(&rw, "token embedding")?;
+        self.quantized_embedding = Some(rw);
+        Ok(())
+    }
+
+    /// Compute the output projection (lm_head) from packed Q8_0 weights with
+    /// f32 activations, bit-identical to the dequantized f32 path, so
+    /// `weights.output_weight` may then be an empty placeholder. For tied
+    /// models, pass a clone of the embedding weight: clones share bytes.
+    /// CPU only: GPU-resident upload is skipped while set.
+    pub fn set_quantized_output_weight(&mut self, rw: RawWeight) -> Result<(), ModelError> {
+        self.check_vocab_matrix(&rw, "output projection")?;
+        self.quantized_output = Some(rw);
+        Ok(())
+    }
+
+    /// Returns `true` if the token embedding or output projection is packed.
+    pub fn has_quantized_vocab_weights(&self) -> bool {
+        self.quantized_embedding.is_some() || self.quantized_output.is_some()
+    }
+
+    fn check_vocab_matrix(&self, rw: &RawWeight, what: &str) -> Result<(), ModelError> {
+        let rows = self.config.vocab_size;
+        let blocks = self.config.hidden_dim / Q8_0_BLOCK_SIZE;
+        let valid = rw.format == WeightFormat::Q8_0
+            && blocks * Q8_0_BLOCK_SIZE == self.config.hidden_dim
+            && rw.num_rows == rows
+            && rw.blocks_per_row == blocks
+            && rows
+                .checked_mul(blocks)
+                .and_then(|n| n.checked_mul(Q8_0_BLOCK_BYTES))
+                == Some(rw.data.len());
+        if valid {
+            Ok(())
+        } else {
+            Err(ModelError::InvalidWeights(format!(
+                "{what} must be Q8_0 with {rows} rows of {} columns",
+                self.config.hidden_dim
+            )))
+        }
     }
 
     /// Build fused f32 weight matrices for the CPU f32 path.
@@ -1623,6 +1713,10 @@ impl Model {
     /// readback, reading logits only at the end.
     pub fn upload_weights_to_gpu(&self) {
         if !self.backend.supports_gpu_forward() {
+            return;
+        }
+        if self.has_quantized_vocab_weights() {
+            log::warn!("GPU upload skipped: packed embedding/output weights are CPU-only");
             return;
         }
         let raw = match &self.raw_weights {
@@ -1829,9 +1923,8 @@ impl Model {
         // command encoder submission. Only the final logits are read back to CPU.
         // This avoids ~90+ CPU↔GPU round-trips per token.
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
-            let embed_data = self.weights.token_embedding.data();
-            let embed_offset = token_id as usize * dim;
-            let token_embed = &embed_data[embed_offset..embed_offset + dim];
+            let token_embed = self.embed_token(token_id);
+            let token_embed = token_embed.as_slice();
             let seq_len = self.kv_cache.len() + 1;
 
             if let Some(mut logits) = self.backend.forward_single_token_gpu(
@@ -1897,7 +1990,8 @@ impl Model {
                     &mut self.forward_buffers.logits,
                 );
             } else {
-                matvec_into(
+                output_matvec_into(
+                    self.quantized_output.as_ref(),
                     self.weights.output_weight.data(),
                     &self.forward_buffers.final_normed,
                     vocab_size,
@@ -1906,7 +2000,8 @@ impl Model {
                 );
             }
         } else {
-            matvec_into(
+            output_matvec_into(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &self.forward_buffers.final_normed,
                 vocab_size,
@@ -1960,9 +2055,8 @@ impl Model {
         let vocab_size = self.config.vocab_size;
 
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
-            let embed_data = self.weights.token_embedding.data();
-            let embed_offset = token_id as usize * dim;
-            let token_embed = &embed_data[embed_offset..embed_offset + dim];
+            let token_embed = self.embed_token(token_id);
+            let token_embed = token_embed.as_slice();
             let seq_len = self.kv_cache.len() + 1;
 
             let maybe_logits = self
@@ -2071,7 +2165,8 @@ impl Model {
                 );
                 matvec_argmax_q8_0_preq(&row.data, &self.forward_buffers.output_q8, row.num_rows)
             } else {
-                matvec_argmax_f32(
+                output_argmax_f32(
+                    self.quantized_output.as_ref(),
                     self.weights.output_weight.data(),
                     &self.forward_buffers.final_normed,
                     vocab_size,
@@ -2079,7 +2174,8 @@ impl Model {
                 )
             }
         } else {
-            matvec_argmax_f32(
+            output_argmax_f32(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &self.forward_buffers.final_normed,
                 vocab_size,
@@ -2117,9 +2213,7 @@ impl Model {
         let kv_dim = num_kv_heads * head_dim;
 
         // Token embedding lookup
-        let embed_data = self.weights.token_embedding.data();
-        let offset = token_id as usize * dim;
-        let mut x = Tensor::from_vec(embed_data[offset..offset + dim].to_vec(), &[dim]).unwrap();
+        let mut x = Tensor::from_vec(self.embed_token(token_id), &[dim]).unwrap();
 
         // `forward_layers` is the single-token decode path.  Even though
         // `CpuBackend` now supports `batched_dequant_matmul`, it's strictly a
@@ -2803,16 +2897,10 @@ impl Model {
 
         // Embed all tokens: x_batch [seq_len * dim], row-major (row = token position)
         let t_embed = self.tick();
-        let mut x_batch: Vec<f32> = {
-            let embed_data = self.weights.token_embedding.data();
-            tokens
-                .iter()
-                .flat_map(|&tok| {
-                    let off = tok as usize * dim;
-                    embed_data[off..off + dim].iter().copied()
-                })
-                .collect()
-        };
+        let mut x_batch: Vec<f32> = vec![0.0; seq_len * dim];
+        for (row, &tok) in x_batch.chunks_exact_mut(dim).zip(tokens) {
+            self.embed_token_into(tok, row);
+        }
         record_phase!(self, t_embed, embed_ms);
 
         // Per-layer K/V tensors computed locally (used for causal attention;
@@ -3264,7 +3352,8 @@ impl Model {
             matvec_q8_0_preq_into(&row.data, &preq, row.num_rows, &mut out);
             out
         } else {
-            matvec(
+            output_matvec(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &normed_final,
                 config.vocab_size,
@@ -3320,16 +3409,10 @@ impl Model {
         let seq_len = tokens.len();
 
         let t_embed = self.tick();
-        let mut x_batch: Vec<f32> = {
-            let embed_data = self.weights.token_embedding.data();
-            tokens
-                .iter()
-                .flat_map(|&tok| {
-                    let off = tok as usize * dim;
-                    embed_data[off..off + dim].iter().copied()
-                })
-                .collect()
-        };
+        let mut x_batch: Vec<f32> = vec![0.0; seq_len * dim];
+        for (row, &tok) in x_batch.chunks_exact_mut(dim).zip(tokens) {
+            self.embed_token_into(tok, row);
+        }
         record_phase!(self, t_embed, embed_ms);
 
         let num_layers = config.num_layers;
@@ -3741,7 +3824,8 @@ impl Model {
             matvec_q8_0_preq_into(&row.data, &preq, row.num_rows, &mut out);
             out
         } else {
-            matvec(
+            output_matvec(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &normed_final,
                 config.vocab_size,
@@ -3860,9 +3944,7 @@ impl Model {
         let kv_dim = num_kv_heads * head_dim;
 
         // Token embedding lookup
-        let embed_data = self.weights.token_embedding.data();
-        let offset = token_id as usize * dim;
-        let mut x = Tensor::from_vec(embed_data[offset..offset + dim].to_vec(), &[dim]).unwrap();
+        let mut x = Tensor::from_vec(self.embed_token(token_id), &[dim]).unwrap();
 
         // Single-token decode: `use_raw` is reserved for GPU-resident weights.
         // CPU `batched_dequant_matmul` is strictly a prefill/multi-batch
@@ -4447,7 +4529,8 @@ impl Model {
                     &mut self.forward_buffers.logits,
                 );
             } else {
-                matvec_into(
+                output_matvec_into(
+                    self.quantized_output.as_ref(),
                     self.weights.output_weight.data(),
                     &self.forward_buffers.final_normed,
                     config.vocab_size,
@@ -4456,7 +4539,8 @@ impl Model {
                 );
             }
         } else {
-            matvec_into(
+            output_matvec_into(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &self.forward_buffers.final_normed,
                 config.vocab_size,
@@ -4516,9 +4600,7 @@ impl Model {
         let kv_dim = num_kv_heads * head_dim;
 
         // Token embedding lookup
-        let embed_data = self.weights.token_embedding.data();
-        let offset = token_id as usize * dim;
-        let mut x = Tensor::from_vec(embed_data[offset..offset + dim].to_vec(), &[dim]).unwrap();
+        let mut x = Tensor::from_vec(self.embed_token(token_id), &[dim]).unwrap();
 
         // Single-token decode: `use_raw` is reserved for GPU-resident weights.
         // CPU `batched_dequant_matmul` is strictly a prefill/multi-batch
@@ -5087,7 +5169,8 @@ impl Model {
                     &mut self.forward_buffers.logits,
                 );
             } else {
-                matvec_into(
+                output_matvec_into(
+                    self.quantized_output.as_ref(),
                     self.weights.output_weight.data(),
                     &self.forward_buffers.final_normed,
                     vocab_size,
@@ -5096,7 +5179,8 @@ impl Model {
                 );
             }
         } else {
-            matvec_into(
+            output_matvec_into(
+                self.quantized_output.as_ref(),
                 self.weights.output_weight.data(),
                 &self.forward_buffers.final_normed,
                 vocab_size,
@@ -9046,6 +9130,267 @@ pub fn matvec_argmax_f32(mat: &[f32], vec: &[f32], rows: usize, cols: usize) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Q8_0 weights evaluated as if dequantized to f32
+// ---------------------------------------------------------------------------
+//
+// These kernels let the token embedding and output projection stay packed in
+// Q8_0 (borrowed from a memory-mapped file) while producing results that are
+// bit-identical to the f32 path that dequantizes the whole matrix up front:
+// each weight is reconstructed as `q as f32 * scale`, exactly like the loader,
+// and every dot product keeps the f32 kernel's accumulation order.
+
+/// Rows dequantized per scratch tile by [`matvec_q8_0_dequant`]: small enough
+/// to stay in cache, large enough to amortize the f32 kernel's call overhead.
+const Q8_0_DEQUANT_TILE_ROWS: usize = 256;
+
+/// Validate a packed Q8_0 matrix and return its bytes per row.
+///
+/// # Panics
+/// Panics unless `cols` is a multiple of 32 and `weight_len` is exactly
+/// `rows * (cols / 32) * 34`.
+fn q8_0_bytes_per_row(weight_len: usize, rows: usize, cols: usize) -> usize {
+    assert_eq!(
+        cols % Q8_0_BLOCK_SIZE,
+        0,
+        "Q8_0 columns must align to blocks"
+    );
+    let bytes_per_row = (cols / Q8_0_BLOCK_SIZE)
+        .checked_mul(Q8_0_BLOCK_BYTES)
+        .expect("Q8_0 row size overflow");
+    assert_eq!(
+        weight_len,
+        rows.checked_mul(bytes_per_row)
+            .expect("Q8_0 matrix size overflow"),
+        "Q8_0 weight length mismatch"
+    );
+    bytes_per_row
+}
+
+/// Dequantize consecutive Q8_0 blocks into `out` (`out.len()` must be
+/// `blocks * 32`). Bit-identical to the GGUF loader's dequantization.
+#[inline]
+pub fn dequant_q8_0_row_into(bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(
+        bytes.len() / Q8_0_BLOCK_BYTES * Q8_0_BLOCK_SIZE,
+        out.len(),
+        "Q8_0 row length mismatch"
+    );
+    for (block, values) in bytes
+        .chunks_exact(Q8_0_BLOCK_BYTES)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_SIZE))
+    {
+        let scale = f16_to_f32_inline(u16::from_le_bytes([block[0], block[1]]));
+        for (value, &q) in values.iter_mut().zip(&block[2..]) {
+            *value = q as i8 as f32 * scale;
+        }
+    }
+}
+
+/// `matvec` (or `matvec_into` when `into` is true) over a Q8_0 matrix,
+/// dequantizing a tile of rows at a time into a small scratch buffer.
+///
+/// Each output row is computed by the same f32 kernel as the dequantized
+/// path, so results match it without holding a `rows * cols` f32 copy:
+/// bit for bit on targets whose kernel handles each row independently
+/// (NEON on iOS/Android, AVX2, scalar, WASM). On macOS, Accelerate's
+/// `sgemv` can round a call's trailing rows differently depending on the
+/// row count, so values there agree to within a few ulps.
+fn matvec_q8_0_dequant_impl(
+    weight: &[u8],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+    output: &mut [f32],
+    into: bool,
+) {
+    let bytes_per_row = q8_0_bytes_per_row(weight.len(), rows, cols);
+    assert_eq!(output.len(), rows, "Q8_0 output length mismatch");
+    assert!(vec.len() >= cols, "Q8_0 input length mismatch");
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let tile = |index: usize, out: &mut [f32], scratch: &mut Vec<f32>| {
+        let first = index * Q8_0_DEQUANT_TILE_ROWS;
+        let count = out.len();
+        scratch.resize(count * cols, 0.0);
+        let bytes = &weight[first * bytes_per_row..(first + count) * bytes_per_row];
+        for (row, values) in bytes
+            .chunks_exact(bytes_per_row)
+            .zip(scratch.chunks_exact_mut(cols))
+        {
+            dequant_q8_0_row_into(row, values);
+        }
+        if into {
+            matvec_into(scratch, vec, count, cols, out);
+        } else {
+            out.copy_from_slice(&matvec(scratch, vec, count, cols));
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        output
+            .par_chunks_mut(Q8_0_DEQUANT_TILE_ROWS)
+            .enumerate()
+            .for_each_init(Vec::new, |scratch, (index, out)| tile(index, out, scratch));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut scratch = Vec::new();
+        for (index, out) in output.chunks_mut(Q8_0_DEQUANT_TILE_ROWS).enumerate() {
+            tile(index, out, &mut scratch);
+        }
+    }
+}
+
+/// [`matvec`] over a packed Q8_0 matrix; equal to `matvec` on its f32
+/// dequantization.
+pub fn matvec_q8_0_dequant(weight: &[u8], vec: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut output = vec![0.0f32; rows];
+    matvec_q8_0_dequant_impl(weight, vec, rows, cols, &mut output, false);
+    output
+}
+
+/// [`matvec_into`] over a packed Q8_0 matrix; equal to `matvec_into` on its
+/// f32 dequantization.
+pub fn matvec_q8_0_dequant_into(
+    weight: &[u8],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+    output: &mut [f32],
+) {
+    matvec_q8_0_dequant_impl(weight, vec, rows, cols, output, true);
+}
+
+/// Sequential dot products of four Q8_0 rows with `vec`, interleaved for
+/// instruction-level parallelism. Each lane performs exactly the operations
+/// of [`matvec_argmax_f32`] on the dequantized row, in the same order.
+#[inline(always)]
+fn dot4_q8_0_dequant_seq(rows: [&[u8]; 4], vec: &[f32]) -> [f32; 4] {
+    let mut sums = [0.0f32; 4];
+    for (block, x) in vec.chunks_exact(Q8_0_BLOCK_SIZE).enumerate() {
+        let offset = block * Q8_0_BLOCK_BYTES;
+        let mut scales = [0.0f32; 4];
+        let mut quants: [&[u8]; 4] = [&[]; 4];
+        for k in 0..4 {
+            let b = &rows[k][offset..offset + Q8_0_BLOCK_BYTES];
+            scales[k] = f16_to_f32_inline(u16::from_le_bytes([b[0], b[1]]));
+            quants[k] = &b[2..];
+        }
+        for (j, &xj) in x.iter().enumerate() {
+            for k in 0..4 {
+                sums[k] += (quants[k][j] as i8 as f32 * scales[k]) * xj;
+            }
+        }
+    }
+    sums
+}
+
+/// Argmax of a packed Q8_0 matrix times `vec`, without a logits buffer.
+///
+/// Returns exactly what [`matvec_argmax_f32`] returns for the matrix's f32
+/// dequantization (including the first-maximum tie rule), while reading a
+/// quarter of the bytes and running rows in parallel on native targets.
+pub fn matvec_argmax_q8_0_dequant(
+    weight: &[u8],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (usize, f32) {
+    let bytes_per_row = q8_0_bytes_per_row(weight.len(), rows, cols);
+    assert!(vec.len() >= cols, "Q8_0 input length mismatch");
+    let vec = &vec[..cols];
+    let row = |r: usize| &weight[r * bytes_per_row..(r + 1) * bytes_per_row];
+    // Scan rows [start, end) in order, keeping the first strict maximum.
+    let scan = |start: usize, end: usize| -> (usize, f32) {
+        let mut best = (start, f32::NEG_INFINITY);
+        let mut consider = |r: usize, value: f32| {
+            if value > best.1 {
+                best = (r, value);
+            }
+        };
+        let mut r = start;
+        while r + 4 <= end {
+            let sums = dot4_q8_0_dequant_seq([row(r), row(r + 1), row(r + 2), row(r + 3)], vec);
+            for (k, value) in sums.into_iter().enumerate() {
+                consider(r + k, value);
+            }
+            r += 4;
+        }
+        while r < end {
+            consider(r, dot4_q8_0_dequant_seq([row(r); 4], vec)[0]);
+            r += 1;
+        }
+        best
+    };
+    // Combine per-chunk winners in row order with the same strict `>` rule,
+    // so the result matches a single sequential scan.
+    let combine = |a: (usize, f32), b: (usize, f32)| if b.1 > a.1 { b } else { a };
+    const CHUNK_ROWS: usize = 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        let chunks = rows.div_ceil(CHUNK_ROWS);
+        let winners: Vec<(usize, f32)> = (0..chunks)
+            .into_par_iter()
+            .map(|c| scan(c * CHUNK_ROWS, ((c + 1) * CHUNK_ROWS).min(rows)))
+            .collect();
+        winners.into_iter().fold((0, f32::NEG_INFINITY), combine)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0..rows.div_ceil(CHUNK_ROWS))
+            .map(|c| scan(c * CHUNK_ROWS, ((c + 1) * CHUNK_ROWS).min(rows)))
+            .fold((0, f32::NEG_INFINITY), combine)
+    }
+}
+
+/// Output projection into `output`: packed Q8_0 when `quantized` is set,
+/// otherwise the f32 matrix. Both give the same values.
+fn output_matvec_into(
+    quantized: Option<&RawWeight>,
+    mat: &[f32],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+    output: &mut [f32],
+) {
+    match quantized {
+        Some(q) => matvec_q8_0_dequant_into(&q.data, vec, rows, cols, output),
+        None => matvec_into(mat, vec, rows, cols, output),
+    }
+}
+
+/// Allocating form of [`output_matvec_into`], matching [`matvec`].
+fn output_matvec(
+    quantized: Option<&RawWeight>,
+    mat: &[f32],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Vec<f32> {
+    match quantized {
+        Some(q) => matvec_q8_0_dequant(&q.data, vec, rows, cols),
+        None => matvec(mat, vec, rows, cols),
+    }
+}
+
+/// Greedy output projection, matching [`matvec_argmax_f32`].
+fn output_argmax_f32(
+    quantized: Option<&RawWeight>,
+    mat: &[f32],
+    vec: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (usize, f32) {
+    match quantized {
+        Some(q) => matvec_argmax_q8_0_dequant(&q.data, vec, rows, cols),
+        None => matvec_argmax_f32(mat, vec, rows, cols),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Q4_K direct quantized matvec
 // ---------------------------------------------------------------------------
 //
@@ -12885,5 +13230,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic Q8_0 matrix with varied scales (including a subnormal)
+    /// and its f32 dequantization from the loader's formula.
+    fn q8_0_matrix(rows: usize, cols: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut bytes = Vec::with_capacity(rows * cols / 32 * 34);
+        for block in 0..rows * cols / 32 {
+            let scale: u16 = if block == 5 {
+                0x0003 // subnormal f16
+            } else {
+                0x1800 + (next() % 0x1400) as u16 // ~1e-4 .. ~0.06
+            };
+            bytes.extend_from_slice(&scale.to_le_bytes());
+            bytes.extend((0..32).map(|_| next() as u8));
+        }
+        let mut f32s = vec![0.0; rows * cols];
+        for (row, out) in bytes.chunks_exact(34).zip(f32s.chunks_exact_mut(32)) {
+            let scale = f16_to_f32_inline(u16::from_le_bytes([row[0], row[1]]));
+            for (o, &q) in out.iter_mut().zip(&row[2..]) {
+                *o = (q as i8) as f32 * scale;
+            }
+        }
+        (bytes, f32s)
+    }
+
+    #[test]
+    fn q8_0_dequant_kernels_match_f32_path_bit_for_bit() {
+        for (rows, cols) in [(1, 32), (7, 64), (257, 96), (1031, 128), (2050, 1024)] {
+            let (bytes, dense) = q8_0_matrix(rows, cols, rows as u64 * 31 + cols as u64);
+            let vec: Vec<f32> = (0..cols)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+                .collect();
+
+            let mut row = vec![0.0; cols];
+            for r in [0, rows / 2, rows - 1] {
+                dequant_q8_0_row_into(
+                    &bytes[r * cols / 32 * 34..(r + 1) * cols / 32 * 34],
+                    &mut row,
+                );
+                assert_eq!(row, dense[r * cols..(r + 1) * cols]);
+            }
+
+            // Bit-exact wherever the f32 kernel computes each row on its own.
+            // macOS Accelerate may round the last rows of a call differently
+            // depending on the row count, so allow a few ulps there.
+            let check = |actual: &[f32], expected: &[f32], what: &str| {
+                for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                    if cfg!(target_os = "macos") {
+                        assert!(
+                            (a - e).abs() <= 1e-6 * e.abs().max(1.0),
+                            "{what} {rows}x{cols} row {i}: {a} vs {e}"
+                        );
+                    } else {
+                        assert_eq!(a.to_bits(), e.to_bits(), "{what} {rows}x{cols} row {i}");
+                    }
+                }
+            };
+            let expected = matvec(&dense, &vec, rows, cols);
+            let actual = matvec_q8_0_dequant(&bytes, &vec, rows, cols);
+            check(&actual, &expected, "matvec");
+            let mut expected_into = vec![0.0; rows];
+            matvec_into(&dense, &vec, rows, cols, &mut expected_into);
+            let mut actual_into = vec![0.0; rows];
+            matvec_q8_0_dequant_into(&bytes, &vec, rows, cols, &mut actual_into);
+            check(&actual_into, &expected_into, "matvec_into");
+
+            let (idx, val) = matvec_argmax_f32(&dense, &vec, rows, cols);
+            let (q_idx, q_val) = matvec_argmax_q8_0_dequant(&bytes, &vec, rows, cols);
+            assert_eq!(
+                (q_idx, q_val.to_bits()),
+                (idx, val.to_bits()),
+                "argmax {rows}x{cols}"
+            );
+        }
+    }
+
+    #[test]
+    fn q8_0_argmax_keeps_first_maximum_across_chunks() {
+        // Identical rows in different parallel chunks: the first must win.
+        let (one, _) = q8_0_matrix(1, 64, 7);
+        let rows = 3000;
+        let mut bytes = Vec::new();
+        for _ in 0..rows {
+            bytes.extend_from_slice(&one);
+        }
+        let vec = vec![1.0; 64];
+        let (idx, _) = matvec_argmax_q8_0_dequant(&bytes, &vec, rows, 64);
+        assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn packed_vocab_weights_reject_wrong_shapes() {
+        let config = crate::config::ModelConfig {
+            hidden_dim: 64,
+            intermediate_dim: 64,
+            vocab_size: 4,
+            num_layers: 0,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            max_seq_len: 4,
+            ..crate::config::ModelConfig::default()
+        };
+        let empty = Tensor::from_vec(Vec::new(), &[0]).unwrap();
+        let mut model = Model::new(
+            config,
+            ModelWeights {
+                token_embedding: empty.clone(),
+                layers: Vec::new(),
+                output_norm: Tensor::from_vec(vec![1.0; 64], &[64]).unwrap(),
+                output_weight: empty,
+            },
+        );
+        let (bytes, _) = q8_0_matrix(4, 64, 3);
+        let raw = |rows, data: Vec<u8>| RawWeight {
+            data: data.into(),
+            format: WeightFormat::Q8_0,
+            num_rows: rows,
+            blocks_per_row: 2,
+        };
+        assert!(model
+            .set_quantized_token_embedding(raw(4, bytes.clone()))
+            .is_ok());
+        assert!(model
+            .set_quantized_output_weight(raw(3, bytes.clone()))
+            .is_err());
+        assert!(model
+            .set_quantized_output_weight(raw(4, bytes[..bytes.len() - 1].to_vec()))
+            .is_err());
     }
 }

@@ -497,7 +497,7 @@ impl GgufFile {
                     .max(1) as usize;
                 let blocks_per_row = col_elements.div_ceil(weights_per_block);
                 RawWeight {
-                    data: raw,
+                    data: raw.into(),
                     format,
                     num_rows,
                     blocks_per_row,
@@ -633,7 +633,7 @@ impl GgufFile {
                     .max(1) as usize;
                 let blocks_per_row = col_elements.div_ceil(weights_per_block);
                 RawWeight {
-                    data: raw_bytes.to_vec(),
+                    data: raw_bytes.to_vec().into(),
                     format,
                     num_rows,
                     blocks_per_row,
@@ -700,7 +700,7 @@ impl GgufFile {
                     .max(1) as usize;
                 let blocks_per_row = col_elements.div_ceil(weights_per_block);
                 RawWeight {
-                    data: raw,
+                    data: raw.into(),
                     format,
                     num_rows,
                     blocks_per_row,
@@ -746,7 +746,7 @@ impl GgufFile {
         let blocks_per_row = col_elements.div_ceil(weights_per_block);
 
         Ok(Some(RawWeight {
-            data: raw,
+            data: raw.into(),
             format,
             num_rows,
             blocks_per_row,

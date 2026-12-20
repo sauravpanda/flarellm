@@ -18,6 +18,8 @@
 pub mod gguf;
 pub mod inspect;
 pub mod lora;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mmap;
 pub mod progressive;
 pub mod quantize;
 mod rope_layout;
@@ -31,5 +33,5 @@ pub use quantize::QuantFormat;
 pub use safetensors::{SafeTensorsError, SafeTensorsFile};
 pub use weights::{
     infer_model_config_from_safetensors, load_model_weights, load_model_weights_from_safetensors,
-    load_model_weights_with_progress,
+    load_model_weights_with_progress, load_model_weights_zero_copy, ZeroCopyWeights,
 };
