@@ -1590,7 +1590,7 @@ mod tests {
                         })
                         .collect();
                     // Bias towards closing so documents finish.
-                    for b in [b'"', b']', b'}', b',', b'0'] {
+                    for &b in b"\"]},0" {
                         logits[b as usize] += 4.0;
                     }
                     logits[0] += 8.0;
