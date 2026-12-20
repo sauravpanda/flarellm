@@ -25,6 +25,13 @@ const ropeRun = (gpu, forceF32 = false, qwen = false) => new Promise((resolve, r
   worker.onerror = e => { finish(); reject(new Error(e.message)); };
   worker.postMessage({ gpu, forceF32, qwen });
 });
+const opfsProbe = () => new Promise(resolve => {
+  const worker = new Worker('./opfs-probe.mjs', { type: 'module' });
+  const timer = setTimeout(() => { worker.terminate(); resolve({ usable: false, reason: 'OPFS probe timed out' }); }, 30000);
+  const finish = data => { clearTimeout(timer); worker.terminate(); resolve(data); };
+  worker.onmessage = ({ data }) => finish(data);
+  worker.onerror = e => finish({ usable: false, reason: e.message || 'OPFS probe worker failed' });
+});
 window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chromium' } = {}) => {
   const report = { passed: false, platform: navigator.platform, userAgent: navigator.userAgent,
     stages: [], metrics: { backend: 'cpu', informational: true }, coverage: { chromium: 'not run', firefox: 'not run', webkit: 'not run', [browser]: 'running',
@@ -114,17 +121,28 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('download abort and reload');
     // Disable the model origin, then construct a fresh worker. WASM/tokenizer
     // remain online here; run.mjs checks a fully offline start afterwards.
-    await fetch('/__model_offline', { method: 'POST' });
-    try {
-      assert((await fetch('/model.gguf')).status === 503, 'Model origin is still available');
-      flare.dispose();
-      const sources = [];
-      flare = await Flare.init({ ...config, onProgress: (loaded, total, info) => sources.push(`${info.asset}:${info.source}`) });
-      assert((await flare.loadModel('/model.gguf')).source === 'cache', 'Model not loaded from cache');
-      assert(sources.includes('model:cache') && !sources.includes('model:network'), `Cache progress ${sources}`);
-      equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Cached model generation');
-    } finally { await fetch('/__model_online', { method: 'POST' }); }
-    record('fresh worker model-cache reuse with model origin unavailable');
+    // When WebKit has no usable worker OPFS (seen in Playwright's Linux build
+    // in CI), the SDK falls back to Cache Storage, which WebKit does not share
+    // between workers; the stage is then reported as skipped with the probe's
+    // error. A browser with usable OPFS must pass it.
+    const opfs = await opfsProbe();
+    report.modelCacheStore = opfs.usable ? 'opfs' : `unusable: ${opfs.reason}`;
+    if (browser === 'webkit' && !opfs.usable) {
+      record('fresh worker model-cache reuse with model origin unavailable',
+        { status: 'skipped', reason: `WebKit worker OPFS unusable (${opfs.reason}); Cache Storage fallback is not shared between workers` });
+    } else {
+      await fetch('/__model_offline', { method: 'POST' });
+      try {
+        assert((await fetch('/model.gguf')).status === 503, 'Model origin is still available');
+        flare.dispose();
+        const sources = [];
+        flare = await Flare.init({ ...config, onProgress: (loaded, total, info) => sources.push(`${info.asset}:${info.source}`) });
+        assert((await flare.loadModel('/model.gguf')).source === 'cache', 'Model not loaded from cache');
+        assert(sources.includes('model:cache') && !sources.includes('model:network'), `Cache progress ${sources}`);
+        equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Cached model generation');
+      } finally { await fetch('/__model_online', { method: 'POST' }); }
+      record('fresh worker model-cache reuse with model origin unavailable');
+    }
     flare.dispose();
     await rejects(flare.generate(options), 'DISPOSED');
     record('disposal');
@@ -163,7 +181,8 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
       }
       report.coverage.gpu = 'passed';
     }
-    report.coverage[browser] = 'passed';
+    const skipped = report.stages.filter(stage => stage.status === 'skipped').map(stage => stage.name);
+    report.coverage[browser] = skipped.length ? `passed; skipped: ${skipped.join(', ')}` : 'passed';
     report.passed = true;
   } catch (error) {
     report.error = { message: error.message, stack: error.stack };

@@ -108,16 +108,22 @@ headless shell exposes no system adapter on macOS. Results on 2026-12-19:
 | Chromium 145, CPU | CI (Linux), local macOS 27.0.1 (M1 Max) | Pass |
 | Chromium 145, Apple Metal WebGPU | local M1 Max, `--gpu-system` | Pass: GPU fixture, f32 KV, adapter/device/pipeline/dispatch faults. The adapter offers `subgroups`; the device does not request it |
 | Firefox 146 (Playwright) | CI (Linux) | Run in CI. Locally the Playwright Firefox build hangs at startup on macOS 27.0.1 (`RenderCompositorSWGL failed mapping default framebuffer`), with or without its sandbox, so it is a local skip |
-| WebKit 26 (Playwright) | CI (Linux), local macOS | Pass, except the offline service-worker phase (skipped) |
+| WebKit 26 (Playwright) | CI (Linux), local macOS | Pass, except the offline service-worker phase (skipped); on Linux, model-cache reuse is also skipped (no usable worker OPFS) |
 
-WebKit notes. An ephemeral Playwright WebKit context rejects OPFS (`UnknownError`)
-and does not share Cache Storage between workers, so `run.mjs` uses a persistent
-profile for WebKit. In that profile OPFS works but Cache Storage drops writes,
-which the app-shell service worker of the offline phase depends on; that phase is
-recorded as skipped. On macOS, WebKit keeps OPFS outside the profile directory,
-so the driver clears origin storage before each run. Running WebKit uncovered an
-SDK bug, now fixed: WebKit implements only `FileSystemHandle.move(directory,
-name)`, and the one-argument call broke every cached download in Safari.
+WebKit notes. An ephemeral Playwright WebKit context rejects OPFS
+(`UnknownError`) and does not share Cache Storage between workers, so `run.mjs`
+uses a persistent profile for WebKit. In that profile OPFS works but Cache
+Storage drops writes, which the app-shell service worker of the offline phase
+depends on; that phase is recorded as skipped. On macOS, WebKit keeps OPFS
+outside the profile directory, so the driver clears origin storage before each
+run. Running WebKit uncovered an SDK bug, now fixed: WebKit implements only
+`FileSystemHandle.move(directory, name)`, and the one-argument call broke every
+cached download in Safari. Before the cache-reuse stage, `opfs-probe.mjs` checks
+worker OPFS the way the SDK uses it. If WebKit has no usable OPFS (Playwright's
+Linux build in CI), the SDK falls back to Cache Storage, which WebKit does not
+share between workers, so the stage is recorded as `skipped` with the probe's
+error and `modelCacheStore` in the report gives the reason. Any other browser,
+or WebKit with usable OPFS, must pass it.
 
 ### Fixture and assertions
 

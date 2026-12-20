@@ -35,6 +35,7 @@ try {
   await cp(join(source, 'tests/browser/fixture.json'), join(consumer, 'fixture.json'));
   await cp(join(source, 'tests/browser/gpu-regression.mjs'), join(consumer, 'gpu-regression.mjs'));
   await cp(join(source, 'tests/browser/probe-worker.mjs'), join(consumer, 'probe-worker.mjs'));
+  await cp(join(source, 'tests/browser/opfs-probe.mjs'), join(consumer, 'opfs-probe.mjs'));
   for (const name of ['offline.html', 'offline.mjs', 'offline-sw.js']) {
     await cp(join(source, 'tests/browser', name), join(consumer, name));
   }

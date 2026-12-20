@@ -141,10 +141,12 @@ try {
   // Playwright's WebKit build on macOS cannot host the app-shell service
   // worker: Cache Storage drops writes in a persistent profile and is not
   // shared between workers in an ephemeral one, and an offline reload fails
-  // with an internal error. The SDK's own OPFS cache was already exercised by
-  // the cache-reuse stage above.
+  // with an internal error. The SDK's own OPFS cache is exercised by the
+  // cache-reuse stage above when worker OPFS is usable.
   if (browserName === 'webkit') {
-    report.offline = { skipped: 'Playwright WebKit Cache Storage/service-worker limitation; OPFS model cache covered by runCI' };
+    const opfs = report.result?.modelCacheStore === 'opfs' ? 'OPFS model cache covered by runCI'
+      : `OPFS model cache not covered either (${report.result?.modelCacheStore ?? 'unknown'})`;
+    report.offline = { skipped: `Playwright WebKit Cache Storage/service-worker limitation; ${opfs}` };
   } else {
     // Fully offline start (#532): warm the SDK caches online, then stop the
     // server and take the browser offline. The page and SDK modules come from
