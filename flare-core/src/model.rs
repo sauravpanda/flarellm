@@ -9168,6 +9168,10 @@ fn q8_0_bytes_per_row(weight_len: usize, rows: usize, cols: usize) -> usize {
 
 /// Dequantize consecutive Q8_0 blocks into `out` (`out.len()` must be
 /// `blocks * 32`). Bit-identical to the GGUF loader's dequantization.
+// `as_chunks` needs Rust 1.88; the Docker builder and flare-loader's
+// rust-version are 1.85. `unknown_lints` keeps older clippy quiet about the
+// newer lint name.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[inline]
 pub fn dequant_q8_0_row_into(bytes: &[u8], out: &mut [f32]) {
     debug_assert_eq!(
@@ -9175,9 +9179,10 @@ pub fn dequant_q8_0_row_into(bytes: &[u8], out: &mut [f32]) {
         out.len(),
         "Q8_0 row length mismatch"
     );
-    let (blocks, _) = bytes.as_chunks::<Q8_0_BLOCK_BYTES>();
-    let (outputs, _) = out.as_chunks_mut::<Q8_0_BLOCK_SIZE>();
-    for (block, values) in blocks.iter().zip(outputs) {
+    for (block, values) in bytes
+        .chunks_exact(Q8_0_BLOCK_BYTES)
+        .zip(out.chunks_exact_mut(Q8_0_BLOCK_SIZE))
+    {
         let scale = f16_to_f32_inline(u16::from_le_bytes([block[0], block[1]]));
         for (value, &q) in values.iter_mut().zip(&block[2..]) {
             *value = q as i8 as f32 * scale;
@@ -9265,10 +9270,14 @@ pub fn matvec_q8_0_dequant_into(
 /// Sequential dot products of four Q8_0 rows with `vec`, interleaved for
 /// instruction-level parallelism. Each lane performs exactly the operations
 /// of [`matvec_argmax_f32`] on the dequantized row, in the same order.
+// `as_chunks` needs Rust 1.88; the Docker builder and flare-loader's
+// rust-version are 1.85. `unknown_lints` keeps older clippy quiet about the
+// newer lint name.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[inline(always)]
 fn dot4_q8_0_dequant_seq(rows: [&[u8]; 4], vec: &[f32]) -> [f32; 4] {
     let mut sums = [0.0f32; 4];
-    for (block, x) in vec.as_chunks::<Q8_0_BLOCK_SIZE>().0.iter().enumerate() {
+    for (block, x) in vec.chunks_exact(Q8_0_BLOCK_SIZE).enumerate() {
         let offset = block * Q8_0_BLOCK_BYTES;
         let mut scales = [0.0f32; 4];
         let mut quants: [&[u8]; 4] = [&[]; 4];
@@ -13233,6 +13242,10 @@ mod tests {
 
     /// Deterministic Q8_0 matrix with varied scales (including a subnormal)
     /// and its f32 dequantization from the loader's formula.
+    // `as_chunks` needs Rust 1.88; the Docker builder and flare-loader's
+    // rust-version are 1.85. `unknown_lints` keeps older clippy quiet about the
+    // newer lint name.
+    #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
     fn q8_0_matrix(rows: usize, cols: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
         let mut state = seed;
         let mut next = || {
@@ -13252,9 +13265,7 @@ mod tests {
             bytes.extend((0..32).map(|_| next() as u8));
         }
         let mut f32s = vec![0.0; rows * cols];
-        let (blocks, _) = bytes.as_chunks::<34>();
-        let (outputs, _) = f32s.as_chunks_mut::<32>();
-        for (row, out) in blocks.iter().zip(outputs) {
+        for (row, out) in bytes.chunks_exact(34).zip(f32s.chunks_exact_mut(32)) {
             let scale = f16_to_f32_inline(u16::from_le_bytes([row[0], row[1]]));
             for (o, &q) in out.iter_mut().zip(&row[2..]) {
                 *o = (q as i8) as f32 * scale;
