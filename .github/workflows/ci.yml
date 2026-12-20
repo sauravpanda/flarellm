@@ -84,11 +84,19 @@ jobs:
         run: node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
       - name: Generate and verify pinned browser fixture
         run: python3 flare-web/tests/browser/make_ci_fixture.py /tmp/flare-consumer
-      - name: Install pinned Chromium
+      - name: Install pinned Chromium, Firefox and WebKit
         working-directory: flare-web
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox webkit
       - name: Run packaged CPU inference in Chromium without GPU
         run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer
+      - name: Run packaged CPU inference in Firefox
+        env:
+          BROWSER_ARTIFACTS: browser-artifacts/firefox
+        run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer --browser=firefox
+      - name: Run packaged CPU inference in WebKit
+        env:
+          BROWSER_ARTIFACTS: browser-artifacts/webkit
+        run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer --browser=webkit
       - name: Verify required-adapter failure reporting
         env:
           BROWSER_ARTIFACTS: browser-artifacts/missing-adapter
@@ -104,6 +112,49 @@ jobs:
         with:
           name: browser-cpu-${{ github.run_attempt }}
           path: browser-artifacts/
+          if-no-files-found: warn
+
+  perf:
+    name: Performance check (synthetic fixture)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Build WASM (release) and the native benchmark
+        run: |
+          wasm-pack build flare-web --target web --release
+          cargo build --release -p flarellm-server --example release_bench
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build the SDK and install the packed tarball
+        run: |
+          npm ci --prefix flare-web
+          npm run build:sdk --prefix flare-web
+          node .github/scripts/check_wasm_package.mjs /tmp/flare-consumer
+      - name: Generate the benchmark fixture
+        run: python3 benchmarks/make_bench_fixture.py /tmp/bench-fixture.gguf
+      - name: Install Chromium
+        working-directory: flare-web
+        run: npx playwright install --with-deps chromium
+      - name: Benchmark native CPU and browser WASM CPU (5 runs each)
+        run: >-
+          node benchmarks/run.mjs --consumer /tmp/flare-consumer --runs 5
+          --targets native,browser-cpu --model fixture=/tmp/bench-fixture.gguf
+          --prompt 64 --decode 128 --long 1024 --out perf.json
+      - name: Compare with the variance-derived baseline
+        run: node benchmarks/check.mjs perf.json
+      - name: Save benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-${{ github.run_attempt }}
+          path: perf.json
           if-no-files-found: warn
 
   doc:

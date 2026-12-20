@@ -7,22 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.3.0] - not yet published
+
+Release candidate for the npm package (#447). The version is set in
+`flare-web/package.json`; publishing happens when a `flare-web-v0.3.0` GitHub
+release is created. Upgrading from 0.2.21:
+
+- New: the worker-backed SDK (`import { Flare } from '@sauravpanda/flare'`) and
+  the `./worker` entry. 0.2.x shipped only the low-level WASM bindings.
+- The package root still exports the low-level bindings (including the default
+  `init`), now alongside the SDK; `@sauravpanda/flare/wasm` exports only the
+  bindings.
+- Browser WebGPU decoding must use the async API (`next_token_async`).
+- Browser Q4_0 models are refused at preflight (#529).
+
+The entries below also cover the Rust crates, which are versioned separately.
+
 ### Added
 - Lower native memory: `flarellm-native` memory-maps the GGUF and uses packed weights in place (`flare_loader::mmap`, `load_model_weights_zero_copy`, `WeightBytes`), keeps a Q8_0 token embedding and output projection packed (`Model::set_quantized_token_embedding` / `set_quantized_output_weight`, bit-identical to the f32 tables), stops building unused fused copies for Qwen3, and clears only the used part of the KV cache. Qwen3-0.6B Q8_0 peak RSS drops from 2.8x to 1.25x the file size with identical greedy tokens; `flare-native/examples/peak_rss.rs` measures it
-- Constrained JSON generation: a bounded JSON Schema subset compiled to a byte-level matcher that masks logits before sampling, in `flare_core::json_constraint` / `Generator::set_json_constraint`, the browser SDK (`jsonSchema`, `jsonComplete`, `json`) and the server (`response_format: json_schema`). Schema and vocabulary errors are recoverable (the model stays loaded); truncated output is never marked complete ([JSON.md](JSON.md), #524)
-- Browser SDK cooperative cancellation (#520): generation prefills in ~100 ms chunks (`FlareEngine.begin_stream_chunked` / `prefill_step`, backed by `Model::forward_prefill_chunk`) and yields between chunks and decode steps, so `cancel()` stops without terminating the worker and the model stays loaded. Termination remains a fallback after `cancelTimeoutMs` (default 2000 ms) and for cancelling a load. `cancel()` now returns a promise that resolves when the instance accepts a new request.
-- Fully offline start (#532): with `cache: true` the SDK keeps the WASM binary (verified against its build-time SHA-256 in `pkg/flare_web_manifest.js`) and the tokenizer (re-hashed on every read, optional `tokenizerSha256`) in OPFS next to the model; `offline: true` never uses the network and fails with reason `OFFLINE` for a missing file; `Flare.assetUrls()` lists the SDK modules for an app's service worker. Browser CI now stops the server, takes the browser offline and runs init → load → generate.
-- `flare.countTokens(text | { prompt } | { message, system } | { messages })` counts in the worker, including the chat template and BOS for requests; `flare.contextLength` and `flare.modelLoaded` getters; `loadModel` resolves to `{ contextLength, loadMs, source }`.
+- Constrained JSON generation: a bounded JSON Schema subset compiled to a byte-level matcher that masks logits before sampling, in `flare_core::json_constraint` / `Generator::set_json_constraint`, the browser SDK (`jsonSchema`, `jsonComplete`, `json`) and the server (`response_format: json_schema`). Schema and vocabulary errors are recoverable (the model stays loaded); truncated output is never marked complete ([JSON.md](JSON.md), #524, #552)
+- Browser SDK cooperative cancellation (#520): generation prefills in ~100 ms chunks (`FlareEngine.begin_stream_chunked` / `prefill_step`, backed by `Model::forward_prefill_chunk`) and yields between chunks and decode steps, so `cancel()` stops without terminating the worker and the model stays loaded (#551). Termination remains a fallback after `cancelTimeoutMs` (default 2000 ms) and for cancelling a load. `cancel()` now returns a promise that resolves when the instance accepts a new request.
+- Fully offline start (#532): with `cache: true` the SDK keeps the WASM binary (verified against its build-time SHA-256 in `pkg/flare_web_manifest.js`) and the tokenizer (re-hashed on every read, optional `tokenizerSha256`) in OPFS next to the model; `offline: true` never uses the network and fails with reason `OFFLINE` for a missing file; `Flare.assetUrls()` lists the SDK modules for an app's service worker. Browser CI now stops the server, takes the browser offline and runs init → load → generate (#551).
+- `flare.countTokens(text | { prompt } | { message, system } | { messages })` counts in the worker, including the chat template and BOS for requests; `flare.contextLength` and `flare.modelLoaded` getters; `loadModel` resolves to `{ contextLength, loadMs, source }` (#551).
 - `GenerationResult.timings`: load, TTFT, prefill and decode tokens per second, and total time.
 - `onProgress(loaded, total, { asset, source })` names the file (`wasm`, `tokenizer`, `model`) and whether it came from the cache or the network.
-- GGUF preflight: `Flare.inspectModel(url)` reads only the GGUF header (HTTP Range, or a cancelled stream without Range) and reports architecture, quantization, context, tokenizer, CPU/WebGPU compatibility and a peak-memory estimate with recommendations; `load` refuses unsupported models (e.g. browser Q4_0, #529) before downloading (#523)
-- `ModelManager` download/cache: resumable downloads (Range + ETag/Last-Modified), manifest size/SHA-256 verification, atomic publish, quota checks, LRU eviction and delete controls; `contextLength`, `manifest`, `evict` and `preflight` SDK options; `FlareEngine.load_with_context` (#523)
+- GGUF preflight: `Flare.inspectModel(url)` reads only the GGUF header (HTTP Range, or a cancelled stream without Range) and reports architecture, quantization, context, tokenizer, CPU/WebGPU compatibility and a peak-memory estimate with recommendations; `load` refuses unsupported models (e.g. browser Q4_0, #529) before downloading (#523, #547)
+- `ModelManager` download/cache: resumable downloads (Range + ETag/Last-Modified), manifest size/SHA-256 verification, atomic publish, quota checks, LRU eviction and delete controls; `contextLength`, `manifest`, `evict` and `preflight` SDK options; `FlareEngine.load_with_context` (#523, #547)
 - Worker-backed browser SDK in `@sauravpanda/flare`: `Flare.init`, `loadModel`, `generate`, `chat`, `reset`, `cancel`, `dispose`, structured `FlareError` codes, and `./wasm` and `./worker` package entry points (#535). Not yet in a published npm release (#447).
 - Packaged-browser CI: real worker inference in Chromium on the installed tarball, plus a weekly SwiftShader WebGPU job and a Mesa software-Vulkan GPU job (#537).
 - Qwen3-0.6B Q8_0 inference on native and WASM CPU, with pinned llama.cpp and tokenizer parity tests (#540). Experimental bounded-decision API (#541–#543).
 - FlareKit: iOS/macOS Swift package with verified model caching and native Qwen3 CPU generation (#544).
 - ARM NEON f32-activation projections for Qwen3 (#545).
-- README support matrix (architecture × quantization × backend, plus browsers) based on the repository's tests and CI (#522).
+- README support matrix (architecture × quantization × backend, plus browsers) based on the repository's tests and CI (#522, #546).
+- Typed public Rust API on `NativeEngine` (`flarellm-native`): `load`, `begin` / `prefill` / `next` with UTF-8-safe text steps, `reset`, and `EngineError` (#550). README documents it with the GGUF tokenizers, JSON output and the text-assistant example (#553).
+- Native hosts build a GPT-2 byte-level BPE tokenizer from the tokens and merges embedded in a GGUF when no `tokenizer.json` is given (SmolLM2, Qwen); unsupported tokenizer types fail with an error (#549).
+- `examples/text-assistant`: a private, no-bundler browser app (summarize, rewrite, action items) on the worker SDK with a pinned, SHA-256-verified SmolLM2-135M model and task evaluations (#548).
+- Native benchmark harness `flare-bench` (median/p90 over N runs, raw samples, per-op decode profile), `scripts/bench_vs_llamacpp.sh`, browser `run.mjs --bench`, and `scripts/record_baseline.sh`, which records run conditions and refuses a busy machine (#557).
 - `docs/release-status.md`: audit of the #520 and #532 acceptance criteria.
 - `@aspect/flare` npm package: automated publishing workflow triggered on GitHub releases; `npm pack --dry-run` validation added to WASM CI job (#52)
 - `FlareProgressiveLoader` WASM export: fetch a GGUF model from a URL with streaming byte-level download progress (#50)
@@ -47,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Q4_K_M, Q6_K, Q5_K dequantization support (#12, #45, #60)
 
 ### Changed
+- Native engine memory-maps GGUF weights and keeps the embedding and `lm_head` packed instead of materializing f32 copies, lowering peak memory for Qwen3-0.6B Q8_0 (#554).
+- Release benchmark harness (`benchmarks/run.mjs`, `release_bench` example, #556): native CPU, browser WASM CPU and WebGPU load/TTFT/prefill/decode, single-pass vs chunked prefill on a long prompt, and peak memory (process-tree RSS, WASM heap, `measureUserAgentSpecificMemory`). CI runs it on a synthetic fixture (`perf` job, report-only until a variance-derived baseline is recorded).
+- npm publish workflow: tag/version check, tarball content check, and `npm publish --dry-run` on pull requests and manual runs; real publishes only from a `flare-web-v<version>` release (#556).
+- Browser CI runs the packaged SDK checks in Firefox and WebKit as well as Chromium (`run.mjs --browser=`); `--gpu-system` uses full Chromium so macOS exposes the Metal adapter. On Linux WebKit, which has no usable worker OPFS, model-cache reuse is a reported skip (#556).
 - Browser SDK: invalid sampling options and prompts that exceed the context fail with reasons `INVALID_OPTIONS` / `CONTEXT_OVERFLOW` and keep the worker and model loaded instead of discarding them.
 - The text-assistant example counts tokens with `countTokens` instead of a second main-thread tokenizer, and Stop no longer reloads the model.
 - README roadmap and features now report delivered scope: LoRA is merge-only (no hot-swap), WebNN is detection-only, P2P provides `embed_token`/`output_projection` primitives without orchestration, OPFS helpers are low-level (the SDK uses Cache Storage), subgroup shaders are unvalidated, and `flare-edge` streaming is buffered (#522).
@@ -62,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `eval` import from the generated WASM bindings: layer-load logging used `js_sys::eval` and now calls `console.debug` through `web-sys`.
 
 ### Fixed
+- Single-submit GPU decode reused one pooled uniform buffer for several dispatches, so they read the last-written parameters; on Metal native decode returned non-finite logits. Each dispatch now has its own uniform (#555).
+- `e2e_bench` never fell back to the tied `token_embd.weight` output head, so SmolLM2 numbers used the f32 path (#557).
 - Final prompt token processed twice during generation (#533).
 - Generated WASM JavaScript syntax from nested rustdoc comments (#534).
 - WebGPU attention exceeding workgroup storage limits; failed GPU decode now falls back to CPU instead of sampling zero logits (#536).

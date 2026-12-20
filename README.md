@@ -77,8 +77,8 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
    ([tests/browser/README.md](flare-web/tests/browser/README.md)).
 4. The weekly SwiftShader job compares WebGPU decode logits with CPU (f16 and
    forced-f32 KV) and runs fault regressions. **Prefill runs on CPU.** WebGPU
-   prefill parity, other quantizations, physical GPUs, Firefox and Safari are
-   not covered.
+   prefill parity, other quantizations, physical GPUs in CI, and WebGPU in
+   Firefox and Safari are not covered.
 5. Native and WASM CPU match a pinned llama.cpp reference on a small
    redistributable fixture in CI (`flare-loader/tests/qwen3.rs`, browser runner).
    The full Qwen3-0.6B Q8_0 model is an opt-in test (`QWEN3_GGUF`). The browser
@@ -109,10 +109,11 @@ Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md]
 
 | Environment | Status |
 |---|---|
-| Chromium 145 (Playwright, Linux and macOS), WASM CPU | Tested in CI (Linux) and manually (macOS) |
+| Chromium 145 (Playwright), WASM CPU | Tested in CI (Linux) and locally (macOS) |
 | Chromium + SwiftShader WebGPU | Tested weekly in CI. Software adapter only |
-| Chrome with a physical GPU (Metal) | Manual runs only. Not in CI |
-| Firefox, Safari / WebKit | Not tested |
+| Chromium 145 + Apple Metal WebGPU (M1 Max) | Packaged checks pass locally (`run.mjs --gpu-system`), including CPU/GPU logit parity and GPU fault recovery. Not in CI (no physical-GPU runner) |
+| Firefox 146 (Playwright), WASM CPU | Tested in CI (Linux). Does not start on the macOS 27 beta host (Playwright's Firefox build). WebGPU not tested |
+| WebKit 26 (Playwright), WASM CPU | Tested in CI (Linux) and locally (macOS). The offline service-worker step is skipped because Playwright's WebKit drops Cache Storage writes. The SDK's OPFS model cache passes on macOS; on Linux CI worker OPFS is unusable, so model-cache reuse is a reported skip. WebGPU and Safari itself not tested |
 | Mobile browsers | Not tested |
 | iOS / macOS native (FlareKit, Qwen3 Q8_0 CPU) | Tested on macOS and the iOS simulator in CI. Physical iPhone not qualified ([apple/README.md](apple/README.md)) |
 

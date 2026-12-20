@@ -282,7 +282,7 @@ export class MemoryModelStore implements ModelStore {
 }
 
 interface OpfsWritable { write(data: Uint8Array | string): Promise<void>; seek(position: number): Promise<void>; close(): Promise<void>; abort(): Promise<void> }
-interface OpfsFileHandle { getFile(): Promise<File>; createWritable(options?: { keepExistingData?: boolean }): Promise<OpfsWritable>; move?(name: string): Promise<void> }
+interface OpfsFileHandle { getFile(): Promise<File>; createWritable(options?: { keepExistingData?: boolean }): Promise<OpfsWritable>; move?(directory: OpfsDirectory, name: string): Promise<void> }
 interface OpfsDirectory {
   getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileHandle>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsDirectory>;
@@ -325,7 +325,8 @@ export class OpfsModelStore implements ModelStore {
     const source = await this.handle(from);
     if (!source) throw new Error(`No such file: ${from}`);
     await this.remove(to);
-    if (source.move) { await source.move(to); return; }
+    // WebKit implements only the two-argument form; Chromium accepts both.
+    if (source.move) { await source.move(await this.root(), to); return; }
     const writable = await (await this.handle(to, true))!.createWritable();
     const reader = (await source.getFile()).stream().getReader();
     try {

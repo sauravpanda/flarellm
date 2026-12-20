@@ -1,11 +1,12 @@
 // Portable CI driver. Local interactive testing can call runCI via Chrome CDP.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, copyFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
 
 const here = dirname(fileURLToPath(import.meta.url));
 // Throughput benchmark mode (see bench-driver.mjs); skips the CI checks below.
@@ -17,6 +18,12 @@ const consumer = resolve(process.argv[2] || '/tmp/flare-consumer');
 const output = resolve(process.env.BROWSER_ARTIFACTS || 'browser-artifacts');
 const systemGpu = process.argv.includes('--gpu-system');
 const gpu = systemGpu || process.argv.includes('--gpu');
+// --browser=chromium (default) | firefox | webkit. Firefox and WebKit run the
+// CPU path only; GPU flags are Chromium-specific.
+const browserName = process.argv.find(arg => arg.startsWith('--browser='))?.slice(10) || 'chromium';
+const engines = { chromium, firefox, webkit };
+if (!engines[browserName]) throw new Error(`Unknown --browser=${browserName}`);
+if (gpu && browserName !== 'chromium') throw new Error('--gpu/--gpu-system are Chromium-only');
 // Optional local full-source check; ordinary CI needs only the committed subset.
 const originalTokenizer = process.env.ORIGINAL_TOKENIZER_JSON;
 const realModel = process.env.REFERENCE_MODEL_GGUF;
@@ -24,10 +31,10 @@ const realReference = process.env.REFERENCE_LOGITS_JSON;
 const qwen = process.env.REFERENCE_ARCHITECTURE === 'qwen3';
 const port = Number(process.env.BROWSER_PORT || 8520);
 await mkdir(output, { recursive: true });
-let browser, server, context, page;
+let browser, server, context, page, profile;
 const logs = [];
 const pageErrors = [];
-const report = { passed: false, node: process.version, platform: process.platform,
+const report = { passed: false, node: process.version, platform: process.platform, browserName,
   gpuRequested: gpu, adapterDisabled: process.argv.includes('--disable-adapter'), backend: gpu ? (systemGpu ? 'system WebGPU adapter' : 'SwiftShader software Vulkan (correctness only)') : 'CPU/WASM, GPU disabled' };
 try {
   const fixture = JSON.parse(await readFile(resolve(consumer, 'fixture.json'), 'utf8'));
@@ -58,11 +65,24 @@ try {
     assert(attempt < 100, 'Consumer server did not start');
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  browser = await chromium.launch({ headless: true, args: gpu && !process.argv.includes('--disable-adapter')
-    ? (systemGpu ? ['--enable-unsafe-webgpu'] : ['--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'])
-    : ['--disable-gpu', '--disable-features=WebGPU'] });
-  report.browser = browser.version();
-  context = await browser.newContext();
+  if (browserName === 'webkit') {
+    // An ephemeral WebKit context rejects OPFS and does not share Cache
+    // Storage between workers, so the cache stages need a real profile.
+    profile = await mkdtemp(resolve(tmpdir(), 'flare-webkit-'));
+    context = await webkit.launchPersistentContext(profile, { headless: true });
+    report.browser = `WebKit (Playwright ${browserName})`;
+  } else {
+    browser = browserName === 'chromium'
+      // The headless shell has no system adapter on macOS; full Chromium's new
+      // headless mode does.
+      ? await chromium.launch({ headless: true, ...(systemGpu ? { channel: 'chromium' } : {}), args: gpu && !process.argv.includes('--disable-adapter')
+        ? (systemGpu ? ['--enable-unsafe-webgpu'] : ['--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'])
+        : ['--disable-gpu', '--disable-features=WebGPU'] })
+      // Firefox: keep the CPU job adapter-free, as with Chromium's flags.
+      : await firefox.launch({ headless: true, firefoxUserPrefs: { 'dom.webgpu.enabled': false } });
+    report.browser = `${browserName} ${browser.version()}`;
+    context = await browser.newContext();
+  }
   await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
   page = await context.newPage();
   page.on('console', message => logs.push(`console ${message.type()}: ${message.text()}`));
@@ -70,8 +90,15 @@ try {
   page.on('requestfailed', request => logs.push(`requestfailed: ${request.url()} ${request.failure()?.errorText}`));
   await page.goto(url);
   await page.waitForFunction(() => typeof window.runCI === 'function');
+  // Start from empty origin storage: Playwright's WebKit on macOS keeps OPFS
+  // outside the profile directory, so it survives between runs.
+  await page.evaluate(async () => {
+    const root = await navigator.storage?.getDirectory?.().catch(() => null);
+    if (root) for await (const name of root.keys()) await root.removeEntry(name, { recursive: true });
+    for (const key of await caches.keys()) await caches.delete(key);
+  });
   // The timeout also bounds a stuck worker or WASM request.
-  await page.evaluate(options => { window.runCI(options); }, { gpu, originalTokenizer: Boolean(originalTokenizer) && !qwen });
+  await page.evaluate(options => { window.runCI(options); }, { gpu, originalTokenizer: Boolean(originalTokenizer) && !qwen, browser: browserName });
   await page.waitForFunction(() => window.ciValidation, null, { timeout: 180000 });
   report.result = await page.evaluate(() => window.ciValidation);
   assert(report.result.passed, JSON.stringify(report.result.error));
@@ -116,35 +143,51 @@ try {
     await page.screenshot({ path: resolve(output, 'routing-demo.png'), fullPage: true });
     await page.locator('#dispose').click();
   }
-  // Fully offline start (#532): warm the SDK caches online, then stop the
-  // server and take the browser offline. The page and SDK modules come from
-  // an app-shell service worker; WASM, tokenizer and model must come from
-  // the SDK's own OPFS cache.
-  await page.goto(`${url}/offline.html`);
-  await page.waitForFunction(() => typeof window.prepareOffline === 'function');
-  report.offlineWarmup = await page.evaluate(() => window.prepareOffline());
-  assert(report.offlineWarmup.controlled, 'Offline page is not controlled by its service worker');
-  assert(!report.offlineWarmup.wasmInShell, 'The app shell must not hold the WASM for this check');
-  const exited = new Promise(resolve => server.once('exit', resolve));
-  server.kill();
-  await exited;
-  await context.setOffline(true);
-  const network = [];
-  context.on('requestfinished', async request => {
-    const response = await request.response().catch(() => null);
-    if (!response?.fromServiceWorker()) network.push(request.url());
-  });
-  await page.reload();
-  await page.waitForFunction(() => typeof window.runOffline === 'function');
-  report.offline = await page.evaluate(() => window.runOffline());
-  report.offline.networkRequests = network;
-  assert(report.offline.passed, JSON.stringify(report.offline.error));
-  assert.equal(report.offline.online, false, 'Browser context is not offline');
-  assert.deepEqual(network, [], 'Requests reached the network while offline');
+  // Playwright's WebKit build on macOS cannot host the app-shell service
+  // worker: Cache Storage drops writes in a persistent profile and is not
+  // shared between workers in an ephemeral one, and an offline reload fails
+  // with an internal error. The SDK's own OPFS cache is exercised by the
+  // cache-reuse stage above when worker OPFS is usable.
+  if (browserName === 'webkit') {
+    const opfs = report.result?.modelCacheStore === 'opfs' ? 'OPFS model cache covered by runCI'
+      : `OPFS model cache not covered either (${report.result?.modelCacheStore ?? 'unknown'})`;
+    report.offline = { skipped: `Playwright WebKit Cache Storage/service-worker limitation; ${opfs}` };
+  } else {
+    // Fully offline start (#532): warm the SDK caches online, then stop the
+    // server and take the browser offline. The page and SDK modules come from
+    // an app-shell service worker; WASM, tokenizer and model must come from
+    // the SDK's own OPFS cache.
+    await page.goto(`${url}/offline.html`);
+    await page.waitForFunction(() => typeof window.prepareOffline === 'function');
+    report.offlineWarmup = await page.evaluate(() => window.prepareOffline());
+    assert(report.offlineWarmup.controlled, 'Offline page is not controlled by its service worker');
+    assert(!report.offlineWarmup.wasmInShell, 'The app shell must not hold the WASM for this check');
+    const exited = new Promise(resolve => server.once('exit', resolve));
+    server.kill();
+    await exited;
+    await context.setOffline(true);
+    const network = [];
+    context.on('requestfinished', async request => {
+      const response = await request.response().catch(() => null);
+      if (!response?.fromServiceWorker()) network.push(request.url());
+    });
+    await page.reload();
+    await page.waitForFunction(() => typeof window.runOffline === 'function');
+    report.offline = await page.evaluate(() => window.runOffline());
+    report.offline.networkRequests = network;
+    assert(report.offline.passed, JSON.stringify(report.offline.error));
+    assert.equal(report.offline.online, false, 'Browser context is not offline');
+    assert.deepEqual(network, [], 'Requests reached the network while offline');
+  }
   if (!gpu) {
     const adapter = await page.evaluate(async () => Boolean(await navigator.gpu?.requestAdapter()));
-    assert.equal(adapter, false, 'CPU fallback job unexpectedly has a GPU adapter');
-    report.cpuWithoutAdapter = 'passed';
+    // Playwright's WebKit exposes no switch to hide WebGPU; the SDK still runs
+    // with backend: 'cpu', so record the adapter instead of failing.
+    if (browserName === 'webkit') report.cpuWithoutAdapter = adapter ? 'skipped: WebKit adapter present, CPU backend forced' : 'passed';
+    else {
+      assert.equal(adapter, false, 'CPU fallback job unexpectedly has a GPU adapter');
+      report.cpuWithoutAdapter = 'passed';
+    }
   }
   assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join('; ')}`);
   report.passed = true;
@@ -155,6 +198,8 @@ try {
   if (page) await page.screenshot({ path: resolve(output, 'browser.png'), fullPage: true }).catch(error => logs.push(String(error)));
   if (context) await context.tracing.stop({ path: resolve(output, 'trace.zip') }).catch(error => logs.push(String(error)));
   await browser?.close();
+  if (!browser) await context?.close().catch(() => {});
+  if (profile) await rm(profile, { recursive: true, force: true });
   server?.kill();
   await writeFile(resolve(output, 'result.json'), JSON.stringify(report, null, 2));
   await writeFile(resolve(output, 'browser.log'), logs.join('\n'));

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initSync, inspect_gguf_header } from '../pkg/flare_web.js';
-import { ModelManager, MemoryModelStore, inspectGguf, assertLoadable } from '../dist/models.js';
+import { ModelManager, MemoryModelStore, OpfsModelStore, inspectGguf, assertLoadable } from '../dist/models.js';
 import { Sha256, sha256Hex } from '../dist/sha256.js';
 import { FlareError } from '../dist/errors.js';
 
@@ -318,4 +318,38 @@ test('list, delete, evict and clear manage cached models', async () => {
   await m.download(URL_A);
   await m.clear();
   assert.deepEqual(await m.store.list(), []);
+});
+
+// WebKit implements only FileSystemHandle.move(directory, name); a one-argument
+// call throws "Not enough arguments" and broke every cached download in Safari.
+test('OPFS rename uses the two-argument move that WebKit requires', async () => {
+  const files = new Map();
+  const dir = {
+    async getFileHandle(name, { create } = {}) {
+      if (!files.has(name)) { if (!create) throw Object.assign(new Error('missing'), { name: 'NotFoundError' }); files.set(name, ''); }
+      return {
+        async getFile() { return new Blob([files.get(name)]); },
+        async createWritable() { let data = ''; return { async write(c) { data += c; }, async close() { files.set(name, data); }, async abort() {}, async seek() {} }; },
+        async move(destination, newName) {
+          if (arguments.length < 2) throw new TypeError('Not enough arguments');
+          assert.equal(destination, dir);
+          files.set(newName, files.get(name)); files.delete(name);
+        },
+      };
+    },
+    async getDirectoryHandle() { return dir; },
+    async removeEntry(name) { if (!files.delete(name)) throw Object.assign(new Error('missing'), { name: 'NotFoundError' }); },
+    async *keys() { yield* files.keys(); },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { storage: { getDirectory: async () => dir } } });
+  try {
+    const store = new OpfsModelStore('test');
+    await store.writeText('a.part', 'payload');
+    await store.rename('a.part', 'a');
+    assert.deepEqual(await store.list(), ['a']);
+    assert.equal(await (await store.read('a')).text(), 'payload');
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor); else delete globalThis.navigator;
+  }
 });

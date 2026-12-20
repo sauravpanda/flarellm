@@ -1,25 +1,48 @@
 name: Publish to npm
 
+# Publishes @sauravpanda/flare only for a published GitHub release whose tag is
+# flare-web-v<version>, or a manual dispatch with dry_run unchecked. Pull
+# requests that touch the package run the same build and an
+# `npm publish --dry-run`, so publishing problems surface before a release.
 on:
   release:
     types: [published]
+  pull_request:
+    paths:
+      - ".github/workflows/npm-publish.yml"
+      - ".github/scripts/check_npm_tarball.mjs"
+      - "flare-web/package.json"
+      - "flare-web/package-lock.json"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run — build and pack but do not publish"
+        description: "Dry run — build, pack and `npm publish --dry-run`, but do not publish"
         type: boolean
         default: true
 
 jobs:
   publish:
     name: Build WASM and publish @sauravpanda/flare
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write  # for npm provenance
+      id-token: write  # npm provenance (only used by the real publish)
+    env:
+      PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(node -p "require('./flare-web/package.json').version")
+          if [ "$TAG" != "flare-web-v$version" ]; then
+            echo "Release tag $TAG does not match flare-web/package.json version $version (expected flare-web-v$version)"
+            exit 1
+          fi
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -38,7 +61,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
       - name: Build and test browser SDK
@@ -46,13 +69,23 @@ jobs:
           npm ci --prefix flare-web
           npm run build:sdk --prefix flare-web
           npm run test:sdk --prefix flare-web
-      - name: Pack (dry run inspection)
+
+      - name: Check tarball contents
+        run: node .github/scripts/check_npm_tarball.mjs flare-web ${{ env.PUBLISH == 'true' && '--require-unpublished' || '' }}
+
+      - name: Install the tarball in a consumer and import every entry point
+        run: node .github/scripts/check_wasm_package.mjs
+
+      # The SDK was built above; skip prepublishOnly so the published files are
+      # exactly the ones that were tested.
+      - name: Publish (dry run)
+        if: env.PUBLISH != 'true'
         working-directory: flare-web
-        run: npm pack --dry-run
+        run: npm publish --dry-run --ignore-scripts --access public
 
       - name: Publish to npm
-        if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+        if: env.PUBLISH == 'true'
         working-directory: flare-web
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --ignore-scripts --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

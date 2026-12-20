@@ -101,7 +101,9 @@ def main() -> int:
 
     # Pick the baseline entry that most closely matches the current model id.
     # Fall back to the first non-underscore-prefixed key if we can't tell.
-    model_keys = [k for k in baseline.keys() if not k.startswith("_")]
+    # "ci" (fixture regression check) and "reference" (documented release
+    # measurements) are read by benchmarks/check.mjs, not by this script.
+    model_keys = [k for k in baseline.keys() if not k.startswith("_") and k not in ("ci", "reference")]
     if not model_keys:
         print("baseline.json has no model entries — nothing to compare.")
         return 0
