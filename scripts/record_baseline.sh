@@ -63,10 +63,13 @@ HOST="${HOST_LABEL:-$(echo "$CPU" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z
 NATIVE_JSON="benchmarks/native/$DATE-$HOST.json"
 BROWSER_JSON="benchmarks/browser/$DATE-$HOST.json"
 
-REPS="${REPS:-5}" HOST_LABEL="$HOST" ./scripts/bench_vs_llamacpp.sh "${MODELS[@]}"
+# --chunked adds ppN-chunked rows: the TTFT cost of the SDK's cancellable prefill.
+REPS="${REPS:-5}" HOST_LABEL="$HOST" FLARE_ARGS="${FLARE_ARGS:---chunked}" \
+  ./scripts/bench_vs_llamacpp.sh "${MODELS[@]}"
 
 if [ "${SKIP_BROWSER:-0}" != 1 ]; then
-  BENCH_OUT="$BROWSER_JSON" node flare-web/tests/browser/run.mjs "$CONSUMER" --bench
+  BENCH_OUT="$BROWSER_JSON" BENCH_CHUNKED="${BENCH_CHUNKED:-1536}" \
+    node flare-web/tests/browser/run.mjs "$CONSUMER" --bench
 else
   BROWSER_JSON=""
 fi

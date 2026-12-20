@@ -305,11 +305,15 @@ Qwen3-0.6B Q8_0 (`models/Qwen3-0.6B-Q8_0.gguf` with
 `models/qwen3-0.6b-tokenizer.json`), prompts of 128/512/2048 tokens, 64
 generated tokens, 3 measured runs after one warmup, both backends. Override
 with `BENCH_MODELS`, `BENCH_PROMPTS`, `BENCH_GEN`, `BENCH_BACKENDS`,
-`BENCH_REPS`, `BENCH_WARMUP`, `BENCH_OUT` (see `bench-driver.mjs`). Use
-`BENCH_HEADED=1` if headless Chromium exposes no WebGPU adapter.
+`BENCH_REPS`, `BENCH_WARMUP`, `BENCH_CHUNKED`, `BENCH_OUT` (see
+`bench-driver.mjs`). The bench runs full Chromium in new headless mode
+(`BENCH_CHANNEL=chromium`; an empty value selects Playwright's headless shell,
+which refuses `measureUserAgentSpecificMemory`). Use `BENCH_HEADED=1` if
+headless Chromium exposes no WebGPU adapter.
 
-Each model is first downloaded into the SDK's persistent (OPFS) cache, then
-reloaded from it by a fresh worker; that cached load is the one reported.
+Storage is emptied before each model x backend, so `firstLoad` is a cold
+download from the local server. The model is then reloaded from the SDK's OPFS
+cache by a fresh worker; that cached load is the timed one.
 Prompts are deterministic word salad trimmed with `countTokens` to the target
 length (BOS included). Generation is greedy. Reported per test: TTFT, prefill
 tok/s and decode tok/s from the SDK's `GenerationTimings`, and inter-token
@@ -318,3 +322,16 @@ included), each as median and p90 (slow tail). The adapter's vendor,
 architecture, features and key limits are recorded. Output goes to
 `benchmarks/browser/<date>-<host>.json`; compare it with
 `./scripts/check_perf_regression.sh --browser`.
+
+Each SDK row also has `memory`: the browser process tree's idle and peak RSS
+(`treeRss`), the SDK worker's WASM heap high-water mark (`wasmHeapBytes`) and
+`measureUserAgentSpecificMemory()` (`uaMemoryBytes`, or `uaMemoryError`); the
+bench server sends COOP/COEP (`serve.py --isolate`) so the page is isolated.
+Method and limits: [BENCHMARKS.md](../../../BENCHMARKS.md#peak-memory-method-and-limits).
+
+Engine rows (`"api": "engine"`, `bench-engine-worker.mjs`) time the WASM
+bindings on token IDs on the CPU: they run for a model without a tokenizer
+(the CI fixture) and, with `BENCH_CHUNKED=N`, compare one-pass prefill of N
+tokens (`ppN`) with the SDK's chunked, cancellable prefill (`ppN-chunked`,
+same chunk sizing and yields as `worker.ts`) and check both pick the same first
+token.

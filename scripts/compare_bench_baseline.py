@@ -53,10 +53,12 @@ def native_metrics(doc: dict) -> dict[str, dict[str, float]]:
 def browser_metrics(doc: dict) -> dict[str, dict[str, dict[str, float]]]:
     out: dict[str, dict[str, dict[str, float]]] = {}
     for r in doc.get("results", []):
-        if r.get("error"):
+        if r.get("error") or r.get("skipped"):
             continue
         mid = r.get("model") or model_id(r.get("file", ""))
-        dst = out.setdefault(mid, {}).setdefault(r["backend"], {})
+        # Engine-level rows (token IDs, no tokenizer) are not SDK numbers.
+        backend = r["backend"] + ("-engine" if r.get("api") == "engine" else "")
+        dst = out.setdefault(mid, {}).setdefault(backend, {})
         for t in r.get("tests", []):
             if "prefillTokS" not in t:  # skipped or failed test
                 continue

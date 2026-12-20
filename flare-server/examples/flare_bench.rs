@@ -22,6 +22,10 @@
 //!       --greedy          decode with the fused-argmax path instead of full logits
 //!       --profile         after measuring, run one profiled pp and tg and print
 //!                         per-op time per token (matvec/attention/logits/GPU)
+//!       --chunked         also measure every ppN as `ppN-chunked`: the browser
+//!                         SDK's cooperative prefill (adaptive chunks sized to
+//!                         ~100 ms, see flare-web/js/worker.ts), so the TTFT
+//!                         cost of cancellable prefill is measured
 //!   -o, --output PATH     JSON output [benchmarks/native/<date>-<host>.json]
 //!       --host NAME       label used in the default output name [CPU model slug]
 //!       --no-write        print JSON to stdout instead of writing a file
@@ -39,6 +43,12 @@
 //!
 //! Tokens are a fixed pseudo-random sequence (seeded), so every run and every
 //! commit processes identical inputs.
+//!
+//! Memory: each model's results carry `peak_rss_bytes`, the process's resident
+//! high-water mark (`getrusage` `ru_maxrss`) after that model's tests, and on
+//! Apple platforms `phys_footprint_bytes` at the same point. The mark never
+//! goes down, so it is per model only for the first model of a run: measure
+//! memory with one `-m` per invocation.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -66,6 +76,7 @@ struct Args {
     gpu: bool,
     greedy: bool,
     profile: bool,
+    chunked: bool,
     output: Option<String>,
     host: Option<String>,
     no_write: bool,
@@ -100,6 +111,7 @@ fn parse_args() -> Args {
         gpu: false,
         greedy: false,
         profile: false,
+        chunked: false,
         output: None,
         host: None,
         no_write: false,
@@ -129,6 +141,7 @@ fn parse_args() -> Args {
             "--gpu" => a.gpu = true,
             "--greedy" => a.greedy = true,
             "--profile" => a.profile = true,
+            "--chunked" => a.chunked = true,
             "--no-write" => a.no_write = true,
             "--note" => a.note = Some(val()),
             "-h" | "--help" => usage_exit("help"),
@@ -174,6 +187,7 @@ fn main() {
 
     let mut results: Vec<Value> = Vec::new();
     let mut profiles: Vec<Value> = Vec::new();
+    let mut memory: Vec<Value> = Vec::new();
     for path in &args.models {
         let max_ctx = args
             .n_prompt
@@ -203,6 +217,20 @@ fn main() {
             });
             print_row(&info, &format!("pp{n}"), &r);
             results.push(result_json(&info, &format!("pp{n}"), n, 0, &r));
+            if args.chunked {
+                let mut chunks = Vec::new();
+                let r = measure(args.warmup, args.reps, n, || {
+                    model.reset();
+                    let t = Instant::now();
+                    chunks.push(chunked_prefill(&mut model, &toks));
+                    (t.elapsed().as_secs_f64() * 1e3, Vec::new())
+                });
+                let test = format!("pp{n}-chunked");
+                print_row(&info, &test, &r);
+                let mut row = result_json(&info, &test, n, 0, &r);
+                row["chunks"] = json!(chunks.split_off(args.warmup));
+                results.push(row);
+            }
         }
         for &n in &args.n_gen {
             let toks = tokens(n, vocab);
@@ -218,6 +246,17 @@ fn main() {
         if args.profile {
             profiles.push(profile(&mut model, &info, &args));
         }
+        let (rss, footprint) = (peak_rss_bytes(), phys_footprint_bytes());
+        for row in results.iter_mut().filter(|r| r["model"] == info["file"]) {
+            row["peak_rss_bytes"] = json!(rss);
+            row["phys_footprint_bytes"] = json!(footprint);
+        }
+        memory.push(json!({
+            "model": info["file"],
+            "load_s": info["load_s"],
+            "peak_rss_bytes": rss,
+            "phys_footprint_bytes": footprint,
+        }));
     }
 
     let doc = json!({
@@ -235,6 +274,8 @@ fn main() {
         "token_seed": TOKEN_SEED,
         "conditions": conditions(load_start, idle_start, args.note.as_deref()),
         "results": results,
+        "memory": memory,
+        "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
         "profiles": profiles,
     });
     let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
@@ -385,6 +426,79 @@ fn decode_run(model: &mut Model, toks: &[u32], greedy: bool) -> (f64, Vec<f64>) 
         per_tok.push(t.elapsed().as_secs_f64() * 1e3);
     }
     (start.elapsed().as_secs_f64() * 1e3, per_tok)
+}
+
+/// The browser SDK's cooperative prefill: the first chunk prefills into an
+/// empty cache, later ones extend it, and each chunk is resized so it takes
+/// about `SLICE_MS` (worker.ts PREFILL_SLICE_MS), clamped to 4..=512 tokens.
+/// Returns the number of chunks.
+fn chunked_prefill(model: &mut Model, toks: &[u32]) -> usize {
+    const SLICE_MS: f64 = 100.0;
+    let (mut chunk, mut cursor, mut chunks) = (16usize, 0usize, 0usize);
+    while cursor < toks.len() {
+        let end = (cursor + chunk).min(toks.len());
+        let t = Instant::now();
+        if cursor == 0 {
+            std::hint::black_box(model.forward_prefill(&toks[..end]));
+        } else if let Err(e) = model.forward_prefill_chunk(&toks[cursor..end]) {
+            eprintln!("chunked prefill failed: {e}");
+            std::process::exit(1);
+        }
+        let elapsed = (t.elapsed().as_secs_f64() * 1e3).max(1.0);
+        chunks += 1;
+        cursor = end;
+        chunk = ((chunk as f64 * SLICE_MS / elapsed).round() as usize).clamp(4, 512);
+    }
+    chunks
+}
+
+/// Resident-set high-water mark of this process, in bytes.
+#[cfg(unix)]
+fn peak_rss_bytes() -> Option<u64> {
+    // SAFETY: getrusage only writes the provided, fully sized struct.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return None;
+        }
+        usage
+    };
+    let max = u64::try_from(usage.ru_maxrss).ok()?;
+    // ru_maxrss is bytes on Apple platforms and KiB elsewhere.
+    Some(if cfg!(target_vendor = "apple") {
+        max
+    } else {
+        max * 1024
+    })
+}
+
+#[cfg(not(unix))]
+fn peak_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// Apple's physical footprint (what Activity Monitor and jetsam count).
+#[cfg(target_vendor = "apple")]
+fn phys_footprint_bytes() -> Option<u64> {
+    // SAFETY: proc_pid_rusage writes one rusage_info_v2 into the buffer.
+    let info = unsafe {
+        let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast(),
+        );
+        if rc != 0 {
+            return None;
+        }
+        info
+    };
+    Some(info.ri_phys_footprint)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn phys_footprint_bytes() -> Option<u64> {
+    None
 }
 
 struct Measured {

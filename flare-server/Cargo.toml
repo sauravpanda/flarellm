@@ -40,6 +40,7 @@ clap = { workspace = true }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 pollster = "0.4"
+libc = "0.2"
 
 [[example]]
 name = "flare-bench"
