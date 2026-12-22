@@ -14,6 +14,7 @@ use crate::tensor::Tensor;
 pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
 mod packed;
+use packed::matvec_packed_q8_stacked_into;
 pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
 
 /// A failed GPU step must not be sampled or advance the conversation.
@@ -2549,20 +2550,13 @@ impl Model {
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.wq,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.q_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wk,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.k_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wv,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.v_data,
+                        [
+                            (&rw.wq, &mut self.forward_buffers.q_data),
+                            (&rw.wk, &mut self.forward_buffers.k_data),
+                            (&rw.wv, &mut self.forward_buffers.v_data),
+                        ],
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
                     matvec_into(
@@ -2873,15 +2867,12 @@ impl Model {
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.w_gate,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.gate,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.w_up,
-                        &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.up,
+                        [
+                            (&rw.w_gate, &mut self.forward_buffers.gate),
+                            (&rw.w_up, &mut self.forward_buffers.up),
+                        ],
                     );
                 } else if use_q8_ffn {
                     // Fused RMSNorm + Q8_0 quantization (norm was deferred above)
@@ -4265,20 +4256,13 @@ impl Model {
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.wq,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.q_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wk,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.k_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wv,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.v_data,
+                        [
+                            (&rw.wq, &mut self.forward_buffers.q_data),
+                            (&rw.wk, &mut self.forward_buffers.k_data),
+                            (&rw.wv, &mut self.forward_buffers.v_data),
+                        ],
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
                     matvec_into(
@@ -4569,15 +4553,12 @@ impl Model {
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.w_gate,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.gate,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.w_up,
-                        &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.up,
+                        [
+                            (&rw.w_gate, &mut self.forward_buffers.gate),
+                            (&rw.w_up, &mut self.forward_buffers.up),
+                        ],
                     );
                 } else if let Some(ref fused_gu) = self.fused_f32_gate_up {
                     matvec_into(
@@ -4891,20 +4872,13 @@ impl Model {
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.wq,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.q_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wk,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.k_data,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.wv,
-                        &self.forward_buffers.normed_q8,
-                        &mut self.forward_buffers.v_data,
+                        [
+                            (&rw.wq, &mut self.forward_buffers.q_data),
+                            (&rw.wk, &mut self.forward_buffers.k_data),
+                            (&rw.wv, &mut self.forward_buffers.v_data),
+                        ],
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
                     matvec_into(
@@ -5194,15 +5168,12 @@ impl Model {
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_packed_q8_into(
-                        &rw.w_gate,
+                    matvec_packed_q8_stacked_into(
                         &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.gate,
-                    );
-                    matvec_packed_q8_into(
-                        &rw.w_up,
-                        &self.forward_buffers.ffn_normed_q8,
-                        &mut self.forward_buffers.up,
+                        [
+                            (&rw.w_gate, &mut self.forward_buffers.gate),
+                            (&rw.w_up, &mut self.forward_buffers.up),
+                        ],
                     );
                 } else if let Some(ref fused_gu) = self.fused_f32_gate_up {
                     matvec_into(
@@ -5917,7 +5888,7 @@ fn q8_qkv_into(
     if let Some(f) = fused.and_then(|f| f.get(layer)) {
         matvec_q8_0_preq_into(&f.qkv.data, input, f.qkv.num_rows, out);
     } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
-        q8_stacked_into(&[&rw.wq, &rw.wk, &rw.wv], input, out);
+        q8_stacked_into([&rw.wq, &rw.wk, &rw.wv], input, out);
     }
 }
 
@@ -5933,17 +5904,22 @@ fn q8_gate_up_into(
     if let Some(f) = fused.and_then(|f| f.get(layer)) {
         matvec_q8_0_preq_into(&f.gate_up.data, input, f.gate_up.num_rows, out);
     } else if let Some(rw) = raw.and_then(|r| r.get(layer)) {
-        q8_stacked_into(&[&rw.w_gate, &rw.w_up], input, out);
+        q8_stacked_into([&rw.w_gate, &rw.w_up], input, out);
     }
 }
 
-fn q8_stacked_into(parts: &[&RawWeight], input: &QuantizedInput, out: &mut [f32]) {
+fn q8_stacked_into<const N: usize>(
+    parts: [&RawWeight; N],
+    input: &QuantizedInput,
+    out: &mut [f32],
+) {
     let mut rest = out;
-    for w in parts {
-        let (head, tail) = rest.split_at_mut(w.num_rows);
-        matvec_q8_0_preq_into(&w.data, input, w.num_rows, head);
+    let parts = parts.map(|w| {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(w.num_rows);
         rest = tail;
-    }
+        (w, head)
+    });
+    matvec_packed_q8_stacked_into(input, parts);
 }
 
 fn prefetch_q8_qkv(
@@ -6542,33 +6518,58 @@ unsafe fn matvec_q8_0_f32_neon_row(bytes: &[u8], input: &[f32], blocks: usize) -
     sum
 }
 
-/// Four signed-int8 dot products, each accumulating four pairs into one lane.
-/// Uses SDOT only when enabled for the compilation target; generic ARM64 iOS
-/// builds use the NEON equivalent instead of emitting unsupported instructions.
+/// Whether this CPU has SDOT (FEAT_DotProd: Apple A13/M1 and later).
 ///
-/// # Safety
-/// Requires aarch64 NEON (baseline on supported ARM64 targets).
+/// Checked at run time because `aarch64-apple-ios` and generic ARM64 Linux and
+/// Android targets are compiled for CPUs without it. The check is a cached
+/// atomic load, so kernels make it once per row.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn ggml_vdotq_s32(
+fn has_sdot() -> bool {
+    cfg!(target_feature = "dotprod") || std::arch::is_aarch64_feature_detected!("dotprod")
+}
+
+/// Run a row kernel that is generic over `const SDOT: bool` with the best
+/// dot-product instruction this CPU has. Both variants return the same bits.
+#[cfg(target_arch = "aarch64")]
+macro_rules! with_sdot {
+    ($kernel:ident($($arg:expr),* $(,)?)) => {
+        if $crate::model::has_sdot() {
+            $kernel::<true>($($arg),*)
+        } else {
+            $kernel::<false>($($arg),*)
+        }
+    };
+}
+#[cfg(target_arch = "aarch64")]
+use with_sdot;
+
+/// Four signed-int8 dot products, each accumulating four pairs into one lane.
+///
+/// # Safety
+/// Requires aarch64 NEON (baseline on supported ARM64 targets), and
+/// [`has_sdot`] when `SDOT` is true.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn ggml_vdotq_s32<const SDOT: bool>(
     acc: std::arch::aarch64::int32x4_t,
     a: std::arch::aarch64::int8x16_t,
     b: std::arch::aarch64::int8x16_t,
 ) -> std::arch::aarch64::int32x4_t {
-    #[cfg(target_feature = "dotprod")]
-    {
+    if SDOT {
         let mut result = acc;
+        // `.arch_extension` lets the assembler accept SDOT in builds whose
+        // baseline CPU lacks it; `has_sdot` guards the execution.
         core::arch::asm!(
+            ".arch_extension dotprod",
             "sdot {result:v}.4s, {a:v}.16b, {b:v}.16b",
             result = inout(vreg) result,
             a = in(vreg) a,
             b = in(vreg) b,
-            options(pure, nomem, nostack),
+            options(pure, nomem, nostack, preserves_flags),
         );
         result
-    }
-    #[cfg(not(target_feature = "dotprod"))]
-    {
+    } else {
         ggml_vdotq_s32_fallback(acc, a, b)
     }
 }
@@ -6577,7 +6578,6 @@ unsafe fn ggml_vdotq_s32(
 /// Uses widening multiplies + pairwise accumulate (always available with NEON).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(dead_code)]
 unsafe fn ggml_vdotq_s32_fallback(
     acc: std::arch::aarch64::int32x4_t,
     a: std::arch::aarch64::int8x16_t,
@@ -6666,8 +6666,26 @@ unsafe fn quantize_f32_to_q8_0_block(src: &[f32]) -> (f32, [i8; 32]) {
 /// `input_q8_scales` must have `blocks_per_row` elements.
 /// `input_q8_quants` must have `blocks_per_row * 32` elements.
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[inline]
 unsafe fn dot_q8_0_q8_0_neon(
+    row_bytes: &[u8],
+    input_q8_scales: &[f32],
+    input_q8_quants: &[i8],
+    blocks_per_row: usize,
+) -> f32 {
+    with_sdot!(dot_q8_0_q8_0_neon_impl(
+        row_bytes,
+        input_q8_scales,
+        input_q8_quants,
+        blocks_per_row
+    ))
+}
+
+/// # Safety
+/// As [`dot_q8_0_q8_0_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q8_0_q8_0_neon_impl<const SDOT: bool>(
     row_bytes: &[u8],
     input_q8_scales: &[f32],
     input_q8_quants: &[i8],
@@ -6708,8 +6726,8 @@ unsafe fn dot_q8_0_q8_0_neon(
         let combined_scale0 = w_scale0 * *input_q8_scales.get_unchecked(ib0);
 
         let sum0 = vaddq_s32(
-            ggml_vdotq_s32(vdupq_n_s32(0), vld1q_s8(w_qs0), vld1q_s8(i_qs0)),
-            ggml_vdotq_s32(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), vld1q_s8(w_qs0), vld1q_s8(i_qs0)),
+            ggml_vdotq_s32::<SDOT>(
                 vdupq_n_s32(0),
                 vld1q_s8(w_qs0.add(16)),
                 vld1q_s8(i_qs0.add(16)),
@@ -6725,8 +6743,8 @@ unsafe fn dot_q8_0_q8_0_neon(
         let combined_scale1 = w_scale1 * *input_q8_scales.get_unchecked(ib1);
 
         let sum1 = vaddq_s32(
-            ggml_vdotq_s32(vdupq_n_s32(0), vld1q_s8(w_qs1), vld1q_s8(i_qs1)),
-            ggml_vdotq_s32(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), vld1q_s8(w_qs1), vld1q_s8(i_qs1)),
+            ggml_vdotq_s32::<SDOT>(
                 vdupq_n_s32(0),
                 vld1q_s8(w_qs1.add(16)),
                 vld1q_s8(i_qs1.add(16)),
@@ -6742,8 +6760,8 @@ unsafe fn dot_q8_0_q8_0_neon(
         let combined_scale2 = w_scale2 * *input_q8_scales.get_unchecked(ib2);
 
         let sum2 = vaddq_s32(
-            ggml_vdotq_s32(vdupq_n_s32(0), vld1q_s8(w_qs2), vld1q_s8(i_qs2)),
-            ggml_vdotq_s32(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), vld1q_s8(w_qs2), vld1q_s8(i_qs2)),
+            ggml_vdotq_s32::<SDOT>(
                 vdupq_n_s32(0),
                 vld1q_s8(w_qs2.add(16)),
                 vld1q_s8(i_qs2.add(16)),
@@ -6759,8 +6777,8 @@ unsafe fn dot_q8_0_q8_0_neon(
         let combined_scale3 = w_scale3 * *input_q8_scales.get_unchecked(ib3);
 
         let sum3 = vaddq_s32(
-            ggml_vdotq_s32(vdupq_n_s32(0), vld1q_s8(w_qs3), vld1q_s8(i_qs3)),
-            ggml_vdotq_s32(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), vld1q_s8(w_qs3), vld1q_s8(i_qs3)),
+            ggml_vdotq_s32::<SDOT>(
                 vdupq_n_s32(0),
                 vld1q_s8(w_qs3.add(16)),
                 vld1q_s8(i_qs3.add(16)),
@@ -6779,8 +6797,8 @@ unsafe fn dot_q8_0_q8_0_neon(
         let combined_scale = w_scale * *input_q8_scales.get_unchecked(ib);
 
         let sum = vaddq_s32(
-            ggml_vdotq_s32(vdupq_n_s32(0), vld1q_s8(w_qs), vld1q_s8(i_qs)),
-            ggml_vdotq_s32(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), vld1q_s8(w_qs), vld1q_s8(i_qs)),
+            ggml_vdotq_s32::<SDOT>(
                 vdupq_n_s32(0),
                 vld1q_s8(w_qs.add(16)),
                 vld1q_s8(i_qs.add(16)),
@@ -6826,7 +6844,33 @@ unsafe fn smmla_s32(
 /// # Safety
 /// Requires aarch64 NEON.  All slices must be valid for the given `blocks_per_row`.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 unsafe fn dot_q8_0_q8_0_2x2_sdot(
+    row0_bytes: &[u8],
+    row1_bytes: &[u8],
+    t0_scales: &[f32],
+    t0_quants: &[i8],
+    t1_scales: &[f32],
+    t1_quants: &[i8],
+    blocks_per_row: usize,
+) -> [f32; 4] {
+    with_sdot!(dot_q8_0_q8_0_2x2_sdot_impl(
+        row0_bytes,
+        row1_bytes,
+        t0_scales,
+        t0_quants,
+        t1_scales,
+        t1_quants,
+        blocks_per_row
+    ))
+}
+
+/// # Safety
+/// As [`dot_q8_0_q8_0_2x2_sdot`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn dot_q8_0_q8_0_2x2_sdot_impl<const SDOT: bool>(
     row0_bytes: &[u8],
     row1_bytes: &[u8],
     t0_scales: &[f32],
@@ -6878,26 +6922,26 @@ unsafe fn dot_q8_0_q8_0_2x2_sdot(
         let zero = vdupq_n_s32(0);
 
         let d00 = vaddq_s32(
-            ggml_vdotq_s32(zero, w0_lo, t0_lo),
-            ggml_vdotq_s32(zero, w0_hi, t0_hi),
+            ggml_vdotq_s32::<SDOT>(zero, w0_lo, t0_lo),
+            ggml_vdotq_s32::<SDOT>(zero, w0_hi, t0_hi),
         );
         acc00 = vmlaq_n_f32(acc00, vcvtq_f32_s32(d00), w0_scale * s0);
 
         let d01 = vaddq_s32(
-            ggml_vdotq_s32(zero, w0_lo, t1_lo),
-            ggml_vdotq_s32(zero, w0_hi, t1_hi),
+            ggml_vdotq_s32::<SDOT>(zero, w0_lo, t1_lo),
+            ggml_vdotq_s32::<SDOT>(zero, w0_hi, t1_hi),
         );
         acc01 = vmlaq_n_f32(acc01, vcvtq_f32_s32(d01), w0_scale * s1);
 
         let d10 = vaddq_s32(
-            ggml_vdotq_s32(zero, w1_lo, t0_lo),
-            ggml_vdotq_s32(zero, w1_hi, t0_hi),
+            ggml_vdotq_s32::<SDOT>(zero, w1_lo, t0_lo),
+            ggml_vdotq_s32::<SDOT>(zero, w1_hi, t0_hi),
         );
         acc10 = vmlaq_n_f32(acc10, vcvtq_f32_s32(d10), w1_scale * s0);
 
         let d11 = vaddq_s32(
-            ggml_vdotq_s32(zero, w1_lo, t1_lo),
-            ggml_vdotq_s32(zero, w1_hi, t1_hi),
+            ggml_vdotq_s32::<SDOT>(zero, w1_lo, t1_lo),
+            ggml_vdotq_s32::<SDOT>(zero, w1_hi, t1_hi),
         );
         acc11 = vmlaq_n_f32(acc11, vcvtq_f32_s32(d11), w1_scale * s1);
     }
@@ -7112,7 +7156,6 @@ pub fn matvec_q8_0_preq_quad_into(
     let blocks_per_row = preqs[0].blocks_per_row;
     let bytes_per_row = blocks_per_row * Q8_0_BLOCK_BYTES;
 
-    let total_work = rows * (blocks_per_row * Q8_0_BLOCK_SIZE);
     let (out01, out23) = output.split_at_mut(2 * rows);
     let (out0, out1) = out01.split_at_mut(rows);
     let (out2, out3) = out23.split_at_mut(rows);
@@ -7130,9 +7173,8 @@ pub fn matvec_q8_0_preq_quad_into(
         preqs[3].quants.as_slice(),
     ];
 
-    if total_work >= 2_000_000 {
+    if let Some(chunk_rows) = matvec_chunk_rows(rows, blocks_per_row * Q8_0_BLOCK_SIZE) {
         use rayon::prelude::*;
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
         let num_chunks = rows.div_ceil(chunk_rows);
         // Per-chunk results: Vec<(row, v0, v1, v2, v3)>
         let chunk_results: Vec<Vec<(usize, f32, f32, f32, f32)>> = (0..num_chunks)
@@ -7228,7 +7270,6 @@ pub fn matvec_q8_0_preq_pair_into(
 
     let has_smmla = std::arch::is_aarch64_feature_detected!("i8mm");
 
-    let total_work = rows * (blocks_per_row * Q8_0_BLOCK_SIZE);
     let (out0, out1) = output.split_at_mut(rows);
 
     // Helper to dispatch the 2×2 tile kernel (SMMLA on M2+, SDOT otherwise).
@@ -7264,9 +7305,8 @@ pub fn matvec_q8_0_preq_pair_into(
         unsafe { dot_q8_0_q8_0_neon(rb, &p.scales, &p.quants, blocks_per_row) }
     };
 
-    if total_work >= 2_000_000 {
+    if let Some(chunk_rows) = matvec_chunk_rows(rows, blocks_per_row * Q8_0_BLOCK_SIZE) {
         use rayon::prelude::*;
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
         // Collect per-chunk results then scatter.  Each chunk produces a vec of
         // (row_index, tok0_val, tok1_val) that we write back sequentially.
         // This avoids sending raw pointers across threads.
@@ -7324,40 +7364,38 @@ pub fn matvec_q8_0_preq_pair_into(
     }
 }
 
-/// Compute an optimal rayon chunk size based on matrix rows and available threads.
-///
-/// Aims for ~3x oversubscription of the rayon thread pool so load is balanced
-/// without incurring excessive per-task dispatch overhead. Chunk sizes are
-/// clamped to [32, 1024] rows:
-///
-/// - Small matrices (e.g. 2048-row Q/K/V/O): ~48 rows/chunk → ~42 tasks on a
-///   14-thread pool, fully utilizing cores that would otherwise sit idle under
-///   a fixed 256-row split.
-/// - Medium matrices (e.g. 8192-row gate/up/down): ~195 rows/chunk → ~42 tasks.
-/// - Large matrices (e.g. 128256-row output projection): clamped to 1024
-///   rows/chunk → ~125 tasks instead of 501, cutting dispatch overhead.
+/// Weights (rows x cols) from which a matvec is split across the rayon pool.
+/// Far above the cost of a fork inside the pool, yet low enough that every
+/// projection of a 0.6B model (1M-3M weights each) is split.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_WORK: usize = 1 << 19;
+
+/// Smallest and largest number of weights in one rayon task.
+#[cfg(not(target_arch = "wasm32"))]
+const TASK_WORK: std::ops::RangeInclusive<usize> = 1 << 17..=1 << 20;
+
+/// Tasks per thread, so fast cores can take over rows from slow ones. Phones
+/// pair two performance cores with several efficiency cores.
+#[cfg(not(target_arch = "wasm32"))]
+const TASKS_PER_THREAD: usize = 8;
+
+/// KV values read by one attention call from which its heads are split.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_ATTENTION_WORK: usize = 1 << 17;
+
+/// Rows per rayon task for a `rows x cols` matvec, or `None` to run it serially.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn adaptive_matvec_chunk_size(rows: usize) -> usize {
-    // Chunk size selection based on empirical profiling on Apple M5 Pro.
-    //
-    // Rayon's `par_chunks_mut().for_each()` incurs ~15-30 μs of latch /
-    // condvar wake overhead per call on macOS.  For medium matrices the
-    // crossover point where parallelism beats that overhead is higher than
-    // you'd expect, so we keep chunks fat and task counts low.  The profile
-    // before this tuning showed worker threads ~44% idle in
-    // `wait_until_cold` and main thread ~96% blocked in `pthread_cond_wait`
-    // — fewer tasks per call trade peak parallelism for better average
-    // utilisation.
-    if rows < 2048 {
-        rows.div_ceil(2).max(1)
-    } else if rows < 8192 {
-        rows.div_ceil(8).max(1)
-    } else if rows < 32768 {
-        512
-    } else {
-        1024
+fn matvec_chunk_rows(rows: usize, cols: usize) -> Option<usize> {
+    let work = rows * cols;
+    let threads = rayon::current_num_threads();
+    if threads < 2 || work < PARALLEL_WORK {
+        return None;
     }
+    let task = (work / (threads * TASKS_PER_THREAD)).clamp(*TASK_WORK.start(), *TASK_WORK.end());
+    // Even, so two-row kernels only see an odd row at the very end.
+    let chunk = task.div_ceil(cols).next_multiple_of(2);
+    (chunk < rows).then_some(chunk)
 }
 
 /// ARM NEON Q8_0 x Q8_0 integer dot product matvec with rayon parallelism.
@@ -7382,13 +7420,10 @@ fn matvec_q8_0_neon(weight_data: &[u8], input: &[f32], rows: usize, cols: usize)
     }
 
     // Step 2: Compute int8 x int8 dot product for each row
-    const PARALLEL_THRESHOLD: usize = 5_000_000;
-    let total_work = rows * cols;
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
-        if total_work >= PARALLEL_THRESHOLD && rows >= chunk_rows * 2 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
             use rayon::prelude::*;
             let mut output = vec![0.0f32; rows];
             output
@@ -8648,10 +8683,8 @@ fn matvec_q8_0_neon_into(
     }
 
     let rows = output.len();
-    let total_work = rows * cols;
-    if total_work >= 2_000_000 {
+    if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
         use rayon::prelude::*;
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
         output
             .par_chunks_mut(chunk_rows)
             .enumerate()
@@ -8694,10 +8727,8 @@ pub fn matvec_q8_0_preq_into(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let total_work = rows * (blocks_per_row * Q8_0_BLOCK_SIZE);
-        if total_work >= 2_000_000 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, blocks_per_row * Q8_0_BLOCK_SIZE) {
             use rayon::prelude::*;
-            let chunk_rows = adaptive_matvec_chunk_size(rows);
             output
                 .par_chunks_mut(chunk_rows)
                 .enumerate()
@@ -9166,10 +9197,8 @@ pub fn matvec_argmax_q8_0_preq(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let total_work = rows * (blocks_per_row * Q8_0_BLOCK_SIZE);
-        if total_work >= 2_000_000 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, blocks_per_row * Q8_0_BLOCK_SIZE) {
             use rayon::prelude::*;
-            let chunk_rows = adaptive_matvec_chunk_size(rows);
             let num_chunks = rows.div_ceil(chunk_rows);
             (0..num_chunks)
                 .into_par_iter()
@@ -9297,10 +9326,8 @@ pub fn matvec_argmax_q4k_q8_preq(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let total_work = rows * cols;
-        if total_work >= 2_000_000 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
             use rayon::prelude::*;
-            let chunk_rows = adaptive_matvec_chunk_size(rows);
             let num_chunks = rows.div_ceil(chunk_rows);
             (0..num_chunks)
                 .into_par_iter()
@@ -9903,12 +9930,10 @@ pub fn matvec_q4k_into(
     let blocks_per_row = cols / Q4K_BLOCK_VALUES;
     let bytes_per_row = blocks_per_row * Q4K_BLOCK_BYTES;
 
-    let _total_work = rows * cols;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if _total_work >= 2_000_000 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
             use rayon::prelude::*;
-            let chunk_rows = adaptive_matvec_chunk_size(rows);
             output
                 .par_chunks_mut(chunk_rows)
                 .enumerate()
@@ -10043,6 +10068,24 @@ unsafe fn dot_q4k_q8_0_neon(
     input_q8_quants: &[i8],
     blocks_per_row: usize,
 ) -> f32 {
+    with_sdot!(dot_q4k_q8_0_neon_impl(
+        row_bytes,
+        input_q8_scales,
+        input_q8_quants,
+        blocks_per_row
+    ))
+}
+
+/// # Safety
+/// As [`dot_q4k_q8_0_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q4k_q8_0_neon_impl<const SDOT: bool>(
+    row_bytes: &[u8],
+    input_q8_scales: &[f32],
+    input_q8_quants: &[i8],
+    blocks_per_row: usize,
+) -> f32 {
     use std::arch::aarch64::*;
 
     let mask_0f = vdupq_n_u8(0x0F);
@@ -10093,12 +10136,12 @@ unsafe fn dot_q4k_q8_0_neon(
 
             // Dot products: nibble * input_q  (SDOT → int32x4)
             let dot_lo = vaddq_s32(
-                ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
-                ggml_vdotq_s32(vdupq_n_s32(0), lo1, il1),
+                ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo0, il0),
+                ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo1, il1),
             );
             let dot_hi = vaddq_s32(
-                ggml_vdotq_s32(vdupq_n_s32(0), hi0, ih0),
-                ggml_vdotq_s32(vdupq_n_s32(0), hi1, ih1),
+                ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi0, ih0),
+                ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi1, ih1),
             );
 
             // Horizontal sums of the input quants for the min term.
@@ -10269,7 +10312,30 @@ unsafe fn dot_q4k_q8_0_wasm_simd(
 /// # Safety
 /// Requires aarch64 NEON.  All slices must be valid for the given `blocks_per_row`.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 unsafe fn dot_q4k_q8_0_2tok_neon(
+    row_bytes: &[u8],
+    t0_scales: &[f32],
+    t0_quants: &[i8],
+    t1_scales: &[f32],
+    t1_quants: &[i8],
+    blocks_per_row: usize,
+) -> [f32; 2] {
+    with_sdot!(dot_q4k_q8_0_2tok_neon_impl(
+        row_bytes,
+        t0_scales,
+        t0_quants,
+        t1_scales,
+        t1_quants,
+        blocks_per_row
+    ))
+}
+
+/// # Safety
+/// As [`dot_q4k_q8_0_2tok_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q4k_q8_0_2tok_neon_impl<const SDOT: bool>(
     row_bytes: &[u8],
     t0_scales: &[f32],
     t0_quants: &[i8],
@@ -10334,12 +10400,12 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
                 let ih1 = vld1q_s8(iq0_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo1, il1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo0, il0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo1, il1),
                 );
                 let dot_hi = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi0, ih0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi1, ih1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi0, ih0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi1, ih1),
                 );
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
@@ -10365,12 +10431,12 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
                 let ih1 = vld1q_s8(iq1_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo1, il1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo0, il0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo1, il1),
                 );
                 let dot_hi = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi0, ih0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi1, ih1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi0, ih0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi1, ih1),
                 );
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
@@ -10404,7 +10470,26 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
 /// # Safety
 /// Requires aarch64 NEON.  All slices must be valid for `blocks_per_row`.
 #[cfg(target_arch = "aarch64")]
+#[inline]
 unsafe fn dot_q4k_q8_0_4tok_neon(
+    row_bytes: &[u8],
+    t_scales: [&[f32]; 4],
+    t_quants: [&[i8]; 4],
+    blocks_per_row: usize,
+) -> [f32; 4] {
+    with_sdot!(dot_q4k_q8_0_4tok_neon_impl(
+        row_bytes,
+        t_scales,
+        t_quants,
+        blocks_per_row
+    ))
+}
+
+/// # Safety
+/// As [`dot_q4k_q8_0_4tok_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q4k_q8_0_4tok_neon_impl<const SDOT: bool>(
     row_bytes: &[u8],
     t_scales: [&[f32]; 4],
     t_quants: [&[i8]; 4],
@@ -10476,12 +10561,12 @@ unsafe fn dot_q4k_q8_0_4tok_neon(
                 let ih1 = vld1q_s8(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), lo1, il1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo0, il0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo1, il1),
                 );
                 let dot_hi = vaddq_s32(
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi0, ih0),
-                    ggml_vdotq_s32(vdupq_n_s32(0), hi1, ih1),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi0, ih0),
+                    ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), hi1, ih1),
                 );
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
@@ -10544,10 +10629,8 @@ pub fn matvec_q4k_q8_quad_into(
     let (out0, out1) = out01.split_at_mut(rows);
     let (out2, out3) = out23.split_at_mut(rows);
 
-    let total_work = rows * cols;
-    if total_work >= 2_000_000 {
+    if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
         use rayon::prelude::*;
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
         let num_chunks = rows.div_ceil(chunk_rows);
         let chunk_results: Vec<Vec<(usize, f32, f32, f32, f32)>> = (0..num_chunks)
             .into_par_iter()
@@ -10607,10 +10690,8 @@ pub fn matvec_q4k_q8_pair_into(
 
     let (out0, out1) = output.split_at_mut(rows);
 
-    let total_work = rows * cols;
-    if total_work >= 2_000_000 {
+    if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
         use rayon::prelude::*;
-        let chunk_rows = adaptive_matvec_chunk_size(rows);
         let num_chunks = rows.div_ceil(chunk_rows);
         let chunk_results: Vec<Vec<(usize, f32, f32)>> = (0..num_chunks)
             .into_par_iter()
@@ -10698,10 +10779,8 @@ pub fn matvec_q4k_q8_into(
 
     #[cfg(target_arch = "aarch64")]
     {
-        let total_work = rows * cols;
-        if total_work >= 2_000_000 {
+        if let Some(chunk_rows) = matvec_chunk_rows(rows, cols) {
             use rayon::prelude::*;
-            let chunk_rows = adaptive_matvec_chunk_size(rows);
             output
                 .par_chunks_mut(chunk_rows)
                 .enumerate()
@@ -10883,29 +10962,43 @@ pub fn cpu_grouped_query_attention_into(
     let kv_stride = num_kv_heads * head_dim;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
-    for h in 0..num_heads {
+    // Heads write disjoint slices of `output`, so splitting them across threads
+    // gives the same bits as the serial loop.
+    let head = |h: usize, out: &mut [f32]| {
         let kv_head = h / heads_per_kv;
         let q_offset = h * head_dim;
-        let out_offset = h * head_dim;
-
         #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON always available on aarch64.
-            // Handles all head_dim sizes: NEON for multiples of 4, scalar tail for remainder.
-            unsafe {
-                fused_attention_head_neon(
-                    q, q_offset, k_cache, v_cache, output, out_offset, head_dim, seq_len,
-                    kv_stride, kv_head, scale,
-                );
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            fused_attention_head_scalar(
-                q, q_offset, k_cache, v_cache, output, out_offset, head_dim, seq_len, kv_stride,
-                kv_head, scale,
+        // SAFETY: NEON always available on aarch64.
+        // Handles all head_dim sizes: NEON for multiples of 4, scalar tail for remainder.
+        unsafe {
+            fused_attention_head_neon(
+                q, q_offset, k_cache, v_cache, out, 0, head_dim, seq_len, kv_stride, kv_head, scale,
             );
         }
+        #[cfg(not(target_arch = "aarch64"))]
+        fused_attention_head_scalar(
+            q, q_offset, k_cache, v_cache, out, 0, head_dim, seq_len, kv_stride, kv_head, scale,
+        );
+    };
+    let output = &mut output[..num_heads * head_dim];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Values read per head: keys and values of every cached position.
+        let head_work = 2 * seq_len * head_dim;
+        let threads = rayon::current_num_threads();
+        if threads > 1 && num_heads * head_work >= PARALLEL_ATTENTION_WORK {
+            use rayon::prelude::*;
+            output
+                .par_chunks_mut(head_dim)
+                .enumerate()
+                .with_min_len(num_heads.div_ceil(threads * 2))
+                .for_each(|(h, out)| head(h, out));
+            return;
+        }
+    }
+    for (h, out) in output.chunks_mut(head_dim).enumerate() {
+        head(h, out);
     }
 }
 
@@ -11255,7 +11348,7 @@ mod tests {
         let mut want = vec![0.0f32; total];
         matvec_q8_0_preq_into(&fused, &q, total, &mut want);
         let mut got = vec![0.0f32; total];
-        q8_stacked_into(&parts.iter().collect::<Vec<_>>(), &q, &mut got);
+        q8_stacked_into([&parts[0], &parts[1], &parts[2]], &q, &mut got);
         assert_eq!(got, want);
     }
 
@@ -11399,9 +11492,12 @@ mod tests {
                 ),
             );
             assert_eq!(result.as_slice(), expected);
+            if !has_sdot() {
+                return;
+            }
             vst1q_s32(
                 result.as_mut_ptr(),
-                ggml_vdotq_s32(
+                ggml_vdotq_s32::<true>(
                     vld1q_s32(initial.as_ptr()),
                     vld1q_s8(a.as_ptr()),
                     vld1q_s8(b.as_ptr()),

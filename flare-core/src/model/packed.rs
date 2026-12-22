@@ -17,6 +17,9 @@ use super::{
     WeightFormat, Q4K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_SIZE,
 };
 
+#[cfg(target_arch = "aarch64")]
+use super::with_sdot;
+
 /// `block_q4_0`: f16 scale + 16 bytes of nibbles (32 weights).
 pub(crate) const Q4_0_BLOCK_BYTES: usize = 18;
 /// `block_q4_1`: f16 scale + f16 min + 16 bytes of nibbles (32 weights).
@@ -170,6 +173,19 @@ fn dot_q4_0_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn dot_q4_0_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+    with_sdot!(dot_q4_0_q8_0_neon_impl(row, xs, xq, blocks))
+}
+
+/// # Safety
+/// As [`dot_q4_0_q8_0_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q4_0_q8_0_neon_impl<const SDOT: bool>(
+    row: &[u8],
+    xs: &[f32],
+    xq: &[i8],
+    blocks: usize,
+) -> f32 {
     use std::arch::aarch64::*;
     let mask = vdupq_n_u8(0x0F);
     let eight = vdupq_n_s8(8);
@@ -184,10 +200,10 @@ unsafe fn dot_q4_0_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -
         let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(qs, mask)), eight);
         let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(qs)), eight);
         let x = xq_ptr.add(b * Q8_0_BLOCK_SIZE);
-        let dot = super::ggml_vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(x));
+        let dot = super::ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo, vld1q_s8(x));
         (
             d * xs[b],
-            super::ggml_vdotq_s32(dot, hi, vld1q_s8(x.add(16))),
+            super::ggml_vdotq_s32::<SDOT>(dot, hi, vld1q_s8(x.add(16))),
         )
     };
     let mut b = 0;
@@ -253,6 +269,19 @@ fn dot_q4_1_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn dot_q4_1_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+    with_sdot!(dot_q4_1_q8_0_neon_impl(row, xs, xq, blocks))
+}
+
+/// # Safety
+/// As [`dot_q4_1_q8_0_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q4_1_q8_0_neon_impl<const SDOT: bool>(
+    row: &[u8],
+    xs: &[f32],
+    xq: &[i8],
+    blocks: usize,
+) -> f32 {
     use std::arch::aarch64::*;
     let mask = vdupq_n_u8(0x0F);
     let mut sum = 0.0f32;
@@ -265,7 +294,11 @@ unsafe fn dot_q4_1_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -
         let hi = vreinterpretq_s8_u8(vshrq_n_u8::<4>(qs));
         let x = xq.as_ptr().add(b * Q8_0_BLOCK_SIZE);
         let (x0, x1) = (vld1q_s8(x), vld1q_s8(x.add(16)));
-        let dot = super::ggml_vdotq_s32(super::ggml_vdotq_s32(vdupq_n_s32(0), lo, x0), hi, x1);
+        let dot = super::ggml_vdotq_s32::<SDOT>(
+            super::ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), lo, x0),
+            hi,
+            x1,
+        );
         let xsum = vaddvq_s16(vaddq_s16(vpaddlq_s8(x0), vpaddlq_s8(x1))) as i32;
         sum += xs[b] * (d * vaddvq_s32(dot) as f32 + m * xsum as f32);
     }
@@ -333,6 +366,19 @@ fn dot_q6k_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn dot_q6k_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+    with_sdot!(dot_q6k_q8_0_neon_impl(row, xs, xq, blocks))
+}
+
+/// # Safety
+/// As [`dot_q6k_q8_0_neon`], and `SDOT` requires [`has_sdot`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dot_q6k_q8_0_neon_impl<const SDOT: bool>(
+    row: &[u8],
+    xs: &[f32],
+    xq: &[i8],
+    blocks: usize,
+) -> f32 {
     use std::arch::aarch64::*;
     let m4 = vdupq_n_u8(0x0F);
     let m3 = vdupq_n_u8(0x03);
@@ -389,8 +435,12 @@ unsafe fn dot_q6k_q8_0_neon(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) ->
                 let x = xq.as_ptr().add(xi * Q8_0_BLOCK_SIZE);
                 let w0 = vsubq_s8(vreinterpretq_s8_u8(first), m32);
                 let w1 = vsubq_s8(vreinterpretq_s8_u8(second), m32);
-                let d0 = vaddvq_s32(super::ggml_vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(x)));
-                let d1 = vaddvq_s32(super::ggml_vdotq_s32(
+                let d0 = vaddvq_s32(super::ggml_vdotq_s32::<SDOT>(
+                    vdupq_n_s32(0),
+                    w0,
+                    vld1q_s8(x),
+                ));
+                let d1 = vaddvq_s32(super::ggml_vdotq_s32::<SDOT>(
                     vdupq_n_s32(0),
                     w1,
                     vld1q_s8(x.add(16)),
@@ -460,9 +510,64 @@ fn row_dot(format: WeightFormat, row: &[u8], preq: &QuantizedInput) -> f32 {
     }
 }
 
-/// Work (rows × cols) above which matvecs are split across the rayon pool.
-#[cfg(not(target_arch = "wasm32"))]
-const PARALLEL_WORK: usize = 1 << 20;
+/// Rows `first..first + out.len()` of `rw · x`.
+#[cfg(target_arch = "aarch64")]
+fn packed_rows_into(
+    rw: &RawWeight,
+    row_bytes: usize,
+    first: usize,
+    preq: &QuantizedInput,
+    out: &mut [f32],
+) {
+    let rows = &rw.data[first * row_bytes..(first + out.len()) * row_bytes];
+    let (xs, xq) = (&preq.scales[..], &preq.quants[..]);
+    let rows = rows.chunks_exact(row_bytes).zip(out);
+    // SAFETY: `check_shapes` checked the row and input lengths; NEON is
+    // baseline on aarch64.
+    match rw.format {
+        WeightFormat::Q8_0 => rows.for_each(|(row, value)| {
+            *value = unsafe { super::dot_q8_0_q8_0_neon(row, xs, xq, preq.blocks_per_row) }
+        }),
+        WeightFormat::Q4K => rows.for_each(|(row, value)| {
+            *value = unsafe { super::dot_q4k_q8_0_neon(row, xs, xq, preq.blocks_per_row / 8) }
+        }),
+        format => rows.for_each(|(row, value)| *value = row_dot(format, row, preq)),
+    }
+}
+
+/// Several matvecs that share one input (Q/K/V, or gate and up), as one
+/// parallel region: waking the pool costs about as much as a small projection,
+/// and rows of the big projection fill the gaps left by the small ones.
+pub(crate) fn matvec_packed_q8_stacked_into<const N: usize>(
+    preq: &QuantizedInput,
+    parts: [(&RawWeight, &mut [f32]); N],
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rows: usize = parts.iter().map(|(rw, _)| rw.num_rows).sum();
+        if let Some(chunk_rows) = super::matvec_chunk_rows(rows, preq.quants.len()) {
+            use rayon::prelude::*;
+            let mut tasks = Vec::with_capacity(rows / chunk_rows + N);
+            for (rw, out) in parts {
+                assert_eq!(out.len(), rw.num_rows, "output length must equal rows");
+                let row_bytes = check_shapes(rw, preq);
+                for (i, chunk) in out.chunks_mut(chunk_rows).enumerate() {
+                    tasks.push((rw, row_bytes, i * chunk_rows, chunk));
+                }
+            }
+            tasks
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|(rw, row_bytes, first, out)| {
+                    packed_rows_into(rw, row_bytes, first, preq, out)
+                });
+            return;
+        }
+    }
+    for (rw, out) in parts {
+        matvec_packed_q8_into(rw, preq, out);
+    }
+}
 
 /// `out = rw · x` for any CPU-packed weight (Q8_0, Q4_0, Q4_1, Q4_K, Q6_K), with `x` already
 /// quantized to Q8_0 (`quantize_input_q8_0_into`).
@@ -478,9 +583,8 @@ pub fn matvec_packed_q8_into(rw: &RawWeight, preq: &QuantizedInput, out: &mut [f
     let data: &[u8] = &rw.data;
     let format = rw.format;
     #[cfg(not(target_arch = "wasm32"))]
-    if rw.num_rows * cols >= PARALLEL_WORK {
+    if let Some(chunk_rows) = super::matvec_chunk_rows(rw.num_rows, cols) {
         use rayon::prelude::*;
-        let chunk_rows = super::adaptive_matvec_chunk_size(rw.num_rows);
         out.par_chunks_mut(chunk_rows)
             .enumerate()
             .for_each(|(chunk, values)| {
@@ -517,9 +621,8 @@ pub fn matvec_argmax_packed_q8(rw: &RawWeight, preq: &QuantizedInput) -> (usize,
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if rw.num_rows * cols >= PARALLEL_WORK {
+    if let Some(chunk_rows) = super::matvec_chunk_rows(rw.num_rows, cols) {
         use rayon::prelude::*;
-        let chunk_rows = super::adaptive_matvec_chunk_size(rw.num_rows);
         return data
             .par_chunks(chunk_rows * row_bytes)
             .enumerate()
@@ -716,5 +819,148 @@ mod tests {
         let preq = quantize_input_q8_0(&[0.0; 32]);
         let mut out = [0.0f32; 1];
         matvec_packed_q8_into(&rw, &preq, &mut out);
+    }
+
+    /// Random weight bytes with small positive scales, `cols` = 512.
+    fn random_weight(format: WeightFormat, rows: usize, rng: &mut Lcg) -> RawWeight {
+        let cols = 512;
+        let row_bytes = packed_row_bytes(format, cols).unwrap();
+        let mut data: Vec<u8> = (0..rows * row_bytes).map(|_| rng.byte()).collect();
+        // f16 fields at these offsets must be finite; 0x2E66 is about 0.1.
+        let (block, scales): (usize, &[usize]) = match format {
+            WeightFormat::Q8_0 => (Q8_0_BLOCK_BYTES, &[0]),
+            WeightFormat::Q4_0 => (Q4_0_BLOCK_BYTES, &[0]),
+            WeightFormat::Q4_1 => (Q4_1_BLOCK_BYTES, &[0, 2]),
+            WeightFormat::Q4K => (Q4K_BLOCK_BYTES, &[0, 2]),
+            WeightFormat::Q6K => (Q6K_BLOCK_BYTES, &[208]),
+            other => unreachable!("{other:?}"),
+        };
+        for b in data.chunks_mut(block) {
+            for &at in scales {
+                b[at..at + 2].copy_from_slice(&0x2E66u16.to_le_bytes());
+            }
+        }
+        RawWeight {
+            data: WeightBytes::from(data),
+            format,
+            num_rows: rows,
+            blocks_per_row: cols / format.weights_per_block(),
+        }
+    }
+
+    const FORMATS: [WeightFormat; 5] = [
+        WeightFormat::Q8_0,
+        WeightFormat::Q4_0,
+        WeightFormat::Q4_1,
+        WeightFormat::Q4K,
+        WeightFormat::Q6K,
+    ];
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Splitting rows over any number of threads must not change a single bit.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stacked_matvec_is_bit_identical_at_every_thread_count() {
+        let mut rng = Lcg(11);
+        let x: Vec<f32> = (0..512).map(|_| rng.f32()).collect();
+        let preq = quantize_input_q8_0(&x);
+        for format in FORMATS {
+            // Odd and unequal row counts exercise the chunk edges.
+            let (a, b) = (
+                random_weight(format, 2049, &mut rng),
+                random_weight(format, 515, &mut rng),
+            );
+            let run = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    let (mut out_a, mut out_b) = (vec![0.0; 2049], vec![0.0; 515]);
+                    matvec_packed_q8_stacked_into(&preq, [(&a, &mut out_a), (&b, &mut out_b)]);
+                    let argmax = matvec_argmax_packed_q8(&a, &preq);
+                    (bits(&out_a), bits(&out_b), argmax.0, argmax.1.to_bits())
+                })
+            };
+            let serial = run(1);
+            for threads in [2, 3, 6] {
+                assert_eq!(run(threads), serial, "{format:?} with {threads} threads");
+            }
+        }
+    }
+
+    /// Builds for CPUs without SDOT must produce the same bits as SDOT ones.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn sdot_and_fallback_kernels_are_bit_identical() {
+        use crate::model::{dot_q4k_q8_0_neon_impl, dot_q8_0_q8_0_neon_impl, has_sdot};
+        if !has_sdot() {
+            return;
+        }
+        let mut rng = Lcg(5);
+        let x: Vec<f32> = (0..512).map(|_| rng.f32()).collect();
+        let preq = quantize_input_q8_0(&x);
+        let (xs, xq) = (&preq.scales[..], &preq.quants[..]);
+        for format in FORMATS {
+            let w = random_weight(format, 8, &mut rng);
+            let n = w.blocks_per_row;
+            for row in w.data.chunks_exact(w.data.len() / 8) {
+                // SAFETY: SDOT was detected and every slice covers `n` blocks.
+                let (fast, slow) = unsafe {
+                    match format {
+                        WeightFormat::Q8_0 => (
+                            dot_q8_0_q8_0_neon_impl::<true>(row, xs, xq, n),
+                            dot_q8_0_q8_0_neon_impl::<false>(row, xs, xq, n),
+                        ),
+                        WeightFormat::Q4_0 => (
+                            dot_q4_0_q8_0_neon_impl::<true>(row, xs, xq, n),
+                            dot_q4_0_q8_0_neon_impl::<false>(row, xs, xq, n),
+                        ),
+                        WeightFormat::Q4_1 => (
+                            dot_q4_1_q8_0_neon_impl::<true>(row, xs, xq, n),
+                            dot_q4_1_q8_0_neon_impl::<false>(row, xs, xq, n),
+                        ),
+                        WeightFormat::Q4K => (
+                            dot_q4k_q8_0_neon_impl::<true>(row, xs, xq, n),
+                            dot_q4k_q8_0_neon_impl::<false>(row, xs, xq, n),
+                        ),
+                        _ => (
+                            dot_q6k_q8_0_neon_impl::<true>(row, xs, xq, n),
+                            dot_q6k_q8_0_neon_impl::<false>(row, xs, xq, n),
+                        ),
+                    }
+                };
+                assert!(fast.is_finite());
+                assert_eq!(fast.to_bits(), slow.to_bits(), "{format:?}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn attention_is_bit_identical_at_every_thread_count() {
+        let (heads, kv_heads, dim, seq) = (7, 7, 36, 400);
+        let mut rng = Lcg(3);
+        let mut random = |n: usize| (0..n).map(|_| rng.f32()).collect::<Vec<f32>>();
+        let q = random(heads * dim);
+        let (k, v) = (random(seq * kv_heads * dim), random(seq * kv_heads * dim));
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    bits(&crate::model::cpu_grouped_query_attention(
+                        &q, &k, &v, heads, kv_heads, dim, seq, 0.0,
+                    ))
+                })
+        };
+        let serial = run(1);
+        for threads in [2, 4] {
+            assert_eq!(run(threads), serial, "{threads} threads");
+        }
     }
 }
