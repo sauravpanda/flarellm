@@ -8,6 +8,9 @@
 //! (`block_q4_0`, `block_q4_1`, `block_q6_K`), so bytes can be borrowed straight from a
 //! memory-mapped GGUF file without repacking.
 
+// Clippy 1.100 suggests `as_chunks`, which needs Rust 1.88; the MSRV is 1.85.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 use super::{
     dequant_q8_0_row_into, f16_to_f32_inline, matvec_argmax_q4k_q8_preq, matvec_argmax_q8_0_preq,
     matvec_q4k_q8_into, matvec_q8_0_preq_into, unpack_q4k_scales, QuantizedInput, RawWeight,
@@ -461,7 +464,7 @@ fn row_dot(format: WeightFormat, row: &[u8], preq: &QuantizedInput) -> f32 {
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_WORK: usize = 1 << 20;
 
-/// `out = rw · x` for any [`is_cpu_packed_format`] weight, with `x` already
+/// `out = rw · x` for any CPU-packed weight (Q8_0, Q4_0, Q4_1, Q4_K, Q6_K), with `x` already
 /// quantized to Q8_0 (`quantize_input_q8_0_into`).
 pub fn matvec_packed_q8_into(rw: &RawWeight, preq: &QuantizedInput, out: &mut [f32]) {
     assert_eq!(out.len(), rw.num_rows, "output length must equal rows");
@@ -495,7 +498,7 @@ pub fn matvec_packed_q8_into(rw: &RawWeight, preq: &QuantizedInput, out: &mut [f
 }
 
 /// Greedy argmax of `rw · x` without materializing the output, for any
-/// [`is_cpu_packed_format`] weight. Ties keep the lowest row.
+/// CPU-packed weight. Ties keep the lowest row.
 pub fn matvec_argmax_packed_q8(rw: &RawWeight, preq: &QuantizedInput) -> (usize, f32) {
     let row_bytes = check_shapes(rw, preq);
     let cols = packed_cols(rw);
