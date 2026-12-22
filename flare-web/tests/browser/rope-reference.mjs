@@ -2,8 +2,10 @@
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
-self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false } }) => {
-  const result = { passed: false, gpu, real, forceF32, qwen, granite, paths: [], devices: [], errors: [] };
+self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false } }) => {
+  // These models refuse WebGPU (Qwen3 Q/K norm, Granite attention scale, Qwen2 biases).
+  const refused = qwen || granite || qwen2;
+  const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, paths: [], devices: [], errors: [] };
   let engine;
   try {
     if (gpu) {
@@ -18,7 +20,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       };
     }
     const wasm = await init();
-    const fixture = qwen ? '/qwen3-reference' : (granite ? '/granite-reference' : '/rope-reference');
+    const fixture = qwen ? '/qwen3-reference' : granite ? '/granite-reference' : qwen2 ? '/qwen2-reference' : '/rope-reference';
     const reference = await (await fetch(real ? '/real-reference.json' : `${fixture}/reference.json`)).json();
     const url = real ? '/real.gguf' : `${fixture}/gqa.gguf`;
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -50,7 +52,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       const onGpu = gpu && path !== 'f32';
       if (onGpu) {
         const enabled = await engine.init_gpu();
-        assert(qwen || granite ? !enabled : enabled, qwen || granite ? 'Qwen3 and Granite must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
+        assert(refused ? !enabled : enabled, refused ? 'Qwen3, Granite and Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
       if (qwen) assert(engine.max_seq_len <= 512, 'Qwen3 browser context cap');
       const start = performance.now();
@@ -77,11 +79,11 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         }
         steps.push({ token: expected.token, maxAbsoluteError });
       }
-      result.paths.push({ path, backend: onGpu && !qwen && !granite ? 'async WebGPU decode; CPU prefill' : 'CPU/WASM', gpuRejected: onGpu && (qwen || granite), loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
+      result.paths.push({ path, backend: onGpu && !refused ? 'async WebGPU decode; CPU prefill' : 'CPU/WASM', gpuRejected: onGpu && refused, loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
       engine.free(); engine = undefined;
     }
-    if (qwen || granite) {
-      const name = qwen ? 'Qwen3' : 'Granite';
+    if (refused) {
+      const name = qwen ? 'Qwen3' : granite ? 'Granite' : 'Qwen2';
       const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false });
       let rejected = false;
       try { await requestedGpu.loadModel(`${fixture}/gqa.gguf`); }

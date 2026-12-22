@@ -367,11 +367,14 @@ struct PendingPrefill {
     elapsed_ms: f64,
 }
 
-/// Architectures whose browser WebGPU path is not implemented: `init_gpu`
-/// returns false and inference stays on WASM CPU.
-fn browser_gpu_refusal(architecture: flare_core::config::Architecture) -> Option<&'static str> {
+/// Models whose browser WebGPU path is not implemented: `init_gpu` returns
+/// false and inference stays on WASM CPU.
+fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
     use flare_core::config::Architecture;
-    match architecture {
+    if model.has_attention_biases() {
+        return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
+    }
+    match model.config().architecture {
         Architecture::Qwen3 => {
             Some("Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented")
         }
@@ -939,7 +942,7 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu(&mut self) -> bool {
-        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+        if let Some(reason) = browser_gpu_refusal(&self.model) {
             web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
@@ -985,7 +988,7 @@ impl FlareEngine {
     /// ```
     #[wasm_bindgen]
     pub async fn init_gpu_with_cache(&mut self, cache_data: &[u8]) -> bool {
-        if let Some(reason) = browser_gpu_refusal(self.model.config().architecture) {
+        if let Some(reason) = browser_gpu_refusal(&self.model) {
             web_sys::console::warn_1(&JsValue::from_str(reason));
             return false;
         }
@@ -1393,6 +1396,7 @@ impl FlareEngine {
         match self.chat_template {
             ChatTemplate::Llama3 => "Llama3".to_string(),
             ChatTemplate::ChatML => "ChatML".to_string(),
+            ChatTemplate::Qwen2 => "Qwen2.5".to_string(),
             ChatTemplate::Qwen3 => "Qwen3 (non-thinking)".to_string(),
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),

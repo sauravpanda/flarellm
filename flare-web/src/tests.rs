@@ -369,3 +369,64 @@ fn granite_engine_uses_its_template_and_eos() {
         "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
     );
 }
+
+fn qwen2_fixture_model() -> Model {
+    let mut reader = std::io::Cursor::new(include_bytes!(
+        "../../flare-loader/tests/fixtures/qwen2/gqa.gguf"
+    ));
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
+    model.set_raw_weights(raw.unwrap());
+    model
+}
+
+#[test]
+fn qwen2_async_prefill_and_decode_match_independent_fixture() {
+    let mut model = qwen2_fixture_model();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../flare-loader/tests/fixtures/qwen2/reference.json"
+    ))
+    .unwrap();
+    let mut logits = pollster::block_on(model.forward_prefill_async(&[2, 4, 7]));
+    for (step, expected) in reference["steps"].as_array().unwrap().iter().enumerate() {
+        let token = expected["token"].as_u64().unwrap() as u32;
+        let actual = logits
+            .data()
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        assert_eq!(actual, token, "step {step}");
+        for (actual, value) in logits
+            .data()
+            .iter()
+            .zip(expected["logits"].as_array().unwrap())
+        {
+            let value = value.as_f64().unwrap() as f32;
+            assert!((actual - value).abs() <= 0.04 + 0.002 * value.abs());
+        }
+        logits = pollster::block_on(model.try_forward_async(token, 3 + step)).unwrap();
+    }
+}
+
+#[test]
+fn qwen2_engine_refuses_webgpu_and_uses_the_qwen25_template() {
+    let model = qwen2_fixture_model();
+    assert!(browser_gpu_refusal(&model).is_some());
+    let mut e = engine();
+    e.chat_template = ChatTemplate::from_gguf_template(
+        "{{ '<|im_start|>system\\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>' }}",
+        "qwen2",
+    );
+    e.architecture = "qwen2".into();
+    assert_eq!(e.chat_template_name(), "Qwen2.5");
+    let prompt = e
+        .apply_chat_messages(r#"[{"role":"user","content":"Hi"}]"#)
+        .expect("valid history");
+    assert_eq!(
+        prompt,
+        "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    );
+}

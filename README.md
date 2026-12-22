@@ -41,7 +41,8 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Unsupported: CPU fallback ⁶ | Tested ⁵ | Unsupported: rejected ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
-| Qwen2, Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
+| Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
+| Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
 | BitNet b1.58 ternary | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ |
@@ -59,6 +60,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 
 Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
 Granite follows the Llama rows above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
+The same holds for Qwen2.5 (`qwen2` GGUF): only Q8_0 is reference-tested.
 Recent small models and what each would need are surveyed in [docs/model-survey.md](docs/model-survey.md).
 
 1. `flare-loader/tests/gguf_rope.rs` checks a checksum-pinned GQA fixture
@@ -116,6 +118,18 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     decisions match llama.cpp. At 3B it does not fit browser memory, and
     preflight says so. Its attention scale disables resident GPU decode; native
     GPU keeps the untested per-op path. See [GRANITE.md](GRANITE.md).
+16. `flare-loader/tests/qwen2.rs` checks a Qwen2-convention fixture (Q/K/V
+    biases, tied output, split-half RoPE) against 16 steps of pinned llama.cpp
+    logits on every load path, natively and in the packaged browser runner on
+    WASM CPU. Dropping the biases fails the reference. The official
+    Qwen2.5-0.5B-Instruct Q8_0 is an opt-in native test (`QWEN25_GGUF`, with
+    `QWEN25_TOKENIZER` for Hugging Face token IDs): 27 greedy decisions over
+    three prompts match llama.cpp, using the copying loader with f32
+    projections kept. The GPU paths do not add the biases (the fixture's first
+    greedy token was wrong on Metal), so `set_backend` keeps a CPU backend for
+    models with attention biases, browser `init_gpu()` returns false, and the
+    SDK rejects `backend: 'webgpu'`. See
+    [the fixture README](flare-loader/tests/fixtures/qwen2/README.md).
 
 ### Browsers and platforms
 
@@ -196,7 +210,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
   Native hosts can also build it from GGUF metadata when the model declares
   `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
-- Chat templates: Llama3, ChatML, Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Experimental bounded decisions](DECISIONS.md): scores 2–8 choices with one Qwen3 CPU prefill.
 
@@ -516,7 +530,8 @@ alone does not mean a feature is supported.
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
 - [ ] WebGPU subgroup shaders. Implemented but not validated ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
-- [ ] Qwen2, Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
+- [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
+- [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
 - [ ] Non-Q8_0 quantizations end to end, especially browser Q4_0 ([#529](../../issues/529), [#441](../../issues/441))
 - [x] Fully offline browser startup ([#532](../../issues/532))

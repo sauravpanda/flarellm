@@ -32,6 +32,7 @@ try {
   await cp(join(source, '../flare-loader/tests/fixtures/rope'), join(consumer, 'rope-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/qwen3'), join(consumer, 'qwen3-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/granite'), join(consumer, 'granite-reference'), { recursive: true });
+  await cp(join(source, '../flare-loader/tests/fixtures/qwen2'), join(consumer, 'qwen2-reference'), { recursive: true });
   await cp(join(source, '../flare-core/tests/fixtures/qwen3'), join(consumer, 'qwen3-tokenizer'), { recursive: true });
   await cp(join(source, 'tests/browser/fixture.json'), join(consumer, 'fixture.json'));
   await cp(join(source, 'tests/browser/gpu-regression.mjs'), join(consumer, 'gpu-regression.mjs'));

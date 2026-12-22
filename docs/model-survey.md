@@ -40,7 +40,7 @@ code but no reference tests.
 | Microsoft Aion 1.0 Instruct (no official GGUF) | 2026-11 | 2.3B | MIT | (custom `aion_instruct`) | Mixed sliding (2048) and full attention, YaRN on global layers only, 200k vocabulary | Not inspected (no GGUF) | New ops (sliding window, YaRN) |
 | AllenAI olmicro (base only) | 2026-11 | 2.7B | Apache-2.0 | (custom `olmicro`) | Linear-attention layers 4:1, embedding norm | Not inspected (no GGUF) | New ops |
 | SmolLM3 (`ggml-org/SmolLM3-3B-GGUF`) | 2025-07 (baseline) | 3B | Apache-2.0 | `smollm3` | Llama graph with NoPE every fourth layer, `/think` template | Unsupported | Small changes |
-| Qwen2.5 Instruct (`Qwen/Qwen2.5-*-Instruct-GGUF`, official) | 2024-09 (#448) | 0.5B, 1.5B, 3B | Apache-2.0 (3B: Qwen research) | `qwen2` | Q/K/V biases, split-half RoPE, ChatML, Qwen2 pre-tokenizer | Accepted (CPU and WebGPU "supported", never reference-tested) | Works now, unverified |
+| Qwen2.5 Instruct (`Qwen/Qwen2.5-*-Instruct-GGUF`, official) | 2024-09 (#448) | 0.5B, 1.5B, 3B | Apache-2.0 (3B: Qwen research) | `qwen2` | Q/K/V biases, split-half RoPE, ChatML, Qwen2 pre-tokenizer | Accepted; WebGPU now reported unsupported | CPU verified (fixture and 0.5B); GPU needs bias support |
 | Phi-3 mini 4k (`microsoft/Phi-3-mini-4k-instruct-gguf`, official) | 2024-04 (#448) | 3.8B | MIT | `phi3` | Fused QKV and gate/up tensors in GGUF, 32k SentencePiece, `<\|end\|>` turns | Accepted (browser Q4_K_M experimental: Q6_K) | Works now, unverified |
 | Granite 4.0 Nano (`ibm-granite/granite-4.0-1b-GGUF`) | 2025-10 | 350M, 1B | Apache-2.0 | (`GraniteMoeHybrid`) | Mamba-2 hybrid | Not inspected | New ops |
 | Ministral 3 3B | 2025-10 | 3B | Apache-2.0 | (`Mistral3ForConditionalGeneration`) | Multimodal wrapper, YaRN | Not inspected | Small to moderate |
@@ -60,9 +60,10 @@ available to evaluate.
    Its 3B size means it is a **native** model. Preflight estimates a 7.9 GB
    browser peak even at Q4_K_M, beyond the 4 GiB WASM limit. See
    [GRANITE.md](../GRANITE.md).
-2. **Qwen2.5 0.5B/1.5B (#448): verify next.** It is older but browser-sized,
-   Apache-2.0, and already loads. It needs the reference tests that Qwen3 and
-   Granite now have. Phi-3 mini is MIT and loads, but at 3.8B it is
+2. **Qwen2.5 0.5B/1.5B (#448): verified on CPU.** It is older but
+   browser-sized and Apache-2.0. Reference tests now cover the fixture and
+   Qwen2.5-0.5B on native and WASM CPU. Verification found that the GPU paths
+   drop the Q/K/V biases, so WebGPU is refused until they are implemented. Phi-3 mini is MIT and loads, but at 3.8B it is
    native-only. It belongs in the same #448 verification.
 3. **Qwen3.5 0.8B/2B: the best next new architecture for the browser.** It is
    small, Apache-2.0 and strong. It needs Gated DeltaNet (a recurrent state per
