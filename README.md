@@ -222,10 +222,11 @@ Each item states its level of verification. See the [support matrix](#support-ma
   them, natively (Metal, Vulkan, DX12) and in the browser; `backend_info()`
   reports which are active under `gpu_features`. f16 selects the f16 KV cache
   and attention; subgroups select the subgroup attention and batched-matvec
-  shaders. Verified against CPU on Apple M1 Max: native Metal ignored tests and
-  Chromium 145 WebGPU decode (f16 + subgroups, and subgroups with f32 KV). Not
-  verified on other physical GPUs or on Firefox/Safari WebGPU; the CI software
-  adapters do not report subgroups ([#386](../../issues/386)).
+  shaders. Verified against CPU in the weekly GPU workflow: Mesa llvmpipe has
+  f16 and subgroups with subgroup size 8, and Chromium SwiftShader WebGPU has
+  subgroups but no f16. Also verified locally on Apple M1 Max: native Metal, and
+  Chromium 145 WebGPU decode with subgroup size 32. Not verified on other
+  physical GPUs or in Firefox/Safari WebGPU ([#386](../../issues/386)).
 - **WASM SIMD128**: browser CPU path. Multi-worker matmul via SharedArrayBuffer is opt-in (`wasm_threads`) and not tested in CI.
 
 ### Browser / WASM
@@ -532,7 +533,7 @@ alone does not mean a feature is supported.
 
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
-- [ ] WebGPU subgroup shaders. Verified on Apple M1 Max (native Metal and Chromium) only; no other GPU vendor or subgroup size tested ([#386](../../issues/386))
+- [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))

@@ -454,8 +454,11 @@ whenever the adapter reports them.
 - Naga 31 still rejects the `enable subgroups;` directive, so it is removed
   for native builds only. Naga 31 caps array constructors at 2047 elements,
   so the IQ1_S grid tables are split in two.
-- Not covered: other GPU vendors, browser subgroup sizes other than 32, and
-  Firefox or Safari WebGPU.
+- `GPU correctness (software Vulkan)` on this branch: Mesa llvmpipe reports
+  f16 + subgroups with subgroup size 8, which exercises the strided
+  cross-subgroup reduction. Chromium SwiftShader reports subgroups without
+  f16. Both jobs pass.
+- Not covered: other physical GPU vendors, and Firefox or Safari WebGPU.
 
 ## Output quality remains unresolved
 
