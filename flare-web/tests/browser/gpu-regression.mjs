@@ -103,6 +103,10 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       assert(!result.initialized && result.devices.length === 0, 'Insufficient adapter must fail before requesting a device');
     } else {
       assert(result.initialized, 'GPU initialization failed');
+      // Which optional WebGPU features (shader-f16, subgroups) the device uses.
+      result.backendInfo = JSON.parse(engine.backend_info());
+      assert(result.backendInfo.backend === 'webgpu' && typeof result.backendInfo.gpu_features === 'object'
+        && result.backendInfo.gpu_features !== null, 'backend_info must report gpu_features on WebGPU');
       result.gpu = await generate();
       if (mode === 'normal') {
         assert(!result.gpu.error && result.gpu.ids.length === (synthetic ? 5 : 8), 'Multiple GPU decode steps must succeed');

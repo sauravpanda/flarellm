@@ -97,7 +97,7 @@ impl PipelineCache {
         if !write.contains_key(name) {
             let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                source: wgpu::ShaderSource::Wgsl(native_wgsl(shader_source)),
             });
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(name),
@@ -105,8 +105,8 @@ impl PipelineCache {
             });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
@@ -152,7 +152,7 @@ impl PipelineCache {
         if !write.contains_key(name) {
             let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                source: wgpu::ShaderSource::Wgsl(native_wgsl(shader_source)),
             });
 
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -162,8 +162,8 @@ impl PipelineCache {
 
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
             });
 
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -219,4 +219,30 @@ pub fn try_create_wgpu_cache(
         })
     };
     Some(cache)
+}
+
+/// Adapt WGSL written for browsers to what native wgpu's Naga accepts.
+///
+/// Browsers require `enable subgroups;` before subgroup builtins are used,
+/// but Naga (wgpu 31) rejects that directive as unimplemented while accepting
+/// the builtins themselves once the device has `Features::SUBGROUP`.  The
+/// directive is therefore removed on native targets only; the browser's own
+/// WGSL compiler receives the source unchanged.
+pub fn native_wgsl(source: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_arch = "wasm32") || !source.contains("enable subgroups;") {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    std::borrow::Cow::Owned(
+        source
+            .lines()
+            .map(|line| {
+                if line.trim() == "enable subgroups;" {
+                    ""
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }

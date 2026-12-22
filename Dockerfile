@@ -13,7 +13,8 @@
 # ---------------------------------------------------------------------------
 # Stage 1: builder
 # ---------------------------------------------------------------------------
-FROM rust:1.85-slim AS builder
+# wgpu 31 requires Rust 1.87 or newer.
+FROM rust:1.87-slim AS builder
 
 WORKDIR /build
 

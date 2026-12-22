@@ -434,6 +434,32 @@ worker syntax and WASM initialization passed with Node 20.19.2 and 25.6.1.
 The local WASM build used wasm-pack 0.13.1 with `--no-opt` because its optional
 wasm-opt step was unavailable in the sandbox.
 
+## wgpu 31: shader-f16 and subgroups (Apple M1 Max, 2026-12-22)
+
+wgpu 24 rejected `enable f16;`, so native GPU never requested `shader-f16` or
+`subgroups`. Its WebGPU backend also never reported `subgroups`, so the
+subgroup shaders had not run anywhere. With wgpu 31 both features are requested
+whenever the adapter reports them.
+
+- Native Metal, `run_gpu_tests.py`: 49/49 ignored tests pass with both
+  features on (adapter subgroup size 4 to 64). The same suite also passes with
+  `FLARE_GPU_DISABLE_FEATURES=f16,subgroups`, `=f16` and `=subgroups`. The
+  earlier SiLU failure came from the oracle: the test compared against the
+  aarch64 polynomial sigmoid and now compares against exact SiLU.
+- Chromium 145 on the system Metal adapter: on main, `attention_subgroup.wgsl`
+  and `batched_matvec_subgroup.wgsl` failed Tint's subgroup uniformity check.
+  They now compile, along with all 44 shaders. `run.mjs --gpu-system` passes
+  with `gpu_features.subgroups = true` (subgroup size 32). WebGPU decode
+  matches CPU with f16 KV and with f32 KV.
+- Naga 31 still rejects the `enable subgroups;` directive, so it is removed
+  for native builds only. Naga 31 caps array constructors at 2047 elements,
+  so the IQ1_S grid tables are split in two.
+- `GPU correctness (software Vulkan)` on this branch: Mesa llvmpipe reports
+  f16 + subgroups with subgroup size 8, which exercises the strided
+  cross-subgroup reduction. Chromium SwiftShader reports subgroups without
+  f16. Both jobs pass.
+- Not covered: other physical GPU vendors, and Firefox or Safari WebGPU.
+
 ## Output quality remains unresolved
 
 For raw prompt `Hello`, greedy CPU produced token IDs

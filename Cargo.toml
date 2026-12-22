@@ -30,7 +30,7 @@ byteorder = "1"
 log = "0.4"
 
 # GPU
-wgpu = "24"
+wgpu = "31"
 bytemuck = { version = "1", features = ["derive"] }
 half = { version = "2", features = ["bytemuck"] }
 

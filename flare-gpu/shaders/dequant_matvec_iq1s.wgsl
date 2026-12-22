@@ -42,10 +42,13 @@ struct Params {
 
 var<workgroup> partials: array<f32, 64>;
 
-// iq1s_grid[2048] uint64 entries split into low / high u32 halves.
+// iq1s_grid[2048] uint64 entries split into low / high u32 halves, each
+// stored as two 1024-entry tables (`_0` = entries 0..1023, `_1` = 1024..2047):
+// WGSL implementations may cap array constructors at 2047 elements, and
+// Naga (wgpu >= 25) does.
 // Each entry contains 8 signed bytes (int8_t) with values in {-1, 0, +1}.
 // Source: llama.cpp ggml-common.h iq1s_grid table.
-const IQ1S_GRID_LO: array<u32, 2048> = array<u32, 2048>(
+const IQ1S_GRID_LO_0: array<u32, 1024> = array<u32, 1024>(
     0xffffffffu, 0xffffff01u, 0xffff0000u, 0xffff01ffu, 0xffff0101u, 0xff00ff00u, 0xff000000u, 0xff01ffffu,
     0xff01ff01u, 0xff0101ffu, 0xff010101u, 0x00ff0000u, 0x0000ff00u, 0x000000ffu, 0x00000001u, 0x00010000u,
     0x01ffffffu, 0x01ffff01u, 0x01ff01ffu, 0x01ff0101u, 0x01000000u, 0x0101ffffu, 0x0101ff01u, 0x010101ffu,
@@ -174,6 +177,9 @@ const IQ1S_GRID_LO: array<u32, 2048> = array<u32, 2048>(
     0xffff00ffu, 0xffff0000u, 0xffff0001u, 0xffff0100u, 0xff00ffffu, 0xff00ff00u, 0xff00ff01u, 0xff0000ffu,
     0xff000000u, 0xff000001u, 0xff000100u, 0xff000101u, 0xff01ff00u, 0xff0100ffu, 0xff010000u, 0xff010001u,
     0xff010100u, 0x00ffffffu, 0x00ffff00u, 0x00ffff01u, 0x00ff00ffu, 0x00ff0000u, 0x00ff0001u, 0x00ff01ffu,
+);
+
+const IQ1S_GRID_LO_1: array<u32, 1024> = array<u32, 1024>(
     0x00ff0100u, 0x0000ffffu, 0x0000ff00u, 0x0000ff01u, 0x000000ffu, 0x00000000u, 0x00000001u, 0x000001ffu,
     0x00000100u, 0x00000101u, 0x0001ffffu, 0x0001ff00u, 0x000100ffu, 0x00010000u, 0x00010001u, 0x000101ffu,
     0x00010100u, 0x00010101u, 0x01ffff00u, 0x01ff00ffu, 0x01ff0000u, 0x01ff0100u, 0x01ff0101u, 0x0100ffffu,
@@ -304,7 +310,7 @@ const IQ1S_GRID_LO: array<u32, 2048> = array<u32, 2048>(
     0x01ffff01u, 0x01ff01ffu, 0x01ff0101u, 0x01000000u, 0x0101ffffu, 0x0101ff01u, 0x010101ffu, 0x01010101u,
 );
 
-const IQ1S_GRID_HI: array<u32, 2048> = array<u32, 2048>(
+const IQ1S_GRID_HI_0: array<u32, 1024> = array<u32, 1024>(
     0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
     0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
     0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu,
@@ -433,6 +439,9 @@ const IQ1S_GRID_HI: array<u32, 2048> = array<u32, 2048>(
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+);
+
+const IQ1S_GRID_HI_1: array<u32, 1024> = array<u32, 1024>(
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
@@ -576,11 +585,14 @@ fn read_u16(byte_offset: u32) -> u32 {
 /// Read byte j of iq1s_grid[idx] split as (LO, HI) u32 halves.
 /// j ∈ [0, 3] → from LO half; j ∈ [4, 7] → from HI half.
 fn grid1s_byte(idx: u32, j: u32) -> u32 {
+    let i = idx & 1023u;
+    var word: u32;
     if j < 4u {
-        return (IQ1S_GRID_LO[idx] >> (j * 8u)) & 0xFFu;
+        if idx < 1024u { word = IQ1S_GRID_LO_0[i]; } else { word = IQ1S_GRID_LO_1[i]; }
     } else {
-        return (IQ1S_GRID_HI[idx] >> ((j - 4u) * 8u)) & 0xFFu;
+        if idx < 1024u { word = IQ1S_GRID_HI_0[i]; } else { word = IQ1S_GRID_HI_1[i]; }
     }
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
 }
 
 /// Sign-extend an 8-bit value (stored as u32 in range [0, 255]) to a signed f32.

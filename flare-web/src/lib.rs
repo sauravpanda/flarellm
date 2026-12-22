@@ -388,6 +388,9 @@ fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
 #[wasm_bindgen]
 pub struct FlareEngine {
     model: Model,
+    /// JSON of the optional GPU features negotiated by the last successful
+    /// `init_gpu*` (see [`flare_gpu::GpuFeatures`]); reported by `backend_info`.
+    gpu_features: Option<String>,
     chat_template: ChatTemplate,
     /// GGUF vocabulary for token counting (optional: absent for non-GGUF models).
     gguf_vocab: Option<GgufVocab>,
@@ -654,6 +657,7 @@ impl FlareLoader {
 
         let gguf_vocab = GgufVocab::from_gguf(&gguf).ok();
         Ok(FlareEngine {
+            gpu_features: None,
             model,
             chat_template,
             gguf_vocab,
@@ -885,6 +889,7 @@ impl FlareEngine {
         model.warmup();
 
         Ok(FlareEngine {
+            gpu_features: None,
             model,
             chat_template,
             gguf_vocab,
@@ -951,6 +956,7 @@ impl FlareEngine {
         }
         match WebGpuBackend::new().await {
             Ok(gpu) => {
+                self.gpu_features = Some(gpu.features().to_json());
                 self.model.set_backend(Box::new(gpu));
                 // Upload the raw quantized weights (populated in `load`) to
                 // GPU buffers so forward() takes the fused single-encoder
@@ -1002,6 +1008,7 @@ impl FlareEngine {
         };
         match result {
             Ok(gpu) => {
+                self.gpu_features = Some(gpu.features().to_json());
                 self.model.set_backend(Box::new(gpu));
                 // See `init_gpu` — upload raw quantized weights to GPU buffers
                 // so forward() takes the fused single-encoder path.
@@ -1032,6 +1039,11 @@ impl FlareEngine {
     /// - `has_gpu_weights` — `true` once weights have been uploaded to GPU buffers.
     /// - `has_gpu_kv_cache` — `true` once GPU-resident KV storage is initialised.
     /// - `has_raw_weights` — `true` once raw quantized weights are held on the CPU side.
+    /// - `gpu_features` — on the WebGPU backend, the optional features in use:
+    ///   `shader_f16` (f16 KV cache + attention), `subgroups` (subgroup
+    ///   attention / matvec shaders), `pipeline_cache`, the adapter's
+    ///   `subgroup_min_size` / `subgroup_max_size`, `wgpu_backend` and
+    ///   `adapter`.  `null` on the CPU backend.
     ///
     /// Benchmarks can call this after `init_gpu()` to confirm WebGPU is
     /// actually driving inference instead of silently falling back to CPU.
@@ -1039,17 +1051,25 @@ impl FlareEngine {
     /// ```javascript
     /// await engine.init_gpu();
     /// console.log(JSON.parse(engine.backend_info()));
-    /// // { backend: "webgpu", has_gpu_weights: true, has_gpu_kv_cache: true, has_raw_weights: true }
+    /// // { backend: "webgpu", has_gpu_weights: true, has_gpu_kv_cache: true, has_raw_weights: true,
+    /// //   gpu_features: { shader_f16: true, subgroups: true, ... } }
     /// ```
     #[wasm_bindgen]
     pub fn backend_info(&self) -> String {
         let backend = self.model.backend();
+        // A failed GPU context falls back to the CPU backend; report features
+        // only while the GPU backend is the active one.
+        let gpu_features = match &self.gpu_features {
+            Some(json) if backend.name() == "webgpu" => json.as_str(),
+            _ => "null",
+        };
         format!(
-            "{{\"backend\":\"{}\",\"has_gpu_weights\":{},\"has_gpu_kv_cache\":{},\"has_raw_weights\":{}}}",
+            "{{\"backend\":\"{}\",\"has_gpu_weights\":{},\"has_gpu_kv_cache\":{},\"has_raw_weights\":{},\"gpu_features\":{}}}",
             backend.name(),
             backend.has_gpu_weights(),
             backend.has_gpu_kv_cache(),
-            self.model.has_raw_weights()
+            self.model.has_raw_weights(),
+            gpu_features
         )
     }
 
@@ -3481,6 +3501,7 @@ impl FlareProgressiveLoader {
         .map_err(|e| JsError::new(&format!("weight load error: {e}")))?;
 
         Ok(FlareEngine {
+            gpu_features: None,
             model: Model::new(config, weights),
             chat_template,
             gguf_vocab,
