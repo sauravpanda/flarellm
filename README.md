@@ -72,8 +72,9 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    CPU (`decode_errors.rs`). `resident_decode.rs` compares five steps of
    native single-submit GPU decode (F16 weights, GQA, two layers) with CPU on
    a synthetic model; no native GPU decode is compared with a real model or
-   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. Local
-   Metal runs record one known SiLU tolerance failure
+   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. A
+   local Metal (M1 Max) run passes every ignored test with shader-f16 and
+   subgroups enabled and with each forced off (`FLARE_GPU_DISABLE_FEATURES`)
    ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
 3. `CI / WASM build` installs the packed npm tarball into a consumer, then runs
    real worker inference in Chromium 145 with GPU disabled. It checks the same
@@ -217,11 +218,14 @@ Each item states its level of verification. See the [support matrix](#support-ma
 ### Compute backends
 - **Apple Accelerate** (macOS), **ARM NEON** (incl. `sdot` Q8_0 and Qwen3 f32-activation paths), **x86 AVX2/FMA**: native CPU.
 - **WebGPU / wgpu**: GPU-resident decode. Prefill runs on CPU in every validated path.
-- **WebGPU subgroups**: subgroup attention/matmul shaders are selected when the
-  adapter reports `subgroups`. Browser only and not validated: the CI adapters
-  lack the feature. wgpu 24 cannot parse `enable f16`/`enable subgroups`
-  natively, so native GPU never requests either feature and uses the f32
-  shaders ([#386](../../issues/386)).
+- **shader-f16 and subgroups** (wgpu 31): requested whenever the adapter reports
+  them, natively (Metal, Vulkan, DX12) and in the browser; `backend_info()`
+  reports which are active under `gpu_features`. f16 selects the f16 KV cache
+  and attention; subgroups select the subgroup attention and batched-matvec
+  shaders. Verified against CPU on Apple M1 Max: native Metal ignored tests and
+  Chromium 145 WebGPU decode (f16 + subgroups, and subgroups with f32 KV). Not
+  verified on other physical GPUs or on Firefox/Safari WebGPU; the CI software
+  adapters do not report subgroups ([#386](../../issues/386)).
 - **WASM SIMD128**: browser CPU path. Multi-worker matmul via SharedArrayBuffer is opt-in (`wasm_threads`) and not tested in CI.
 
 ### Browser / WASM
@@ -528,7 +532,7 @@ alone does not mean a feature is supported.
 
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
-- [ ] WebGPU subgroup shaders. Implemented but not validated ([#386](../../issues/386))
+- [ ] WebGPU subgroup shaders. Verified on Apple M1 Max (native Metal and Chromium) only; no other GPU vendor or subgroup size tested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))

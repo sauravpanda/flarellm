@@ -68,16 +68,17 @@ fn batched_matvec(
     }
     workgroupBarrier();
 
-    if sg_index == 0u {
-        // Strided so subgroups narrower than num_subgroups (sg_size < 16)
-        // still read every slot.
-        var cross_sum: f32 = 0.0;
-        for (var i: u32 = sg_id; i < num_subgroups; i = i + sg_size) {
-            cross_sum = cross_sum + sg_scratch[i];
-        }
-        cross_sum = subgroupAdd(cross_sum);
-        if sg_id == 0u {
-            output[batch_idx * params.out_rows + row] = cross_sum;
-        }
+    // Every subgroup reduces the slots redundantly: subgroup operations must
+    // run in subgroup-uniform control flow, so they cannot sit behind a
+    // `sg_index == 0u` branch (Tint rejects it).  Only thread 0 writes.
+    // Strided so subgroups narrower than num_subgroups (sg_size < 16) still
+    // read every slot.
+    var cross_sum: f32 = 0.0;
+    for (var i: u32 = sg_id; i < num_subgroups; i = i + sg_size) {
+        cross_sum = cross_sum + sg_scratch[i];
+    }
+    cross_sum = subgroupAdd(cross_sum);
+    if tid == 0u {
+        output[batch_idx * params.out_rows + row] = cross_sum;
     }
 }
