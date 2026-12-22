@@ -12,7 +12,9 @@ use std::path::Path;
 
 use flare_core::model::Model;
 use flare_loader::gguf::GgufFile;
-use flare_loader::weights::{load_model_weights, load_raw_layer_weights};
+use flare_loader::weights::{
+    attach_quantized_output_weight, load_model_weights, load_raw_layer_weights,
+};
 
 const MODEL: &str = "models/smollm2-135m-instruct-q8_0.gguf";
 const PROMPT_LEN: usize = 32;
@@ -57,11 +59,8 @@ fn main() {
         }
         if ok && raw.len() == n {
             model.set_raw_weights(raw);
-            if let Ok(Some(rw)) = gguf2
-                .read_raw_weight(&mut reader2, "output.weight")
-                .or_else(|_| gguf2.read_raw_weight(&mut reader2, "lm_head.weight"))
-            {
-                model.set_raw_output_weight(rw);
+            if let Err(e) = attach_quantized_output_weight(&gguf2, &mut reader2, &mut model) {
+                eprintln!("warning: output projection load failed ({e}); using f32 logits");
             }
         } else {
             eprintln!("warning: raw weight load failed; running with f32 fallback");

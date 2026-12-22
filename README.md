@@ -138,12 +138,21 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 | Native CPU | SmolLM2-135M Q8_0 | Apple M5 Pro, NEON, commit `1c2dd6c` (2026-04-14) | 224 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
 | Native CPU | Llama 3.2 1B Q8_0 | Apple M5 Pro, NEON (2026-04-14) | 38 tok/s decode (16–64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
 | Native CPU | SmolLM2-135M Q8_0 | ARM64 dev machine, Qwen3 branch (2026-10-02) | 57 tok/s decode (64 tok) | [BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md) |
-| WASM CPU (SDK) | SmolLM2-135M Q8_0 | Apple M1 Max, Chromium 145.0.7632.6, localhost | cached load 0.31 s, prefill ~270 tok/s (TTFT 0.72 s for 101 prompt tokens), 32–38 tok/s decode | [examples/text-assistant](examples/text-assistant/README.md#results) |
-| WASM CPU (SDK) | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6, macOS, localhost | load 1.3–1.4 s, TTFT 4.5–4.8 s, 3.1–3.2 tok/s decode | [QWEN3.md](QWEN3.md) / [VALIDATION.md](flare-web/tests/browser/VALIDATION.md) |
+| WASM CPU (SDK) | SmolLM2-135M Q8_0 | Apple M1 Max, Chromium 145.0.7632.6, localhost | cached load 0.31 s, prefill ~270 tok/s (TTFT 0.72 s for 101 prompt tokens), 32–38 tok/s decode (before the Q8_0 output head below) | [examples/text-assistant](examples/text-assistant/README.md#results) |
+| WASM CPU (SDK) | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6, macOS, localhost | load 1.3–1.4 s, TTFT 4.5–4.8 s, 3.1–3.2 tok/s decode (f32-activation kernels, before the change below) | [QWEN3.md](QWEN3.md) / [VALIDATION.md](flare-web/tests/browser/VALIDATION.md) |
+| Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8_0 output head + Q8 kernels at every size: 29–36 → 50–52 tok/s sustained (512 tok), 32–34 → 60–63 tok/s decode (256 tok) | `e2e_bench`, interleaved runs |
+| Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8×Q8 kernels + Q8_0 output head: 6.8–7.6 → 16.5 tok/s sustained (512 tok), 7.3–7.8 → 22.8–23.7 tok/s decode (64 tok) | `e2e_bench`, interleaved runs |
+| WASM CPU (SDK) | SmolLM2-135M Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after Q8_0 output head: decode median 13.8 → 22.3 tok/s over 4 interleaved rounds | [text assistant](examples/text-assistant/) `scripts/measure.mjs` |
+| WASM CPU | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after: 0.7–1.1 → 4.5–7.9 decode steps/s; 19-token prefill 14–23 s → 1.5–4.6 s; typed decision warm median 32.5 s → 6.5 s | browser reference runner, [QWEN3.md](QWEN3.md) |
 
 These are single-host observations, not regression gates. The April native
 numbers predate the correctness fixes in #533 and #539. Hardware and load
 differ between the April and October rows, so they are not directly comparable.
+The December rows were measured on a host shared with other heavy workloads
+(load average 10–30 during the native runs, far higher during browser runs);
+only the before/after pairs, run back to back, are comparable. The removed
+Apple Silicon f32/Accelerate heuristic was tuned on an M5 Pro in April and has
+not been re-measured there.
 `benchmarks/baseline.json` still holds placeholder values, and the PR benchmark
 job is informational only. Browser WebGPU throughput on physical hardware has
 not been measured. Reproduce native numbers with
@@ -470,7 +479,7 @@ and imported as `flare_core` and so on.
 
 Approximate weight sizes, not measurements. Browser loading needs extra memory
 for download buffers and dequantized embeddings. The measured Qwen3-0.6B WASM
-heap reached 2.04 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
+heap reached 2.19 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
 
 | Model | Q8_0 | Q4_K | KV cache (2K) |
 |---|---|---|---|

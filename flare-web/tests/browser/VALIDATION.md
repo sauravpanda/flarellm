@@ -57,8 +57,11 @@ regeneration tools are committed in the Qwen3 numerical/tokenizer fixture folder
   tolerances remain unchanged.
 
 Initial WASM Q8 input re-quantization exceeded the proposed real-model bound.
-Qwen3 now retains f32 activations with packed Q8 weights and exact SiLU; the
-bound was not widened. A native raw-only load also exposed dispatch to an empty
+Qwen3 then retained f32 activations with packed Q8 weights and exact SiLU; the
+bound was not widened. Qwen3 has since moved to the standard Q8_0×Q8_0 kernels
+with a Q8_0 output head; all three real references pass in Chromium with the
+same bound (max error 0.68, 0.48, 0.42) and the WASM capacity is 2,352,087,040
+bytes. A native raw-only load also exposed dispatch to an empty
 f32 projection, now covered by the skipped-f32 reference path. Tensor clones
 share storage until mutation so the 622 MB f32 embedding/output is not duplicated.
 
