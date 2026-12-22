@@ -53,7 +53,13 @@ pub struct PackedActivations {
     /// `[padded_batch][blocks]` per-token block scales.
     scales: Vec<f32>,
     /// `[groups][blocks][TG]`: the four tokens' scales of one block next to
-    /// each other, so a kernel loads them as one vector.
+    /// each other, so a kernel loads them as one vector. Only the SIMD
+    /// kernels read it.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     scales4: Vec<f32>,
 }
 
@@ -103,20 +109,33 @@ impl PackedActivations {
                 .zip(q.chunks_mut(cols).zip(s.chunks_mut(blocks)))
                 .for_each(quantize);
         }
-        let mut scales4 = vec![0.0f32; groups * blocks * TG];
-        for g in 0..groups {
-            for b in 0..blocks {
-                for i in 0..TG {
-                    scales4[(g * blocks + b) * TG + i] = scales[(g * TG + i) * blocks + b];
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
+        let scales4 = {
+            let mut scales4 = vec![0.0f32; groups * blocks * TG];
+            for g in 0..groups {
+                for b in 0..blocks {
+                    for i in 0..TG {
+                        scales4[(g * blocks + b) * TG + i] = scales[(g * TG + i) * blocks + b];
+                    }
                 }
             }
-        }
+            scales4
+        };
         Self {
             batch,
             groups,
             blocks,
             quants,
             scales,
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            ))]
             scales4,
         }
     }
@@ -166,7 +185,18 @@ pub fn gemm_q8_0(weight: &[u8], rows: usize, acts: &PackedActivations, output: &
         debug_assert!(false, "gemm_q8_0: inconsistent shapes");
         return;
     }
-    let kernel = Kernel::detect();
+    gemm_q8_0_with(Kernel::detect(), weight, rows, acts, output);
+}
+
+/// [`gemm_q8_0`] with a given microkernel (tests force each available one).
+fn gemm_q8_0_with(
+    kernel: Kernel,
+    weight: &[u8],
+    rows: usize,
+    acts: &PackedActivations,
+    output: &mut [f32],
+) {
+    let row_bytes = acts.blocks * BLOCK_BYTES;
     let panel = (PANEL_BYTES / row_bytes.max(1)).clamp(2, 64) & !1;
     let out = OutPtr(output.as_mut_ptr());
     run_grid(rows, acts, panel, |r, g| {
@@ -272,7 +302,7 @@ fn parallel_worth_it(_macs: usize) -> bool {
     false
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kernel {
     #[cfg(target_arch = "aarch64")]
     Sdot,
@@ -287,6 +317,17 @@ enum Kernel {
 }
 
 impl Kernel {
+    /// Every kernel this CPU can run, best first.
+    #[cfg(test)]
+    fn available() -> Vec<Self> {
+        let mut all = vec![Self::detect()];
+        #[cfg(target_arch = "aarch64")]
+        all.push(Kernel::Sdot);
+        all.push(Kernel::Scalar);
+        all.dedup();
+        all
+    }
+
     fn detect() -> Self {
         #[cfg(target_arch = "aarch64")]
         {
@@ -388,6 +429,11 @@ fn token(acts: &PackedActivations, g: usize, i: usize) -> (&[i8], &[f32]) {
     )
 }
 
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[inline(always)]
 fn scales4(acts: &PackedActivations, g: usize) -> &[f32] {
     &acts.scales4[g * acts.blocks * TG..(g + 1) * acts.blocks * TG]
@@ -887,13 +933,30 @@ mod tests {
         let w = quantize_matrix_q8_0(&pseudo(rows * cols, 7), rows, cols);
         let x = pseudo(batch * cols, 11);
         let acts = PackedActivations::new(&x, batch, cols);
-        let mut out = vec![f32::NAN; batch * rows];
-        gemm_q8_0(&w.data, rows, &acts, &mut out);
         let want = reference(&w.data, rows, &acts);
-        for (i, (a, b)) in out.iter().zip(&want).enumerate() {
+        for kernel in Kernel::available() {
+            let mut out = vec![f32::NAN; batch * rows];
+            gemm_q8_0_with(kernel, &w.data, rows, &acts, &mut out);
+            for (i, (a, b)) in out.iter().zip(&want).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                    "{kernel:?} rows {rows} cols {cols} batch {batch} idx {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    /// `FLARE_REQUIRE_GEMM_KERNEL=Smmla` (or `Avx2`, `Sdot`, ...) fails the
+    /// run unless that kernel is detected, so a CI job meant to cover it
+    /// cannot pass without running it.
+    #[test]
+    fn required_gemm_kernel_is_detected() {
+        let available = Kernel::available();
+        eprintln!("gemm kernels: {available:?}");
+        if let Ok(want) = std::env::var("FLARE_REQUIRE_GEMM_KERNEL") {
             assert!(
-                (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
-                "rows {rows} cols {cols} batch {batch} idx {i}: {a} vs {b}"
+                available.iter().any(|k| format!("{k:?}") == want),
+                "FLARE_REQUIRE_GEMM_KERNEL={want}, but this CPU runs {available:?}"
             );
         }
     }

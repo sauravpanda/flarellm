@@ -7,7 +7,7 @@
 //! The work is split into tasks of (KV head × query block × key range). A
 //! task handles every query head that shares its KV head (GQA), so each key
 //! and value row is loaded once per block for all of them. Keys are walked
-//! in blocks of [`KEY_BLOCK`]: scores for the block are computed in one go,
+//! in blocks of 64 (`KEY_BLOCK`): scores for the block are computed in one go,
 //! the running maximum is updated once per block (not once per key), and
 //! the probabilities are accumulated into the output. Fully masked blocks
 //! are skipped. Long single-query decodes split the keys across tasks
@@ -54,6 +54,9 @@ fn axpy(o: &mut [f32], p: f32, v: &[f32]) {
 
 /// Dot product with `LANES` independent accumulators (vectorizes; the
 /// summation order differs from a serial loop only by rounding).
+// `as_chunks` (which clippy's `chunks_exact_to_as_chunks` suggests) needs
+// Rust 1.88; the MSRV is 1.85. `unknown_lints` keeps older clippy quiet.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[inline(always)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len();
@@ -133,6 +136,9 @@ fn exp_nonpos(x: f32) -> f32 {
 }
 
 /// Replaces each `x` by `exp(x - m)` and returns their sum.
+// `as_chunks` (which clippy's `chunks_exact_to_as_chunks` suggests) needs
+// Rust 1.88; the MSRV is 1.85. `unknown_lints` keeps older clippy quiet.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[inline(always)]
 fn exp_shift_sum(xs: &mut [f32], m: f32) -> f32 {
     let mut acc = [0.0f32; LANES];

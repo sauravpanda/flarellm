@@ -11706,6 +11706,8 @@ mod tests {
             attention_scale: None,
         };
 
+        // Varied weights (period 7 against dimensions of 4, 8 and 16) so
+        // different tokens get different keys and values.
         let make_weights =
             |size: usize| -> Vec<f32> { (0..size).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect() };
 
@@ -11716,52 +11718,17 @@ mod tests {
         let inter = config.intermediate_dim;
         let vocab = config.vocab_size;
 
-        let layer = LayerWeights {
-            attn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            wq: Tensor::from_vec(make_weights(nh * hd * dim), &[nh * hd * dim]).unwrap(),
-            wk: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-            wv: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-            wo: Tensor::from_vec(make_weights(dim * nh * hd), &[dim * nh * hd]).unwrap(),
-            ffn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            w_gate: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
-            w_up: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
-            w_down: Tensor::from_vec(make_weights(dim * inter), &[dim * inter]).unwrap(),
-            attn_q_norm: None,
-            attn_k_norm: None,
-            attn_q_bias: None,
-            attn_k_bias: None,
-            attn_v_bias: None,
-            post_attn_norm: None,
-            post_ffn_norm: None,
-            moe: None,
-        };
-
-        let weights = ModelWeights {
-            token_embedding: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
-            layers: vec![layer],
-            output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
-        };
-
-        let mut model = Model::new(config, weights);
-        let logits_pos0 = model.forward(0, 0).data().to_vec();
-        // Don't reset — KV cache state will differ, which is fine.
-        // The point is the logits should differ from a fresh model at pos 5.
-        let mut model2 = {
-            let config2 = model.config().clone();
-            let make_weights2 = |size: usize| -> Vec<f32> {
-                (0..size).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect()
-            };
-            let layer2 = LayerWeights {
+        let build = || {
+            let layer = LayerWeights {
                 attn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                wq: Tensor::from_vec(make_weights2(nh * hd * dim), &[nh * hd * dim]).unwrap(),
-                wk: Tensor::from_vec(make_weights2(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-                wv: Tensor::from_vec(make_weights2(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-                wo: Tensor::from_vec(make_weights2(dim * nh * hd), &[dim * nh * hd]).unwrap(),
+                wq: Tensor::from_vec(make_weights(nh * hd * dim), &[nh * hd * dim]).unwrap(),
+                wk: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
+                wv: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
+                wo: Tensor::from_vec(make_weights(dim * nh * hd), &[dim * nh * hd]).unwrap(),
                 ffn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                w_gate: Tensor::from_vec(make_weights2(inter * dim), &[inter * dim]).unwrap(),
-                w_up: Tensor::from_vec(make_weights2(inter * dim), &[inter * dim]).unwrap(),
-                w_down: Tensor::from_vec(make_weights2(dim * inter), &[dim * inter]).unwrap(),
+                w_gate: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
+                w_up: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
+                w_down: Tensor::from_vec(make_weights(dim * inter), &[dim * inter]).unwrap(),
                 attn_q_norm: None,
                 attn_k_norm: None,
                 attn_q_bias: None,
@@ -11771,24 +11738,42 @@ mod tests {
                 post_ffn_norm: None,
                 moe: None,
             };
-            let weights2 = ModelWeights {
-                token_embedding: Tensor::from_vec(make_weights2(vocab * dim), &[vocab * dim])
+            let weights = ModelWeights {
+                token_embedding: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim])
                     .unwrap(),
-                layers: vec![layer2],
+                layers: vec![layer],
                 output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                output_weight: Tensor::from_vec(make_weights2(vocab * dim), &[vocab * dim])
-                    .unwrap(),
+                output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
             };
-            Model::new(config2, weights2)
+            Model::new(config.clone(), weights)
         };
-        // Feed dummy tokens to advance to position 5
-        for i in 0..5 {
-            model2.forward(0, i);
-        }
-        let logits_pos5 = model2.forward(0, 5).data().to_vec();
-        assert_ne!(
-            logits_pos0, logits_pos5,
-            "same token at different positions should differ (RoPE)"
+
+        // The same three history tokens in two orders, then the same query
+        // token. With one layer, each cached key and value depends only on
+        // its token and position. Without positional information attention
+        // is a weighted sum over the set of cached tokens, so both orders
+        // would give the same logits (up to summation rounding); only RoPE
+        // can tell them apart. (Repeating one token, as this test once did,
+        // makes every value vector equal: attention then returns that vector
+        // at any position, with or without RoPE.)
+        let run = |history: [u32; 3]| {
+            let mut model = build();
+            for (pos, &t) in history.iter().enumerate() {
+                model.forward(t, pos);
+            }
+            model.forward(4, history.len()).data().to_vec()
+        };
+        let forward = run([1, 2, 3]);
+        let reversed = run([3, 2, 1]);
+        let diff = forward
+            .iter()
+            .zip(&reversed)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let scale = forward.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-3 * scale,
+            "history order should change the logits through RoPE: max diff {diff}, max |logit| {scale}"
         );
     }
 
