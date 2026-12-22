@@ -1,4 +1,4 @@
-import init, { Flare, FlareError, FlareEngine, ModelManager, assertLoadable, type ChatMessage, type CachedModel, type ModelInspection, type SupportLevel } from '@sauravpanda/flare';
+import init, { Flare, FlareError, FlareEngine, ModelManager, assertLoadable, type ChatMessage, type ToolCall, type ToolDefinition, type CachedModel, type ModelInspection, type SupportLevel } from '@sauravpanda/flare';
 import { FlareTokenizer } from '@sauravpanda/flare/wasm';
 import '@sauravpanda/flare/worker';
 
@@ -54,3 +54,19 @@ async function sdkPolishTypes() {
   return { window, context, count, rate, ttft, modules, wasm, loadMs: timings.loadMs + timings.prefillMs + timings.totalMs };
 }
 void sdkPolishTypes;
+
+async function toolTypes(flare: Flare) {
+  const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'get_weather',
+    parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } }];
+  const history: ChatMessage[] = [{ role: 'user', content: 'Weather in Oslo?' }];
+  const first = await flare.chat({ messages: history, tools, toolChoice: 'required', parallelToolCalls: false });
+  const calls: ToolCall[] = first.toolCalls ?? [];
+  history.push({ role: 'assistant', content: first.text, toolCalls: calls });
+  for (const call of calls) history.push({ role: 'tool', toolCallId: call.id, content: JSON.stringify(call.arguments) });
+  await flare.chat({ messages: history, tools, toolChoice: { name: 'get_weather' } });
+  const counted: number = await flare.countTokens({ messages: history, tools });
+  // @ts-expect-error unknown tool choice
+  await flare.chat({ messages: history, tools, toolChoice: 'sometimes' });
+  return counted;
+}
+void toolTypes;

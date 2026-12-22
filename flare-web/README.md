@@ -183,6 +183,18 @@ adds `jsonComplete` and, when complete, the parsed `json`; output cut off by
 `maxTokens` is never marked complete. Unsupported keywords reject with reason
 `INVALID_SCHEMA`. See [JSON.md](../JSON.md).
 
+## Tool calling
+
+Pass `tools` (OpenAI function definitions) and optionally `toolChoice`
+(`'auto'` default, `'none'`, `'required'` or `{ name }`) to `chat`. The result
+adds `toolCalls: [{ id, name, arguments }]` and `stopReason: 'tool_calls'`;
+`text` holds only the content outside the calls. Tool names come from your
+list and every call's `arguments` matches that tool's `parameters` schema (the
+`jsonSchema` subset). Continue a conversation by appending
+`{ role: 'assistant', content: result.text, toolCalls: result.toolCalls }` and
+one `{ role: 'tool', toolCallId, content }` per result. Invalid tools reject
+with reason `INVALID_TOOLS` and keep the worker. See [TOOLS.md](../TOOLS.md).
+
 ## Experimental bounded decisions
 
 Use `flare.decide({ state, question, choices })` to score 2–8 text choices with

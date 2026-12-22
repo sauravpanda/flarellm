@@ -1,0 +1,870 @@
+[
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-paris",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>",
+    "tokens": 20,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Paris\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-tokyo-f",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Tokyo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Tokyo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-oslo-c",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Oslo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Oslo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-product",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"1234 * 5678\"}}\n</tool_call>",
+    "tokens": 28,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"1234 * 5678\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-parens",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"17 + 25 / 6\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"17 + 25 / 6\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-power",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2**10 + 1\"}}\n</tool_call>",
+    "tokens": 25,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"2**10 + 1\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-rust",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"latest rust release notes\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"latest rust release notes\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-webgpu-3",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"3 articles about WebGPU browser support\"}}\n</tool_call>",
+    "tokens": 26,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"3 articles about WebGPU browser support\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-worldcup",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"2022 FIFA World Cup winner\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"2022 FIFA World Cup winner\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-ny",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"America/New_York\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"America/New_York\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-tokyo",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Asia/Tokyo\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Asia/Tokyo\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-london",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 22,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-usd-eur",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 100, \"from\": \"USD\", \"to\": \"EUR\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":100,\"from\":\"USD\",\"to\":\"EUR\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-gbp-jpy",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 50, \"from\": \"GBP\", \"to\": \"JPY\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":50,\"from\":\"GBP\",\"to\":\"JPY\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-jpy-usd",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 2500, \"from\": \"JPY\", \"to\": \"USD\"}}\n</tool_call>",
+    "tokens": 36,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":2500,\"from\":\"JPY\",\"to\":\"USD\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-and-time-berlin",
+    "mode": "auto (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Berlin\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 42,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Berlin\"}",
+        "name": "get_weather"
+      },
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-greeting",
+    "mode": "auto (constrained)",
+    "text": "I'm here to help! How can I assist you today?",
+    "tokens": 14,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-haiku",
+    "mode": "auto (constrained)",
+    "text": "A vast expanse of blue,  \nWhispers of waves that never fall.  \nThe ocean breathes deep.",
+    "tokens": 24,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-capital",
+    "mode": "auto (constrained)",
+    "text": "The capital of France is Paris.",
+    "tokens": 8,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-thanks",
+    "mode": "auto (constrained)",
+    "text": "You're welcome! If you have any more questions, feel free to ask. 😊",
+    "tokens": 19,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-paris",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>",
+    "tokens": 20,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Paris\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-tokyo-f",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Tokyo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Tokyo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-oslo-c",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Oslo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Oslo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-product",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"1234 * 5678\"}}\n</tool_call>",
+    "tokens": 28,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"1234 * 5678\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-parens",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"17 + 25 / 6\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"17 + 25 / 6\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-power",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2**10 + 1\"}}\n</tool_call>",
+    "tokens": 25,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"2**10 + 1\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-rust",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"latest rust release notes\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"latest rust release notes\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-webgpu-3",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"3 articles about WebGPU browser support\"}}\n</tool_call>",
+    "tokens": 26,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"3 articles about WebGPU browser support\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-worldcup",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"2022 FIFA World Cup winner\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"2022 FIFA World Cup winner\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-ny",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"America/New_York\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"America/New_York\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-tokyo",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Asia/Tokyo\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Asia/Tokyo\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-london",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 22,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-usd-eur",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 100, \"from\": \"USD\", \"to\": \"EUR\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":100,\"from\":\"USD\",\"to\":\"EUR\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-gbp-jpy",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 50, \"from\": \"GBP\", \"to\": \"JPY\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":50,\"from\":\"GBP\",\"to\":\"JPY\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-jpy-usd",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 2500, \"from\": \"JPY\", \"to\": \"USD\"}}\n</tool_call>",
+    "tokens": 36,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":2500,\"from\":\"JPY\",\"to\":\"USD\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-and-time-berlin",
+    "mode": "auto (unconstrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Berlin\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 42,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Berlin\"}",
+        "name": "get_weather"
+      },
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-greeting",
+    "mode": "auto (unconstrained)",
+    "text": "I'm here to help! How can I assist you today?",
+    "tokens": 14,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-haiku",
+    "mode": "auto (unconstrained)",
+    "text": "A vast expanse of blue,  \nWhispers of waves that never fall.  \nThe ocean breathes deep.",
+    "tokens": 24,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-capital",
+    "mode": "auto (unconstrained)",
+    "text": "The capital of France is Paris.",
+    "tokens": 8,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": false,
+    "correctTool": false,
+    "finished": true,
+    "id": "none-thanks",
+    "mode": "auto (unconstrained)",
+    "text": "You're welcome! If you have any more questions, feel free to ask. 😊",
+    "tokens": 19,
+    "toolCalls": [],
+    "valid": false
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-paris",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>",
+    "tokens": 20,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Paris\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-tokyo-f",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Tokyo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Tokyo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-oslo-c",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Oslo\"}}\n</tool_call>",
+    "tokens": 21,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Oslo\"}",
+        "name": "get_weather"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-product",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"1234 * 5678\"}}\n</tool_call>",
+    "tokens": 28,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"1234 * 5678\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-parens",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"17 + 25 / 6\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"17 + 25 / 6\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "calc-power",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"calculator\", \"arguments\": {\"expression\": \"2**10 + 1\"}}\n</tool_call>",
+    "tokens": 25,
+    "toolCalls": [
+      {
+        "arguments": "{\"expression\":\"2**10 + 1\"}",
+        "name": "calculator"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-rust",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"latest rust release notes\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"latest rust release notes\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-webgpu-3",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"3 articles about WebGPU browser support\"}}\n</tool_call>",
+    "tokens": 26,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"3 articles about WebGPU browser support\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "search-worldcup",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"2022 FIFA World Cup winner\"}}\n</tool_call>",
+    "tokens": 27,
+    "toolCalls": [
+      {
+        "arguments": "{\"query\":\"2022 FIFA World Cup winner\"}",
+        "name": "web_search"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-ny",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"America/New_York\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"America/New_York\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-tokyo",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Asia/Tokyo\"}}\n</tool_call>",
+    "tokens": 23,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Asia/Tokyo\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": false,
+    "correctTool": true,
+    "finished": true,
+    "id": "time-london",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 22,
+    "toolCalls": [
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-usd-eur",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 100, \"from\": \"USD\", \"to\": \"EUR\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":100,\"from\":\"USD\",\"to\":\"EUR\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-gbp-jpy",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 50, \"from\": \"GBP\", \"to\": \"JPY\"}}\n</tool_call>",
+    "tokens": 34,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":50,\"from\":\"GBP\",\"to\":\"JPY\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "fx-jpy-usd",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"convert_currency\", \"arguments\": {\"amount\": 2500, \"from\": \"JPY\", \"to\": \"USD\"}}\n</tool_call>",
+    "tokens": 36,
+    "toolCalls": [
+      {
+        "arguments": "{\"amount\":2500,\"from\":\"JPY\",\"to\":\"USD\"}",
+        "name": "convert_currency"
+      }
+    ],
+    "valid": true
+  },
+  {
+    "correctArgs": true,
+    "correctTool": true,
+    "finished": true,
+    "id": "weather-and-time-berlin",
+    "mode": "required (constrained)",
+    "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Berlin\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Europe/Paris\"}}\n</tool_call>",
+    "tokens": 42,
+    "toolCalls": [
+      {
+        "arguments": "{\"location\":\"Berlin\"}",
+        "name": "get_weather"
+      },
+      {
+        "arguments": "{\"timezone\":\"Europe/Paris\"}",
+        "name": "get_time"
+      }
+    ],
+    "valid": true
+  }
+]

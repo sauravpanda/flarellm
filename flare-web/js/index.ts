@@ -81,13 +81,42 @@ export interface GenerateOptions {
 }
 /** JSON Schema object (see `GenerateOptions.jsonSchema` for the subset). */
 export type JsonSchema = { [keyword: string]: unknown };
-export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
+/** A function tool, OpenAI-shaped. `parameters` is a JSON Schema object in
+ * the `jsonSchema` subset (`type: 'object'`); unsupported keywords reject
+ * with reason `INVALID_TOOLS`. A bare `{ name, description, parameters }`
+ * is accepted too. */
+export type ToolDefinition =
+  | { type: 'function'; function: { name: string; description?: string; parameters?: JsonSchema } }
+  | { name: string; description?: string; parameters?: JsonSchema };
+/** `auto` (default): the model may answer or call tools. `none`: tools are
+ * left out of the prompt. `required`: at least one call. `{ name }`: a call
+ * of that tool. */
+export type ToolChoice = 'auto' | 'none' | 'required' | { name: string } | { type: 'function'; function: { name: string } };
+/** A tool call. `arguments` matches the tool's `parameters` schema. */
+export interface ToolCall { id: string; name: string; arguments: Record<string, unknown> }
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Use `''` for an assistant turn that only holds tool calls. */
+  content: string;
+  /** Assistant tool calls (a result's `toolCalls`, or OpenAI `tool_calls`). */
+  toolCalls?: ToolCall[];
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string | Record<string, unknown> } }[];
+  /** For `role: 'tool'`: the call this result answers. */
+  toolCallId?: string;
+  tool_call_id?: string;
+}
 export interface ChatOptions extends Omit<GenerateOptions, 'prompt'> {
   messages?: ChatMessage[];
   message?: string;
   /** Kept for source compatibility; onToken controls streaming delivery. */
   stream?: boolean;
   system?: string;
+  /** Tools the model may call; see TOOLS.md. Tool names and arguments are
+   * constrained to these definitions. Not combinable with `jsonSchema`. */
+  tools?: ToolDefinition[];
+  toolChoice?: ToolChoice;
+  /** Allow several calls in one reply (Hermes-style templates; default true). */
+  parallelToolCalls?: boolean;
 }
 /** Wall-clock timings of one generation. */
 export interface GenerationTimings {
@@ -109,8 +138,9 @@ export interface GenerationTimings {
 export interface GenerationResult {
   text: string;
   tokenIds: number[];
-  /** `eos` (finished, including a closed JSON value), `length` (token
-   * budget exhausted), `stop_sequence`, or `error`. */
+  /** `eos` (finished, including a closed JSON value), `tool_calls` (the
+   * reply ended with tool calls), `length` (token budget exhausted),
+   * `stop_sequence`, or `error`. */
   stopReason: string;
   timings: GenerationTimings;
   /** With `jsonSchema`: whether `text` is one complete value that satisfies
@@ -118,6 +148,10 @@ export interface GenerationResult {
   jsonComplete?: boolean;
   /** With `jsonSchema` and `jsonComplete`: the parsed value. */
   json?: unknown;
+  /** With `tools`: complete calls, in order (empty when the model answered
+   * in text). `stopReason` is then `tool_calls`, and `text` holds only the
+   * content outside the calls. */
+  toolCalls?: ToolCall[];
 }
 export interface LoadResult {
   /** Context window the KV cache was allocated for (prompt + output tokens). */
@@ -128,7 +162,7 @@ export interface LoadResult {
 }
 /** A raw string (counted without BOS or chat template), or a request counted
  * exactly as `generate`/`chat` would feed it to the model (template and BOS included). */
-export type CountInput = string | { prompt: string } | Pick<ChatOptions, 'message' | 'messages' | 'system'>;
+export type CountInput = string | { prompt: string } | Pick<ChatOptions, 'message' | 'messages' | 'system' | 'tools' | 'toolChoice'>;
 /** Experimental text-only Qwen3 CPU decision; 2..8 unique trimmed choices. */
 export interface DecisionOptions<C extends string = string> {
   state: string;

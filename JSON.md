@@ -151,6 +151,9 @@ Greedy decoding usually checks only a few candidates, so the overhead is below
 1% of a decode step. The same example prints constrained extraction and
 classification outputs from Qwen3-0.6B.
 
+Tool calling ([TOOLS.md](TOOLS.md)) uses the same matcher for each tool's
+arguments, inside a grammar for the call envelope.
+
 The browser text assistant uses this API for **Extract action items**; see its
 [evaluation](examples/text-assistant/README.md#results).
 

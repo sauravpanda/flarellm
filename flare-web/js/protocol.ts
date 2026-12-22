@@ -2,9 +2,9 @@ import type { ChatOptions, FlareConfig, GenerateOptions, DecisionOptions, Progre
 import type { InspectOptions, ProgressSource } from './models.js';
 
 export type GenerateArgs = Omit<GenerateOptions, 'signal' | 'onToken' | 'prompt'> &
-  Partial<Pick<GenerateOptions, 'prompt'>> & Pick<ChatOptions, 'message' | 'messages' | 'system'>;
+  Partial<Pick<GenerateOptions, 'prompt'>> & Pick<ChatOptions, 'message' | 'messages' | 'system' | 'tools' | 'toolChoice' | 'parallelToolCalls'>;
 /** Text to count, or a prompt/chat request rendered exactly as `generate`/`chat` would. */
-export type CountArgs = { text?: string } & Pick<GenerateArgs, 'prompt' | 'message' | 'messages' | 'system'>;
+export type CountArgs = { text?: string } & Pick<GenerateArgs, 'prompt' | 'message' | 'messages' | 'system' | 'tools' | 'toolChoice' | 'parallelToolCalls'>;
 type AssetArgs = Pick<FlareConfig, 'cache' | 'offline'>;
 export type WorkerRequest = { id: number } & (
   | { type: 'init'; args: Pick<FlareConfig, 'wasmUrl'> & AssetArgs }

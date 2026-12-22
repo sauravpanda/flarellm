@@ -265,3 +265,26 @@ test('jsonSchema is sent to the worker and json results are returned', async () 
   await assert.rejects(bad, { code: 'GENERATE', reason: 'INVALID_SCHEMA' });
   FakeWorker.hold = ''; f.dispose();
 });
+test('tools, toolChoice and tool messages are sent to the worker and toolCalls returned', async () => {
+  const f = await Flare.init({ modelUrl: '/model.gguf' });
+  FakeWorker.hold = 'generate';
+  const tools = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }];
+  const messages = [{ role: 'user', content: 'Weather in Oslo?' }];
+  const promise = f.chat({ messages, tools, toolChoice: { name: 'get_weather' }, parallelToolCalls: false, maxTokens: 64 });
+  await tick();
+  const w = workers[0], sent = w.messages.at(-1);
+  assert.deepEqual(sent.args, { messages, tools, toolChoice: { name: 'get_weather' }, parallelToolCalls: false, maxTokens: 64 });
+  const toolCalls = [{ id: 'call_1', name: 'get_weather', arguments: { city: 'Oslo' } }];
+  w.emit(sent.id, { type: 'result', value: { text: '', tokenIds: [1], stopReason: 'tool_calls', toolCalls, timings } });
+  const result = await promise;
+  assert.equal(result.stopReason, 'tool_calls');
+  assert.deepEqual(result.toolCalls, toolCalls);
+  // An invalid tool keeps the worker (recoverable) and rejects with a reason.
+  FakeWorker.hold = 'generate';
+  const bad = f.chat({ message: 'x', tools: [{ name: 'bad name' }] });
+  await tick();
+  workers[0].emit(workers[0].messages.at(-1).id, { type: 'error', code: 'GENERATE', message: 'invalid tool', reason: 'INVALID_TOOLS', recoverable: true });
+  await assert.rejects(bad, { code: 'GENERATE', reason: 'INVALID_TOOLS' });
+  assert.equal(workers[0].terminated, undefined);
+  FakeWorker.hold = ''; f.dispose();
+});

@@ -4,7 +4,7 @@ import { FlareError } from './errors.js';
 import { ModelManager, OpfsModelStore, assertLoadable, inspectGguf, opfsAvailable } from './models.js';
 import type { ProgressSource } from './models.js';
 import { sha256Hex } from './sha256.js';
-import type { ProgressAsset } from './index.js';
+import type { ChatMessage, ProgressAsset } from './index.js';
 import type { CountArgs, GenerateArgs, WorkerRequest, WorkerResponse } from './protocol.js';
 
 let engine: FlareEngine | undefined;
@@ -83,7 +83,43 @@ async function loadAsset(id: number, url: string, asset: ProgressAsset, options:
   return bytes;
 }
 
+/** Whether a request goes through the tool-calling template path. */
+const usesTools = (args: CountArgs | GenerateArgs) => args.tools !== undefined || args.toolChoice !== undefined ||
+  (args.messages ?? []).some(m => m?.role === 'tool' || m?.toolCalls !== undefined || m?.tool_calls !== undefined);
+/** The JSON request for `apply_tool_chat`/`set_tools`, with SDK message
+ * fields (`toolCalls`, `toolCallId`) mapped to OpenAI's. */
+const toolRequest = (args: CountArgs | GenerateArgs) => {
+  if (args.tools !== undefined && !Array.isArray(args.tools)) throw new FlareError('INVALID_TOOLS', 'tools must be an array');
+  const messages: ChatMessage[] | undefined = args.messages ?? (args.message !== undefined
+    ? [...(args.system ? [{ role: 'system' as const, content: args.system }] : []), { role: 'user' as const, content: args.message }] : undefined);
+  if (!Array.isArray(messages)) throw new FlareError('INVALID_OPTIONS', 'Tool calling needs message or messages');
+  const normalized = messages.map(m => {
+    if (!m || typeof m !== 'object') throw new FlareError('INVALID_TOOLS', 'Each message must be an object');
+    const { toolCalls, toolCallId, ...rest } = m;
+    return { ...rest, ...(toolCalls !== undefined && rest.tool_calls === undefined ? { tool_calls: toolCalls } : {}),
+      ...(toolCallId !== undefined && rest.tool_call_id === undefined ? { tool_call_id: toolCallId } : {}) };
+  });
+  let json: string | undefined;
+  try { json = JSON.stringify({ messages: normalized, tools: args.tools, toolChoice: args.toolChoice, parallelToolCalls: args.parallelToolCalls }); }
+  catch { /* reported below */ }
+  if (typeof json !== 'string') throw new FlareError('INVALID_TOOLS', 'tools and messages must be JSON-serializable');
+  return json;
+};
+/** Run a binding that validates tools, reporting failures as `INVALID_TOOLS`. */
+const toolCall = <T>(run: () => T): T => {
+  try { return run(); } catch (error) {
+    if (error instanceof FlareError) throw error;
+    throw new FlareError('INVALID_TOOLS', typeof (error as Error)?.message === 'string' ? (error as Error).message : String(error));
+  }
+};
 const renderPrompt = (e: FlareEngine, args: CountArgs | GenerateArgs) => {
+  if (usesTools(args)) {
+    if (args.prompt !== undefined && args.messages === undefined && args.message === undefined) {
+      throw new FlareError('INVALID_OPTIONS', 'tools need message or messages, not prompt');
+    }
+    const request = toolRequest(args);
+    return toolCall(() => e.apply_tool_chat(request));
+  }
   const prompt = args.messages !== undefined ? e.apply_chat_messages(JSON.stringify(args.messages))
     : args.message !== undefined ? e.apply_chat_template(args.message, args.system ?? '') : args.prompt;
   if (typeof prompt !== 'string') throw new FlareError('INVALID_OPTIONS', 'Provide prompt, message, or messages');
@@ -242,10 +278,16 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         if (tokens.length + maxTokens > engine.max_seq_len) {
           throw new FlareError('CONTEXT_OVERFLOW', `Prompt (${tokens.length} tokens) and maxTokens (${maxTokens}) exceed context ${engine.max_seq_len}`);
         }
+        const toolMode = usesTools(args);
+        if (toolMode && args.jsonSchema !== undefined) throw new FlareError('INVALID_OPTIONS', 'jsonSchema cannot be combined with tools');
         engine.reset();
         engine.set_rng_seed(args.seed ?? 0x12345678);
-        const constrained = args.jsonSchema !== undefined;
-        if (constrained) {
+        if (toolMode) {
+          const request = toolRequest(args);
+          toolCall(() => tokenizer ? engine!.set_tools_with_tokenizer(tokenizer, request) : engine!.set_tools(request));
+        }
+        const constrained = args.jsonSchema !== undefined || toolMode;
+        if (args.jsonSchema !== undefined) {
           let schema: string | undefined;
           try { schema = JSON.stringify(args.jsonSchema); } catch { /* reported below */ }
           if (typeof schema !== 'string' || !args.jsonSchema || typeof args.jsonSchema !== 'object' || Array.isArray(args.jsonSchema)) {
@@ -298,7 +340,20 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           // The first token comes from the prefill logits; later ones cost a decode step each.
           decodeMs, decodeTokens: tokenIds.length, decodeTokensPerSecond: rate(tokenIds.length - 1, decodeMs),
           totalMs: now() - started } };
-        if (constrained) {
+        if (toolMode) {
+          // Parsed from the constrained bytes: content outside calls, and
+          // only calls that closed before the token budget ran out.
+          const reply = engine.tool_reply();
+          engine.clear_json_schema();
+          if (reply === undefined) value = { ...value as object, toolCalls: [] };
+          else {
+            const parsed = JSON.parse(reply) as { content: string; done: boolean; toolCalls: { id: string; name: string; arguments: string }[] };
+            const toolCalls = parsed.toolCalls.map(c => ({ id: c.id, name: c.name, arguments: JSON.parse(c.arguments) }));
+            const base = value as { stopReason: string };
+            value = { ...base, text: parsed.content, toolCalls,
+              stopReason: !parsed.done ? 'length' : toolCalls.length ? 'tool_calls' : base.stopReason };
+          }
+        } else if (constrained) {
           // Only a closed value that satisfied the schema is parsed; budget
           // exhaustion leaves jsonComplete false and json undefined.
           const jsonComplete = engine.json_complete;
@@ -325,7 +380,7 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
       const reason = error instanceof FlareError ? error.code : undefined;
       const code = type === 'inspect' && reason ? reason : type.toUpperCase();
       // Validation errors are raised before the engine runs, so it is intact.
-      const recoverable = reason === 'INVALID_OPTIONS' || reason === 'CONTEXT_OVERFLOW' || reason === 'INVALID_SCHEMA' || reason === 'UNSATISFIABLE' || type === 'count';
+      const recoverable = reason === 'INVALID_OPTIONS' || reason === 'CONTEXT_OVERFLOW' || reason === 'INVALID_SCHEMA' || reason === 'INVALID_TOOLS' || reason === 'UNSATISFIABLE' || type === 'count';
       post({ id, type: 'error', code, message: error instanceof Error ? error.message : String(error), reason, recoverable });
     }
   } finally { busy = false; active = undefined; }
