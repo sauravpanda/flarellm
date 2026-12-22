@@ -1,0 +1,33 @@
+{
+  "description": "Small tool-use eval: 16 requests that need one of five tools and 4 that need none. Expected argument matchers: a plain value must equal the generated value (strings compared case-insensitively, ignoring spaces); {\"contains\": s} must be a case-insensitive substring. An empty args object checks the tool only.",
+  "system": "You are a helpful assistant. Use a tool when it helps answer the user.",
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"location": {"type": "string", "minLength": 1, "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["location"]}}},
+    {"type": "function", "function": {"name": "calculator", "description": "Evaluate an arithmetic expression.", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "minLength": 1, "description": "Expression using + - * / ( ) and **"}}, "required": ["expression"]}}},
+    {"type": "function", "function": {"name": "web_search", "description": "Search the web.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "get_time", "description": "Get the current local time in an IANA time zone.", "parameters": {"type": "object", "properties": {"timezone": {"type": "string", "minLength": 1, "description": "IANA zone, e.g. Europe/Paris"}}, "required": ["timezone"]}}},
+    {"type": "function", "function": {"name": "convert_currency", "description": "Convert an amount between currencies.", "parameters": {"type": "object", "properties": {"amount": {"type": "number"}, "from": {"type": "string", "description": "ISO 4217 code"}, "to": {"type": "string", "description": "ISO 4217 code"}}, "required": ["amount", "from", "to"]}}}
+  ],
+  "cases": [
+    {"id": "weather-paris", "user": "What's the weather like in Paris right now?", "tool": ["get_weather"], "args": {"location": "Paris"}},
+    {"id": "weather-tokyo-f", "user": "Is it raining in Tokyo? Give me the temperature in fahrenheit.", "tool": ["get_weather"], "args": {"location": "Tokyo", "unit": "fahrenheit"}},
+    {"id": "weather-oslo-c", "user": "How cold is it in Oslo today, in celsius?", "tool": ["get_weather"], "args": {"location": "Oslo", "unit": "celsius"}},
+    {"id": "calc-product", "user": "What is 1234 * 5678?", "tool": ["calculator"], "args": {"expression": "1234*5678"}},
+    {"id": "calc-parens", "user": "Compute (17 + 25) / 6.", "tool": ["calculator"], "args": {"expression": "(17+25)/6"}},
+    {"id": "calc-power", "user": "What's 2 to the power of 10, plus 1?", "tool": ["calculator"], "args": {}},
+    {"id": "search-rust", "user": "Search the web for the latest Rust release notes.", "tool": ["web_search"], "args": {"query": {"contains": "rust"}}},
+    {"id": "search-webgpu-3", "user": "Find 3 articles about WebGPU browser support.", "tool": ["web_search"], "args": {"query": {"contains": "webgpu"}, "max_results": 3}},
+    {"id": "search-worldcup", "user": "Look up who won the 2022 FIFA World Cup.", "tool": ["web_search"], "args": {"query": {"contains": "world cup"}}},
+    {"id": "time-ny", "user": "What time is it in New York?", "tool": ["get_time"], "args": {"timezone": {"contains": "york"}}},
+    {"id": "time-tokyo", "user": "Tell me the current time in Tokyo.", "tool": ["get_time"], "args": {"timezone": {"contains": "tokyo"}}},
+    {"id": "time-london", "user": "What's the local time in London?", "tool": ["get_time"], "args": {"timezone": {"contains": "london"}}},
+    {"id": "fx-usd-eur", "user": "Convert 100 US dollars to euros.", "tool": ["convert_currency"], "args": {"amount": 100, "from": "USD", "to": "EUR"}},
+    {"id": "fx-gbp-jpy", "user": "How many Japanese yen is 50 British pounds?", "tool": ["convert_currency"], "args": {"amount": 50, "from": "GBP", "to": "JPY"}},
+    {"id": "fx-jpy-usd", "user": "Convert 2500 JPY to USD.", "tool": ["convert_currency"], "args": {"amount": 2500, "from": "JPY", "to": "USD"}},
+    {"id": "weather-and-time-berlin", "user": "I need the weather in Berlin and also the time there.", "tool": ["get_weather", "get_time"], "args": {}},
+    {"id": "none-greeting", "user": "Hi! How are you today?", "tool": []},
+    {"id": "none-haiku", "user": "Write a haiku about the ocean.", "tool": []},
+    {"id": "none-capital", "user": "What is the capital of France?", "tool": []},
+    {"id": "none-thanks", "user": "Thanks, that's all I needed.", "tool": []}
+  ]
+}

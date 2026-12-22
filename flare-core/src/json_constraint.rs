@@ -33,6 +33,10 @@
 //! the BMP are written as raw UTF-8). Numbers are limited to
 //! [`MAX_NUMBER_DIGITS`] digits per part and two exponent digits.
 //!
+//! [`JsonConstraint::for_tools`] applies the same matcher to tool-call
+//! arguments inside a [`ToolGrammar`] for the call envelope (see
+//! [`crate::tools`]).
+//!
 //! Schema conformance does not make the content factually correct.
 
 use std::sync::Arc;
@@ -1143,16 +1147,497 @@ impl TokenBytes {
 }
 
 // ---------------------------------------------------------------------------
+// Tool-call grammar
+// ---------------------------------------------------------------------------
+
+/// Wire format of a tool call in model output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallStyle {
+    /// Hermes / Qwen: `<tool_call>\n{"name": "f", "arguments": {...}}\n</tool_call>`,
+    /// optionally several, separated by `\n`.
+    Hermes,
+    /// Llama 3.x JSON tool calls: the whole reply is
+    /// `{"name": "f", "parameters": {...}}`.
+    LlamaJson,
+}
+
+impl ToolCallStyle {
+    /// The text that starts a tool call.
+    pub fn opener(self) -> &'static str {
+        match self {
+            ToolCallStyle::Hermes => "<tool_call>",
+            ToolCallStyle::LlamaJson => "{",
+        }
+    }
+
+    fn lit(self, lit: Lit) -> &'static [u8] {
+        match (self, lit) {
+            (ToolCallStyle::Hermes, Lit::Head) => b"<tool_call>\n{\"name\": ",
+            (ToolCallStyle::Hermes, Lit::Next) => b"\n<tool_call>\n{\"name\": ",
+            (ToolCallStyle::Hermes, Lit::ArgsKey) => b", \"arguments\": ",
+            (ToolCallStyle::Hermes, Lit::Tail) => b"}\n</tool_call>",
+            (ToolCallStyle::LlamaJson, Lit::Head | Lit::Next) => b"{\"name\": ",
+            (ToolCallStyle::LlamaJson, Lit::ArgsKey) => b", \"parameters\": ",
+            (ToolCallStyle::LlamaJson, Lit::Tail) => b"}",
+        }
+    }
+}
+
+/// When the model may or must call a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallMode {
+    /// Free text, or a tool call once the model writes the style's opener.
+    Auto,
+    /// The output is one or more tool calls (any declared tool).
+    Required,
+    /// The output is a call of the tool with this index.
+    Named(usize),
+}
+
+/// Maximum number of tools in one request.
+pub const MAX_TOOLS: usize = 64;
+
+/// A compiled tool-call grammar: the tool names and the JSON schema of each
+/// tool's arguments.
+#[derive(Debug, Clone)]
+pub struct ToolGrammar {
+    schema: Arc<JsonSchema>,
+    roots: Vec<u32>,
+    /// Canonical JSON encoding of every tool name, including the quotes.
+    names: Vec<Vec<u8>>,
+    style: ToolCallStyle,
+    mode: ToolCallMode,
+    parallel: bool,
+}
+
+impl ToolGrammar {
+    /// Compile `tools` (name, argument schema) for `style`. Each argument
+    /// schema must describe an object and stay inside the supported subset.
+    /// `parallel` allows several Hermes calls in one reply (Llama JSON calls
+    /// are always single).
+    pub fn new(
+        tools: &[(String, Value)],
+        style: ToolCallStyle,
+        mode: ToolCallMode,
+        parallel: bool,
+    ) -> Result<Self, ConstraintError> {
+        if tools.is_empty() {
+            return Err(ConstraintError::InvalidSchema("no tools".into()));
+        }
+        if tools.len() > MAX_TOOLS {
+            return Err(ConstraintError::Unsupported(format!(
+                "more than {MAX_TOOLS} tools"
+            )));
+        }
+        if let ToolCallMode::Named(index) = mode {
+            if index >= tools.len() {
+                return Err(ConstraintError::InvalidSchema(format!(
+                    "tool index {index} out of range"
+                )));
+            }
+        }
+        let mut schema = JsonSchema { nodes: Vec::new() };
+        let mut roots = Vec::with_capacity(tools.len());
+        let mut names: Vec<Vec<u8>> = Vec::with_capacity(tools.len());
+        for (name, params) in tools {
+            let encoded = serde_json::to_vec(&Value::String(name.clone()))
+                .map_err(|e| ConstraintError::InvalidSchema(e.to_string()))?;
+            if names.contains(&encoded) {
+                return Err(ConstraintError::InvalidSchema(format!(
+                    "duplicate tool name {name:?}"
+                )));
+            }
+            names.push(encoded);
+            let path = format!("#/tools/{name}/parameters");
+            let root = schema.compile(params, 0, &path)?;
+            let node = schema.node(root);
+            if node.literals.is_some() || node.types != T_OBJECT {
+                return Err(ConstraintError::Unsupported(format!(
+                    "{path} must be {{\"type\": \"object\"}}"
+                )));
+            }
+            roots.push(root);
+        }
+        Ok(ToolGrammar {
+            schema: Arc::new(schema),
+            roots,
+            names,
+            style,
+            mode,
+            parallel: parallel && style == ToolCallStyle::Hermes,
+        })
+    }
+
+    /// The wire format this grammar constrains.
+    pub fn style(&self) -> ToolCallStyle {
+        self.style
+    }
+
+    /// When a call is allowed or required.
+    pub fn mode(&self) -> ToolCallMode {
+        self.mode
+    }
+
+    fn start(&self) -> ToolState {
+        match (self.mode, self.style) {
+            (ToolCallMode::Auto, ToolCallStyle::Hermes) => ToolState::Free { kmp: 0 },
+            (ToolCallMode::Auto, ToolCallStyle::LlamaJson) => ToolState::Lead { ws: 0 },
+            _ => ToolState::Lit {
+                lit: Lit::Head,
+                pos: 0,
+                tool: 0,
+            },
+        }
+    }
+
+    fn name_mask(&self) -> u64 {
+        match self.mode {
+            ToolCallMode::Named(index) => 1 << index,
+            _ => {
+                if self.names.len() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << self.names.len()) - 1
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lit {
+    /// Opener and the start of the call object.
+    Head,
+    /// Separator and opener of a further parallel call.
+    Next,
+    /// Between the name and the arguments.
+    ArgsKey,
+    /// After the arguments.
+    Tail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolState {
+    /// Hermes `auto`: free text; `kmp` bytes of the opener are matched.
+    Free { kmp: u16 },
+    /// Llama `auto`: only whitespace so far.
+    Lead { ws: u16 },
+    /// Llama `auto`: a plain answer; no call can follow.
+    Text,
+    /// A fixed byte string.
+    Lit { lit: Lit, pos: u16, tool: u8 },
+    /// The quoted tool name.
+    Name { alive: u64, pos: u16 },
+    /// The arguments object of `tool` (matched by `ToolMachine::args`).
+    Args { tool: u8 },
+    /// Only end-of-sequence may follow.
+    End,
+}
+
+/// Byte matcher for the tool-call grammar.
+#[derive(Debug)]
+struct ToolMachine {
+    state: ToolState,
+    /// Arguments matcher, meaningful in [`ToolState::Args`].
+    args: Matcher,
+}
+
+impl Clone for ToolMachine {
+    fn clone(&self) -> Self {
+        ToolMachine {
+            state: self.state,
+            args: self.args.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.state = source.state;
+        self.args.clone_from(&source.args);
+    }
+}
+
+/// Next KMP state after matching `b` with `k` bytes of `pat` matched.
+fn kmp_step(pat: &[u8], mut k: usize, b: u8) -> usize {
+    loop {
+        if pat.get(k) == Some(&b) {
+            return k + 1;
+        }
+        if k == 0 {
+            return 0;
+        }
+        // Longest proper border of pat[..k] (patterns here are tiny).
+        k = (1..k)
+            .rev()
+            .find(|&n| pat[..n] == pat[k - n..k])
+            .unwrap_or(0);
+    }
+}
+
+impl ToolMachine {
+    fn new(g: &ToolGrammar) -> Self {
+        ToolMachine {
+            state: g.start(),
+            args: Matcher::new(),
+        }
+    }
+
+    fn enter_lit_done(&mut self, g: &ToolGrammar, lit: Lit, tool: u8) {
+        self.state = match lit {
+            Lit::Head | Lit::Next => ToolState::Name {
+                alive: g.name_mask(),
+                pos: 0,
+            },
+            Lit::ArgsKey => {
+                self.args.stack.clear();
+                self.args.stack.push(Frame::Value {
+                    node: g.roots[tool as usize],
+                });
+                self.args.ws_run = 0;
+                ToolState::Args { tool }
+            }
+            Lit::Tail => {
+                if g.parallel {
+                    ToolState::Lit {
+                        lit: Lit::Next,
+                        pos: 0,
+                        tool: 0,
+                    }
+                } else {
+                    ToolState::End
+                }
+            }
+        };
+    }
+
+    fn feed(&mut self, g: &ToolGrammar, b: u8) -> bool {
+        match self.state {
+            ToolState::Free { kmp } => {
+                let opener = g.style.lit(Lit::Head);
+                let open_len = g.style.opener().len();
+                let k = kmp_step(&opener[..open_len], kmp as usize, b);
+                if k == open_len {
+                    self.state = ToolState::Lit {
+                        lit: Lit::Head,
+                        pos: k as u16,
+                        tool: 0,
+                    };
+                } else {
+                    self.state = ToolState::Free { kmp: k as u16 };
+                }
+                true
+            }
+            ToolState::Lead { ws } => {
+                if is_ws(b) {
+                    if ws >= MAX_WHITESPACE_RUN {
+                        return false;
+                    }
+                    self.state = ToolState::Lead { ws: ws + 1 };
+                } else if b == b'{' {
+                    self.state = ToolState::Lit {
+                        lit: Lit::Head,
+                        pos: 1,
+                        tool: 0,
+                    };
+                } else {
+                    self.state = ToolState::Text;
+                }
+                true
+            }
+            ToolState::Text => true,
+            ToolState::Lit { lit, pos, tool } => {
+                let bytes = g.style.lit(lit);
+                if bytes.get(pos as usize) != Some(&b) {
+                    return false;
+                }
+                if pos as usize + 1 == bytes.len() {
+                    self.enter_lit_done(g, lit, tool);
+                } else {
+                    self.state = ToolState::Lit {
+                        lit,
+                        pos: pos + 1,
+                        tool,
+                    };
+                }
+                true
+            }
+            ToolState::Name { alive, pos } => {
+                let mut next = 0u64;
+                let mut complete = None;
+                for (i, name) in g.names.iter().enumerate() {
+                    if alive & (1 << i) != 0 && name.get(pos as usize) == Some(&b) {
+                        next |= 1 << i;
+                        if name.len() == pos as usize + 1 {
+                            complete = Some(i);
+                        }
+                    }
+                }
+                if next == 0 {
+                    return false;
+                }
+                // Quoted names cannot be prefixes of each other, so a
+                // completed name is the only one left.
+                match complete {
+                    Some(i) => {
+                        self.state = ToolState::Lit {
+                            lit: Lit::ArgsKey,
+                            pos: 0,
+                            tool: i as u8,
+                        }
+                    }
+                    None => {
+                        self.state = ToolState::Name {
+                            alive: next,
+                            pos: pos + 1,
+                        }
+                    }
+                }
+                true
+            }
+            ToolState::Args { tool } => {
+                if !self.args.feed(&g.schema, b) {
+                    return false;
+                }
+                if self.args.done() {
+                    self.state = ToolState::Lit {
+                        lit: Lit::Tail,
+                        pos: 0,
+                        tool,
+                    };
+                }
+                true
+            }
+            ToolState::End => false,
+        }
+    }
+
+    fn can_end(&self) -> bool {
+        matches!(
+            self.state,
+            ToolState::Free { .. }
+                | ToolState::Lead { .. }
+                | ToolState::Text
+                | ToolState::End
+                | ToolState::Lit {
+                    lit: Lit::Next,
+                    pos: 0,
+                    ..
+                }
+        )
+    }
+
+    fn in_call(&self) -> bool {
+        !matches!(
+            self.state,
+            ToolState::Free { .. } | ToolState::Lead { .. } | ToolState::Text
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Constraint
 // ---------------------------------------------------------------------------
 
-/// Per-request constrained decoding state.
+#[derive(Debug)]
+enum Machine {
+    Json(Matcher),
+    Tools(ToolMachine),
+}
+
+impl Clone for Machine {
+    fn clone(&self) -> Self {
+        match self {
+            Machine::Json(m) => Machine::Json(m.clone()),
+            Machine::Tools(m) => Machine::Tools(m.clone()),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        match (self, source) {
+            (Machine::Json(a), Machine::Json(b)) => a.clone_from(b),
+            (Machine::Tools(a), Machine::Tools(b)) => a.clone_from(b),
+            (this, source) => *this = source.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Grammar {
+    Json(Arc<JsonSchema>),
+    Tools(Arc<ToolGrammar>),
+}
+
+impl Grammar {
+    fn start(&self) -> Machine {
+        match self {
+            Grammar::Json(_) => Machine::Json(Matcher::new()),
+            Grammar::Tools(g) => Machine::Tools(ToolMachine::new(g)),
+        }
+    }
+}
+
+impl Machine {
+    fn feed(&mut self, grammar: &Grammar, b: u8) -> bool {
+        match (self, grammar) {
+            (Machine::Json(m), Grammar::Json(s)) => m.feed(s, b),
+            (Machine::Tools(m), Grammar::Tools(g)) => m.feed(g, b),
+            _ => false,
+        }
+    }
+
+    fn can_end(&self, grammar: &Grammar) -> bool {
+        match (self, grammar) {
+            (Machine::Json(m), Grammar::Json(s)) => m.can_end(s),
+            (Machine::Tools(m), Grammar::Tools(_)) => m.can_end(),
+            _ => false,
+        }
+    }
+
+    fn done(&self) -> bool {
+        match self {
+            Machine::Json(m) => m.done(),
+            Machine::Tools(m) => m.state == ToolState::End,
+        }
+    }
+
+    /// See [`Matcher::plain_string_room`]; only inside a JSON string.
+    fn plain_string_room(&self, grammar: &Grammar) -> Option<u32> {
+        match (self, grammar) {
+            (Machine::Json(m), Grammar::Json(s)) => m.plain_string_room(s),
+            (
+                Machine::Tools(ToolMachine {
+                    state: ToolState::Args { .. },
+                    args,
+                }),
+                Grammar::Tools(g),
+            ) => args.plain_string_room(&g.schema),
+            _ => None,
+        }
+    }
+
+    /// Whether any byte sequence is accepted from here (free text).
+    fn accepts_anything(&self) -> bool {
+        matches!(
+            self,
+            Machine::Tools(ToolMachine {
+                state: ToolState::Text,
+                ..
+            })
+        )
+    }
+}
+
+/// Per-request constrained decoding state: one JSON value matching a schema
+/// ([`JsonConstraint::new`]), or replies made of tool calls whose arguments
+/// match each tool's schema ([`JsonConstraint::for_tools`]).
 #[derive(Debug, Clone)]
 pub struct JsonConstraint {
-    schema: Arc<JsonSchema>,
+    grammar: Grammar,
     vocab: Arc<TokenBytes>,
+    /// Bytes for token ids the vocabulary marks special (e.g. Qwen's
+    /// `<tool_call>`), used only by tool grammars.
+    extras: Vec<(u32, Box<[u8]>)>,
     eos: Vec<u32>,
-    matcher: Matcher,
+    matcher: Machine,
     finished: bool,
     output: Vec<u8>,
 }
@@ -1169,16 +1654,45 @@ impl JsonConstraint {
         vocab: Arc<TokenBytes>,
         eos: Vec<u32>,
     ) -> Result<Self, ConstraintError> {
+        Self::build(Grammar::Json(schema), vocab, Vec::new(), eos)
+    }
+
+    /// Constrain a reply to the tool-call grammar. `extras` gives the bytes
+    /// of special tokens that may spell the call markers (for example
+    /// `(151657, b"<tool_call>")` for Qwen3); other special tokens stay
+    /// excluded. With [`ToolCallMode::Auto`], free text is allowed until the
+    /// style's opener appears, and the call body is constrained from there.
+    pub fn for_tools(
+        grammar: Arc<ToolGrammar>,
+        vocab: Arc<TokenBytes>,
+        extras: Vec<(u32, Vec<u8>)>,
+        eos: Vec<u32>,
+    ) -> Result<Self, ConstraintError> {
+        let extras = extras
+            .into_iter()
+            .filter(|(id, bytes)| !bytes.is_empty() && !eos.contains(id))
+            .map(|(id, bytes)| (id, bytes.into_boxed_slice()))
+            .collect();
+        Self::build(Grammar::Tools(grammar), vocab, extras, eos)
+    }
+
+    fn build(
+        grammar: Grammar,
+        vocab: Arc<TokenBytes>,
+        extras: Vec<(u32, Box<[u8]>)>,
+        eos: Vec<u32>,
+    ) -> Result<Self, ConstraintError> {
         if eos.is_empty() {
             return Err(ConstraintError::InvalidVocabulary(
                 "no end-of-sequence token".into(),
             ));
         }
         Ok(JsonConstraint {
-            schema,
+            matcher: grammar.start(),
+            grammar,
             vocab,
+            extras,
             eos,
-            matcher: Matcher::new(),
             finished: false,
             output: Vec::new(),
         })
@@ -1186,20 +1700,35 @@ impl JsonConstraint {
 
     /// Restart from an empty document.
     pub fn reset(&mut self) {
-        self.matcher = Matcher::new();
+        self.matcher = self.grammar.start();
         self.finished = false;
         self.output.clear();
     }
 
     /// Whether the bytes so far form a complete value that satisfies the
-    /// schema. Truncated output is never complete.
+    /// schema (for tool grammars: a reply that may end here). Truncated
+    /// output is never complete.
     pub fn is_complete(&self) -> bool {
-        self.matcher.can_end(&self.schema)
+        self.matcher.can_end(&self.grammar)
     }
 
     /// Whether the value is closed and only end-of-sequence may follow.
     pub fn must_end(&self) -> bool {
         self.finished || self.matcher.done()
+    }
+
+    /// For tool grammars: whether a tool call has started. Always false for
+    /// plain JSON constraints.
+    pub fn in_tool_call(&self) -> bool {
+        matches!(&self.matcher, Machine::Tools(m) if m.in_call())
+    }
+
+    /// The tool-call style, for tool grammars.
+    pub fn tool_style(&self) -> Option<ToolCallStyle> {
+        match &self.grammar {
+            Grammar::Tools(g) => Some(g.style),
+            Grammar::Json(_) => None,
+        }
     }
 
     /// Bytes accepted so far.
@@ -1216,6 +1745,22 @@ impl JsonConstraint {
         self.eos.contains(&id)
     }
 
+    fn extra(&self, id: u32) -> Option<&[u8]> {
+        self.extras
+            .iter()
+            .find(|(extra, _)| *extra == id)
+            .map(|(_, bytes)| &bytes[..])
+    }
+
+    fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        if !self.extras.is_empty() {
+            if let Some(bytes) = self.extra(id) {
+                return Some(bytes);
+            }
+        }
+        self.vocab.bytes(id)
+    }
+
     /// Whether `id` is a valid next token.
     pub fn allows(&self, id: u32) -> bool {
         if self.is_eos(id) {
@@ -1224,10 +1769,10 @@ impl JsonConstraint {
         if self.must_end() {
             return false;
         }
-        match self.vocab.bytes(id) {
+        match self.token_bytes(id) {
             Some(bytes) => {
                 let mut m = self.matcher.clone();
-                bytes.iter().all(|&b| m.feed(&self.schema, b))
+                bytes.iter().all(|&b| m.feed(&self.grammar, b))
             }
             None => false,
         }
@@ -1249,7 +1794,8 @@ impl JsonConstraint {
         if self.must_end() {
             return allowed;
         }
-        let room = self.matcher.plain_string_room(&self.schema);
+        let anything = self.matcher.accepts_anything();
+        let room = self.matcher.plain_string_room(&self.grammar);
         let mut probe = self.matcher.clone();
         for first in 0..=255u8 {
             let ids = &self.vocab.by_first[first as usize];
@@ -1257,12 +1803,19 @@ impl JsonConstraint {
                 continue;
             }
             probe.clone_from(&self.matcher);
-            if !probe.feed(&self.schema, first) {
+            if !probe.feed(&self.grammar, first) {
                 continue;
             }
             let after_first = probe.clone();
             for &id in ids {
                 if id as usize >= len || self.is_eos(id) {
+                    continue;
+                }
+                if !self.extras.is_empty() && self.extra(id).is_some() {
+                    continue;
+                }
+                if anything {
+                    allowed[id as usize] = true;
                     continue;
                 }
                 if let Some(room) = room {
@@ -1276,9 +1829,14 @@ impl JsonConstraint {
                     continue;
                 };
                 probe.clone_from(&after_first);
-                if bytes[1..].iter().all(|&b| probe.feed(&self.schema, b)) {
+                if bytes[1..].iter().all(|&b| probe.feed(&self.grammar, b)) {
                     allowed[id as usize] = true;
                 }
+            }
+        }
+        for (id, _) in &self.extras {
+            if (*id as usize) < len && self.allows(*id) {
+                allowed[*id as usize] = true;
             }
         }
         allowed
@@ -1356,15 +1914,15 @@ impl JsonConstraint {
             return Err(ConstraintError::InvalidToken(id));
         }
         let bytes = self
-            .vocab
-            .bytes(id)
+            .token_bytes(id)
             .ok_or(ConstraintError::InvalidToken(id))?;
         let mut next = self.matcher.clone();
-        if !bytes.iter().all(|&b| next.feed(&self.schema, b)) {
+        if !bytes.iter().all(|&b| next.feed(&self.grammar, b)) {
             return Err(ConstraintError::InvalidToken(id));
         }
+        let bytes = bytes.to_vec();
         self.matcher = next;
-        self.output.extend_from_slice(bytes);
+        self.output.extend_from_slice(&bytes);
         Ok(())
     }
 }

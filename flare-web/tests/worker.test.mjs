@@ -259,3 +259,66 @@ test('jsonSchema uses the original tokenizer and reports schema and constraint e
   assert.equal(w.messages.at(-1).recoverable, true);
   assert.deepEqual(seen, ['function', 'function']);
 });
+test('tools render through apply_tool_chat, install the tool constraint and return parsed calls', async () => {
+  const seen = [];
+  let reply = { content: 'Checking.', done: true, toolCalls: [{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Oslo"}' }] };
+  const w = worker({
+    apply_tool_chat: json => { seen.push(['render', JSON.parse(json)]); return 'PROMPT'; },
+    set_tools: json => seen.push(['gguf', JSON.parse(json).toolChoice]),
+    set_tools_with_tokenizer: (tokenizer, json) => seen.push(['tokenizer', JSON.parse(json).toolChoice]),
+    tool_reply: () => reply === undefined ? undefined : JSON.stringify(reply),
+    clear_json_schema: () => seen.push(['clear']), stream_stop_reason: 'eos',
+  });
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  const tools = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }];
+  const messages = [
+    { role: 'user', content: 'Weather?' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c0', name: 'get_weather', arguments: { city: 'Rome' } }] },
+    { role: 'tool', toolCallId: 'c0', content: 'sunny' },
+    { role: 'user', content: 'And Oslo?' },
+  ];
+  await w.send('generate', { messages, tools, toolChoice: 'required', maxTokens: 3 });
+  const { timings, ...value } = JSON.parse(JSON.stringify(w.messages.at(-1).value));
+  assert.equal(timings.decodeTokens, 3);
+  assert.deepEqual(value, { text: 'Checking.', tokenIds: [0, 1, 2], stopReason: 'tool_calls',
+    toolCalls: [{ id: 'call_1', name: 'get_weather', arguments: { city: 'Oslo' } }] });
+  // SDK message fields are mapped to OpenAI's before rendering.
+  const rendered = seen.find(s => s[0] === 'render')[1];
+  assert.deepEqual(rendered.messages[1].tool_calls, [{ id: 'c0', name: 'get_weather', arguments: { city: 'Rome' } }]);
+  assert.equal(rendered.messages[2].tool_call_id, 'c0');
+  assert.equal('toolCalls' in rendered.messages[1], false);
+  assert.deepEqual(seen.filter(s => s[0] !== 'render'), [['gguf', 'required'], ['clear']]);
+  assert.deepEqual(w.calls.filter(c => c[0] === 'encode').map(c => c[1]), ['PROMPT']);
+  // Budget exhaustion inside a call: no complete call, stop reason length.
+  reply = { content: '', done: false, toolCalls: [] };
+  await w.send('generate', { message: 'x', tools, maxTokens: 3 });
+  assert.equal(w.messages.at(-1).value.stopReason, 'length');
+  assert.equal(w.messages.at(-1).value.toolCalls.length, 0);
+  // toolChoice none: no constraint, plain text, empty toolCalls.
+  reply = undefined;
+  await w.send('generate', { message: 'x', tools, toolChoice: 'none', maxTokens: 3 });
+  assert.equal(w.messages.at(-1).value.text, 'abc');
+  assert.equal(w.messages.at(-1).value.stopReason, 'eos');
+  assert.equal(w.messages.at(-1).value.toolCalls.length, 0);
+});
+test('invalid tools are recoverable INVALID_TOOLS errors and cannot be combined with jsonSchema', async () => {
+  const w = worker({
+    apply_tool_chat: json => { if (json.includes('pattern')) throw new Error('tool "f": unsupported JSON schema feature: keyword "pattern"'); return 'P'; },
+    set_tools_with_tokenizer() {}, tool_reply: () => undefined, clear_json_schema() {},
+  });
+  await w.send('init'); await w.send('load', { modelUrl: '/model', tokenizerUrl: '/tok' });
+  await w.send('generate', { maxTokens: 3, message: 'x', tools: [{ name: 'f', parameters: { type: 'object', properties: { q: { type: 'string', pattern: 'a' } } } }] });
+  assert.equal(w.messages.at(-1).code, 'GENERATE');
+  assert.equal(w.messages.at(-1).reason, 'INVALID_TOOLS');
+  assert.match(w.messages.at(-1).message, /pattern/);
+  assert.equal(w.messages.at(-1).recoverable, true);
+  await w.send('generate', { maxTokens: 3, message: 'x', tools: 'nope' });
+  assert.equal(w.messages.at(-1).reason, 'INVALID_TOOLS');
+  await w.send('generate', { maxTokens: 3, message: 'x', tools: [{ name: 'f' }], jsonSchema: { type: 'string' } });
+  assert.equal(w.messages.at(-1).reason, 'INVALID_OPTIONS');
+  await w.send('generate', { maxTokens: 3, prompt: 'raw', tools: [{ name: 'f' }] });
+  assert.equal(w.messages.at(-1).reason, 'INVALID_OPTIONS');
+  // Counting a tool request renders it exactly as generation does.
+  await w.send('count', { message: 'x', tools: [{ name: 'f' }] });
+  assert.equal(w.messages.at(-1).type, 'result');
+});

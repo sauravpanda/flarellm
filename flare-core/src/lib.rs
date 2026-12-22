@@ -29,6 +29,7 @@ pub mod model;
 pub mod sampling;
 pub mod tensor;
 pub mod tokenizer;
+pub mod tools;
 pub mod weight_bytes;
 
 pub use config::ModelConfig;

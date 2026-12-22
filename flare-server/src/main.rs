@@ -19,10 +19,13 @@ use tower_http::cors::{Any, CorsLayer};
 
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
 use flare_core::generate::Generator;
-use flare_core::json_constraint::{JsonConstraint, JsonSchema, TokenBytes};
+use flare_core::json_constraint::{
+    JsonConstraint, JsonSchema, TokenBytes, ToolCallStyle, ToolGrammar,
+};
 use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
+use flare_core::tools::{self, OrderedJson, RenderOptions, ToolChoice};
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
@@ -303,13 +306,126 @@ fn requested_schema(req: &ChatCompletionRequest) -> Result<Option<Arc<JsonSchema
     }
 }
 
-/// Per-request constraint, sharing token bytes across requests.
-fn json_constraint(
+/// A rendered prompt and, for tool requests, the reply grammar.
+struct PromptPlan {
+    prompt: String,
+    /// Grammar for tool calls (`None` for plain chat or `tool_choice: "none"`).
+    tools: Option<Arc<ToolGrammar>>,
+    style: ToolCallStyle,
+}
+
+fn message_role_and_text(message: &OrderedJson) -> Result<(Role, String), String> {
+    let role = match message.get("role").and_then(OrderedJson::as_str) {
+        Some("system") | Some("developer") => Role::System,
+        Some("assistant") => Role::Assistant,
+        _ => Role::User,
+    };
+    let content = match message.get("content") {
+        None | Some(OrderedJson::Null) => String::new(),
+        Some(OrderedJson::String(text)) => text.clone(),
+        Some(_) => return Err("message content must be a string".into()),
+    };
+    Ok((role, content))
+}
+
+/// Render the request. Plain conversations use the template as before; tool
+/// definitions, tool calls or tool results go through `flare_core::tools`.
+/// Invalid tools, choices and parameter schemas are rejected here, before
+/// inference.
+fn plan_prompt(req: &ChatCompletionRequest, template: ChatTemplate) -> Result<PromptPlan, String> {
+    let tool_list = match &req.tools {
+        None | Some(OrderedJson::Null) => Vec::new(),
+        Some(value) => tools::parse_tools(value).map_err(|e| e.to_string())?,
+    };
+    let choice = match &req.tool_choice {
+        None => ToolChoice::Auto,
+        Some(value) => ToolChoice::from_json(value).map_err(|e| e.to_string())?,
+    };
+    let uses_tool_messages = req.messages.iter().any(|m| {
+        m.get("role").and_then(OrderedJson::as_str) == Some("tool")
+            || !matches!(m.get("tool_calls"), None | Some(OrderedJson::Null))
+    });
+    let style = tools::style_for(template);
+    if tool_list.is_empty() && !uses_tool_messages && choice == ToolChoice::Auto {
+        let chat_messages = req
+            .messages
+            .iter()
+            .map(|m| message_role_and_text(m).map(|(role, content)| ChatMessage { role, content }))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(PromptPlan {
+            prompt: template.apply(&chat_messages),
+            tools: None,
+            style,
+        });
+    }
+    let messages = tools::parse_messages(&OrderedJson::Array(req.messages.clone()))
+        .map_err(|e| e.to_string())?;
+    let prepared = tools::prepare(
+        template,
+        &messages,
+        &tool_list,
+        &choice,
+        req.parallel_tool_calls,
+        &RenderOptions::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if prepared.grammar.is_some()
+        && req.response_format.is_some()
+        && !matches!(req.response_format, Some(ResponseFormat::Text))
+    {
+        return Err("response_format json_schema cannot be combined with tools".into());
+    }
+    Ok(PromptPlan {
+        prompt: prepared.prompt,
+        tools: prepared.grammar.map(Arc::new),
+        style: prepared.style,
+    })
+}
+
+/// A marker such as `<tool_call>` when the tokenizer encodes it as one token.
+fn single_token(tokenizer: &TokenizerState, text: &str) -> Option<u32> {
+    match tokenizer {
+        TokenizerState::Bpe(bpe) => bpe
+            .encode(text)
+            .ok()
+            .filter(|ids| ids.len() == 1)
+            .map(|ids| ids[0]),
+        TokenizerState::Gguf(vocab) => vocab.encode_token(text),
+    }
+}
+
+/// Per-request constraint for a schema or a tool grammar.
+fn build_constraint(
     state: &AppState,
-    schema: &Arc<JsonSchema>,
+    schema: Option<&Arc<JsonSchema>>,
+    plan: &PromptPlan,
     tokenizer: &TokenizerState,
     model: &Model,
-) -> Result<JsonConstraint, String> {
+) -> Result<Option<JsonConstraint>, String> {
+    if let Some(grammar) = &plan.tools {
+        let (vocab, eos) = constraint_vocab(state, tokenizer, model);
+        let markers = tools::marker_tokens(grammar.style(), |m| single_token(tokenizer, m));
+        return JsonConstraint::for_tools(grammar.clone(), vocab, markers, eos)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    match schema {
+        Some(schema) => {
+            let (vocab, eos) = constraint_vocab(state, tokenizer, model);
+            JsonConstraint::new(schema.clone(), vocab, eos)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        None => Ok(None),
+    }
+}
+
+/// Token bytes (shared across requests) and every EOS id.
+fn constraint_vocab(
+    state: &AppState,
+    tokenizer: &TokenizerState,
+    model: &Model,
+) -> (Arc<TokenBytes>, Vec<u32>) {
     let len = model.config().vocab_size;
     let vocab = state
         .json_vocab
@@ -345,7 +461,27 @@ fn json_constraint(
             eos.push(id);
         }
     }
-    JsonConstraint::new(schema.clone(), vocab, eos).map_err(|e| e.to_string())
+    (vocab, eos)
+}
+
+/// The reply of a tool request: content, calls and finish reason.
+fn tool_reply(
+    plan: &PromptPlan,
+    gen: &Generator<'_>,
+) -> (String, Vec<tools::ToolCall>, &'static str) {
+    let Some(constraint) = gen.json_constraint() else {
+        return (String::new(), Vec::new(), "stop");
+    };
+    let text = String::from_utf8_lossy(constraint.output());
+    let reply = tools::parse_reply(plan.style, &text);
+    let finish = if !constraint.must_end() {
+        "length"
+    } else if reply.tool_calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    (reply.content, reply.tool_calls, finish)
 }
 
 fn constraint_failure(message: &str) -> Response {
@@ -366,6 +502,12 @@ async fn chat_completions(
         Ok(schema) => schema,
         Err(message) => return bad_request(&message),
     };
+    // Validate tools, tool_choice and messages before any model work.
+    let template_for_checks = state.chat_template.unwrap_or(ChatTemplate::ChatML);
+    let plan = match plan_prompt(&req, template_for_checks) {
+        Ok(plan) => plan,
+        Err(message) => return bad_request(&message),
+    };
     let model_mutex = match &state.model {
         Some(m) => m,
         None => return model_not_loaded_error(),
@@ -374,10 +516,9 @@ async fn chat_completions(
         Some(t) => t,
         None => return model_not_loaded_error(),
     };
-    let template = match &state.chat_template {
-        Some(t) => t,
-        None => return model_not_loaded_error(),
-    };
+    if state.chat_template.is_none() {
+        return model_not_loaded_error();
+    }
 
     // Use the client-supplied model name if present, else fall back to the
     // name the server was started with.
@@ -392,7 +533,7 @@ async fn chat_completions(
         req: &req,
         model_mutex,
         tokenizer,
-        template,
+        plan: &plan,
         state: &state,
         schema: schema.as_ref(),
     };
@@ -409,25 +550,9 @@ struct Request<'a> {
     req: &'a ChatCompletionRequest,
     model_mutex: &'a Mutex<Model>,
     tokenizer: &'a TokenizerState,
-    template: &'a ChatTemplate,
+    plan: &'a PromptPlan,
     state: &'a AppState,
     schema: Option<&'a Arc<JsonSchema>>,
-}
-
-/// Convert OpenAI-style messages to chat messages and format with template.
-fn format_prompt(messages: &[api::Message], template: &ChatTemplate) -> String {
-    let chat_messages: Vec<ChatMessage> = messages
-        .iter()
-        .map(|m| ChatMessage {
-            role: match m.role.as_str() {
-                "system" => Role::System,
-                "assistant" => Role::Assistant,
-                _ => Role::User,
-            },
-            content: m.content.clone(),
-        })
-        .collect();
-    template.apply(&chat_messages)
 }
 
 /// Encode text to tokens using the loaded tokenizer.
@@ -535,7 +660,7 @@ async fn non_stream_response(request: Request<'_>) -> Response {
         req,
         model_mutex,
         tokenizer,
-        template,
+        plan,
         state,
         schema,
     } = request;
@@ -544,8 +669,7 @@ async fn non_stream_response(request: Request<'_>) -> Response {
         Err(_) => return server_busy_error(),
     };
 
-    let prompt = format_prompt(&req.messages, template);
-    let mut prompt_tokens = encode_prompt(&prompt, tokenizer);
+    let mut prompt_tokens = encode_prompt(&plan.prompt, tokenizer);
     // Truncate from the left if the prompt exceeds the model's context window.
     let max_seq = model.config().max_seq_len;
     if prompt_tokens.len() > max_seq {
@@ -568,10 +692,9 @@ async fn non_stream_response(request: Request<'_>) -> Response {
         ..Default::default()
     };
 
-    let constraint = match schema.map(|s| json_constraint(state, s, tokenizer, &model)) {
-        Some(Ok(c)) => Some(c),
-        Some(Err(message)) => return bad_request(&message),
-        None => None,
+    let constraint = match build_constraint(state, schema, plan, tokenizer, &model) {
+        Ok(c) => c,
+        Err(message) => return bad_request(&message),
     };
     model.reset();
     let mut rng = make_rng();
@@ -597,9 +720,18 @@ async fn non_stream_response(request: Request<'_>) -> Response {
     if let Some(error) = gen.constraint_error() {
         return constraint_failure(&error.to_string());
     }
+    let completion_tokens = generated.len();
+    if plan.tools.is_some() {
+        let (content, calls, finish) = tool_reply(plan, &gen);
+        return Json(
+            ChatCompletionResponse::new(model_name, content, prompt_token_count, completion_tokens)
+                .with_tool_calls(&calls)
+                .with_finish_reason(finish),
+        )
+        .into_response();
+    }
     // Truncated constrained output is reported as `length`, never `stop`.
     let finish = finish_reason(constrained, &gen, generated.len(), req.max_tokens);
-    let completion_tokens = generated.len();
 
     Json(
         ChatCompletionResponse::new(model_name, collected, prompt_token_count, completion_tokens)
@@ -614,7 +746,7 @@ async fn stream_response(request: Request<'_>) -> Response {
         req,
         model_mutex,
         tokenizer,
-        template,
+        plan,
         state,
         schema,
     } = request;
@@ -626,8 +758,7 @@ async fn stream_response(request: Request<'_>) -> Response {
     let model_name_owned = model_name.to_string();
     let id = format!("chatcmpl-stream-{}", rand_id());
 
-    let prompt = format_prompt(&req.messages, template);
-    let mut prompt_tokens = encode_prompt(&prompt, tokenizer);
+    let mut prompt_tokens = encode_prompt(&plan.prompt, tokenizer);
     // Truncate from the left if the prompt exceeds the model's context window.
     let max_seq = model.config().max_seq_len;
     if prompt_tokens.len() > max_seq {
@@ -663,10 +794,9 @@ async fn stream_response(request: Request<'_>) -> Response {
     }
 
     // Run the actual generation, appending one SSE event per token.
-    let constraint = match schema.map(|s| json_constraint(state, s, tokenizer, &model)) {
-        Some(Ok(c)) => Some(c),
-        Some(Err(message)) => return bad_request(&message),
-        None => None,
+    let constraint = match build_constraint(state, schema, plan, tokenizer, &model) {
+        Ok(c) => c,
+        Err(message) => return bad_request(&message),
     };
     model.reset();
     let mut rng = make_rng();
@@ -674,6 +804,7 @@ async fn stream_response(request: Request<'_>) -> Response {
     let constrained = constraint.is_some();
     gen.set_json_constraint(constraint);
 
+    let tool_request = plan.tools.is_some();
     let mut stream = TextStream::default();
     let generated = gen.generate(
         &prompt_tokens,
@@ -681,6 +812,10 @@ async fn stream_response(request: Request<'_>) -> Response {
         eos_token,
         &mut rng,
         |token_id, _step| {
+            // Tool replies are sent after generation (see below).
+            if tool_request {
+                return true;
+            }
             if let Some(text) = stream.push(token_id, tokenizer) {
                 let chunk =
                     ChatCompletionChunk::new_delta(&model_name_owned, &id, Some(text), None);
@@ -695,7 +830,26 @@ async fn stream_response(request: Request<'_>) -> Response {
     if let Some(error) = gen.constraint_error() {
         return constraint_failure(&error.to_string());
     }
-    let finish = finish_reason(constrained, &gen, generated.len(), max_tokens);
+    let finish = if tool_request {
+        // Events are buffered until generation ends anyway, so a tool reply is
+        // sent as one content delta and one delta with all complete calls.
+        let (content, calls, finish) = tool_reply(plan, &gen);
+        if !content.is_empty() {
+            let chunk = ChatCompletionChunk::new_delta(&model_name_owned, &id, Some(content), None);
+            if let Ok(json) = serde_json::to_string(&chunk) {
+                events.push(format!("data: {json}\n\n"));
+            }
+        }
+        if !calls.is_empty() {
+            let chunk = ChatCompletionChunk::new_tool_calls(&model_name_owned, &id, &calls, 0);
+            if let Ok(json) = serde_json::to_string(&chunk) {
+                events.push(format!("data: {json}\n\n"));
+            }
+        }
+        finish
+    } else {
+        finish_reason(constrained, &gen, generated.len(), max_tokens)
+    };
 
     // Finish chunk (finish_reason = "stop" or "length") then the OpenAI [DONE] sentinel.
     let done_chunk =
@@ -763,6 +917,81 @@ mod tests {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn test_tools_are_validated_before_inference() {
+        let messages = serde_json::json!([{ "role": "user", "content": "weather?" }]);
+        let tool = |params: serde_json::Value| serde_json::json!([{ "type": "function", "function": { "name": "get_weather", "parameters": params } }]);
+        let ok_params = serde_json::json!({ "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] });
+        for (body, needle) in [
+            (
+                serde_json::json!({ "messages": messages, "tools": tool(serde_json::json!({ "type": "object", "properties": { "city": { "type": "string", "format": "x" } } })) }),
+                "format",
+            ),
+            (
+                serde_json::json!({ "messages": messages, "tools": tool(ok_params.clone()), "tool_choice": { "type": "function", "function": { "name": "nope" } } }),
+                "nope",
+            ),
+            (
+                serde_json::json!({ "messages": messages, "tool_choice": "required" }),
+                "requires tools",
+            ),
+            (
+                serde_json::json!({ "messages": [{ "role": "assistant", "tool_calls": [{ "id": "a", "type": "function", "function": { "name": "f", "arguments": "{not json" } }] }] }),
+                "arguments",
+            ),
+            (
+                serde_json::json!({ "messages": messages, "tools": tool(ok_params.clone()),
+                    "response_format": { "type": "json_schema", "json_schema": { "schema": { "type": "object", "properties": {} } } } }),
+                "cannot be combined",
+            ),
+        ] {
+            let (status, resp) = post_chat(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{needle}: {resp}");
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(needle),
+                "{needle}: {resp}"
+            );
+        }
+        // Valid tool requests pass validation and reach the model check.
+        for choice in [
+            serde_json::json!("auto"),
+            serde_json::json!("required"),
+            serde_json::json!("none"),
+            serde_json::json!({ "type": "function", "function": { "name": "get_weather" } }),
+        ] {
+            let (status, _) = post_chat(serde_json::json!({ "messages": messages, "tools": tool(ok_params.clone()), "tool_choice": choice })).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[test]
+    fn test_plan_prompt_renders_tools_natively() {
+        // From text, as requests arrive: tool definitions keep their key order.
+        let req: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages": [{"role": "user", "content": "Weather in Oslo?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}"#,
+        )
+        .unwrap();
+        let qwen = plan_prompt(&req, ChatTemplate::Qwen3).unwrap();
+        assert!(qwen.tools.is_some());
+        assert_eq!(qwen.style, ToolCallStyle::Hermes);
+        assert!(qwen.prompt.contains("<tools>\n{\"type\": \"function\""));
+        let llama = plan_prompt(&req, ChatTemplate::Llama3).unwrap();
+        assert_eq!(llama.style, ToolCallStyle::LlamaJson);
+        assert!(llama.prompt.contains("Environment: ipython"));
+        // Plain chat keeps the existing rendering.
+        let plain: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{ "role": "system", "content": "S" }, { "role": "user", "content": "U" }]
+        }))
+        .unwrap();
+        let p = plan_prompt(&plain, ChatTemplate::ChatML).unwrap();
+        assert!(p.tools.is_none());
+        assert_eq!(p.prompt, "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nU<|im_end|>\n<|im_start|>assistant\n");
     }
 
     #[tokio::test]

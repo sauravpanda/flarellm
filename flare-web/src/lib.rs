@@ -1288,7 +1288,163 @@ impl FlareEngine {
     /// constraint stays until `clear_json_schema()` or `reset()`.
     #[wasm_bindgen]
     pub fn set_json_schema(&mut self, schema_json: &str) -> Result<(), JsError> {
-        let vocab = match &self.json_vocab {
+        let vocab = self.gguf_json_vocab()?;
+        self.install_json_schema(vocab, schema_json)
+    }
+
+    /// Render an OpenAI-shaped tool conversation with the model's chat
+    /// template. `request_json` is `{"messages": [...], "tools": [...],
+    /// "toolChoice": "auto" | "none" | "required" | {"name": ...},
+    /// "parallelToolCalls": bool}`; messages may hold assistant `tool_calls`
+    /// and `role: "tool"` results. Qwen3 and Llama 3 use their official tool
+    /// formats; other templates use a generic Hermes-style format. Throws on
+    /// invalid tools, choices, messages or unsupported parameter schemas.
+    /// See `flare_core::tools`.
+    #[wasm_bindgen]
+    pub fn apply_tool_chat(&self, request_json: &str) -> Result<String, JsError> {
+        Ok(tool_request(request_json, self.chat_template)?.prompt)
+    }
+
+    /// Constrain the following streams to the reply grammar of
+    /// `request_json` (as for [`Self::apply_tool_chat`]): tool calls whose
+    /// names are declared and whose arguments match each tool's schema. With
+    /// `toolChoice: "none"` (or no tools) no constraint is installed. Uses
+    /// the GGUF vocabulary; byte-level BPE models should use
+    /// [`Self::set_tools_with_tokenizer`]. Cleared by `clear_json_schema()`
+    /// and `reset()`.
+    #[wasm_bindgen]
+    pub fn set_tools(&mut self, request_json: &str) -> Result<(), JsError> {
+        let prepared = tool_request(request_json, self.chat_template)?;
+        let Some(grammar) = prepared.grammar else {
+            self.clear_json_schema();
+            return Ok(());
+        };
+        let vocab = self.gguf_json_vocab()?;
+        let markers = flare_core::tools::marker_tokens(grammar.style(), |m| {
+            self.gguf_vocab
+                .as_ref()
+                .and_then(|v| v.token_to_id.get(m).copied())
+        });
+        self.install_tools(grammar, vocab, markers)
+    }
+
+    /// Like [`Self::set_tools`], with token bytes and marker tokens from a
+    /// HuggingFace tokenizer (required for Qwen3).
+    #[wasm_bindgen]
+    pub fn set_tools_with_tokenizer(
+        &mut self,
+        tokenizer: &FlareTokenizer,
+        request_json: &str,
+    ) -> Result<(), JsError> {
+        let prepared = tool_request(request_json, self.chat_template)?;
+        let Some(grammar) = prepared.grammar else {
+            self.clear_json_schema();
+            return Ok(());
+        };
+        let vocab = tokenizer.json_vocab(self.model.config().vocab_size);
+        let markers = flare_core::tools::marker_tokens(grammar.style(), |m| {
+            tokenizer
+                .inner
+                .encode(m)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .map(|ids| ids[0])
+        });
+        self.install_tools(grammar, vocab, markers)
+    }
+
+    /// The reply of a tool-constrained stream as JSON:
+    /// `{"content": string, "toolCalls": [{"id", "name", "arguments"}],
+    /// "done": bool}`. `arguments` is the parsed object. `done` is false when
+    /// the token budget ran out first; a call cut off that way is not listed.
+    /// `undefined` without a tool constraint.
+    #[wasm_bindgen]
+    pub fn tool_reply(&self) -> Option<String> {
+        let constraint = self.json_constraint.as_ref()?;
+        let style = constraint.tool_style()?;
+        let text = String::from_utf8_lossy(constraint.output());
+        let reply = flare_core::tools::parse_reply(style, &text);
+        let calls: Vec<serde_json::Value> = reply
+            .tool_calls
+            .iter()
+            .map(|c| {
+                // `arguments` keeps key order as JSON text; the worker parses it.
+                serde_json::json!({ "id": c.id, "name": c.name, "arguments": c.arguments_json() })
+            })
+            .collect();
+        Some(
+            serde_json::json!({
+                "content": reply.content,
+                "toolCalls": calls,
+                "done": constraint.must_end(),
+            })
+            .to_string(),
+        )
+    }
+}
+
+/// Parse a worker tool request and render it with `template`.
+fn tool_request(
+    request_json: &str,
+    template: ChatTemplate,
+) -> Result<flare_core::tools::Prepared, JsError> {
+    use flare_core::tools::{self, OrderedJson, RenderOptions, ToolChoice};
+    let err = |e: &dyn std::fmt::Display| JsError::new(&e.to_string());
+    let request = OrderedJson::parse(request_json).map_err(|e| err(&e))?;
+    let messages = tools::parse_messages(
+        request
+            .get("messages")
+            .ok_or_else(|| JsError::new("tool requests need messages"))?,
+    )
+    .map_err(|e| err(&e))?;
+    let tool_list = match request.get("tools") {
+        None | Some(OrderedJson::Null) => Vec::new(),
+        Some(value) => tools::parse_tools(value).map_err(|e| err(&e))?,
+    };
+    let choice = match request
+        .get("toolChoice")
+        .or_else(|| request.get("tool_choice"))
+    {
+        None => ToolChoice::Auto,
+        Some(value) => ToolChoice::from_json(value).map_err(|e| err(&e))?,
+    };
+    let parallel = !matches!(
+        request.get("parallelToolCalls"),
+        Some(OrderedJson::Bool(false))
+    );
+    tools::prepare(
+        template,
+        &messages,
+        &tool_list,
+        &choice,
+        parallel,
+        &RenderOptions::default(),
+    )
+    .map_err(|e| err(&e))
+}
+
+impl FlareEngine {
+    fn install_tools(
+        &mut self,
+        grammar: flare_core::json_constraint::ToolGrammar,
+        vocab: std::sync::Arc<TokenBytes>,
+        markers: Vec<(u32, Vec<u8>)>,
+    ) -> Result<(), JsError> {
+        let constraint = JsonConstraint::for_tools(
+            std::sync::Arc::new(grammar),
+            vocab,
+            markers,
+            self.json_eos_tokens(),
+        )
+        .map_err(|e| JsError::new(&e.to_string()))?;
+        self.json_constraint = Some(constraint);
+        self.json_error = None;
+        Ok(())
+    }
+
+    /// Token bytes from the GGUF vocabulary, built once.
+    fn gguf_json_vocab(&mut self) -> Result<std::sync::Arc<TokenBytes>, JsError> {
+        Ok(match &self.json_vocab {
             Some(vocab) => vocab.clone(),
             None => {
                 let gguf = self
@@ -1325,10 +1481,12 @@ impl FlareEngine {
                 self.json_vocab = Some(vocab.clone());
                 vocab
             }
-        };
-        self.install_json_schema(vocab, schema_json)
+        })
     }
+}
 
+#[wasm_bindgen]
+impl FlareEngine {
     /// Like [`Self::set_json_schema`], with token bytes from a HuggingFace
     /// tokenizer (required for byte-level BPE models such as Qwen3/SmolLM2).
     #[wasm_bindgen]

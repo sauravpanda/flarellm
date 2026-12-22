@@ -212,6 +212,10 @@ Each item states its level of verification. See the [support matrix](#support-ma
   The browser SDK still needs `tokenizerUrl` for these models.
 - Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
+- [Tool calling](TOOLS.md): OpenAI-shaped `tools` / `tool_choice` / `tool_calls` in core, the browser SDK and the server.
+  Tool names and arguments are constrained to the declared tools' schemas. Qwen3 and Llama 3.x use their official
+  templates (byte-for-byte fixture tests); other templates use a generic Hermes-style format. Measured on a 20-case
+  Qwen3-0.6B eval, not a quality guarantee.
 - [Experimental bounded decisions](DECISIONS.md): scores 2–8 choices with one Qwen3 CPU prefill.
 
 ### Compute backends
@@ -244,7 +248,8 @@ Each item states its level of verification. See the [support matrix](#support-ma
 
 ### Native, server and edge
 - `flare-server`: OpenAI-compatible HTTP server, including `response_format`
-  JSON-schema output. `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens
+  JSON-schema output and `tools` / `tool_choice` with `tool_calls` responses.
+  With tools, SSE sends the content and the complete calls after generation. `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens
   are buffered, not incremental ([#519](../../issues/519)).
 - `flare-native`: in-process `NativeEngine` with a typed Rust API (see
   [Embedding in a Rust app](#embedding-in-a-rust-app)) and a JSON C ABI used by FlareKit.
@@ -522,6 +527,7 @@ alone does not mean a feature is supported.
 - [x] GGUF preflight inspection, memory estimate and resumable verified downloads ([#523](../../issues/523), #547)
 - [x] Cooperative cancel that keeps the model loaded, chunked prefill, `countTokens` and per-result timings (#551)
 - [x] Constrained JSON decoding with a JSON Schema subset in core, the SDK and the server ([#524](../../issues/524), #552)
+- [x] Tool calling with schema-constrained arguments in core, the SDK and the server ([TOOLS.md](TOOLS.md))
 - [x] Typed public Rust API on `NativeEngine` (#550)
 - [x] GPT-2 byte-level BPE tokenizers built from GGUF metadata on native (#549)
 - [x] Private text-assistant example with task evaluations ([#531](../../issues/531), #548)

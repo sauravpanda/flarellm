@@ -67,8 +67,9 @@ recommendation. No model weights are included in the package or repository.
   by the SDK, not emitted.
 - Chat supports text system/user/assistant messages with `enable_thinking=false`.
   It appends the official empty thinking block and strips historical reasoning
-  as the official text-only template does. It does not execute arbitrary Jinja,
-  implement tools, or provide a thinking-mode API/reasoning parser. Raw prompt
+  as the official text-only template does. Tool calling uses the official template's
+  `<tool_call>` format ([TOOLS.md](TOOLS.md)). It does not execute arbitrary Jinja
+  or provide a thinking-mode API/reasoning parser. Raw prompt
   generation is available, but thinking-mode behavior is not certified.
 - Q8_0/F32 GGUF tensors are supported for this architecture. Qwen3 SafeTensors
   auto-inference is rejected because config semantics cannot be inferred from

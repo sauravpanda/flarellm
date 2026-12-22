@@ -1,12 +1,15 @@
 //! OpenAI-compatible chat completions API types.
 
+use flare_core::tools::{OrderedJson, ToolCall};
 use serde::{Deserialize, Serialize};
 
 /// POST /v1/chat/completions request body.
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
-    pub messages: Vec<Message>,
+    /// OpenAI messages: `system`/`developer`, `user`, `assistant` (optionally
+    /// with `tool_calls`) and `tool` results. Kept in source key order.
+    pub messages: Vec<OrderedJson>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
     #[serde(default = "default_temperature")]
@@ -22,6 +25,20 @@ pub struct ChatCompletionRequest {
     /// constrain the output to the documented JSON Schema subset.
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
+    /// OpenAI function tools (`[{"type": "function", "function": {...}}]`).
+    #[serde(default)]
+    pub tools: Option<OrderedJson>,
+    /// `"auto"` (default), `"none"`, `"required"` or
+    /// `{"type": "function", "function": {"name": ...}}`.
+    #[serde(default)]
+    pub tool_choice: Option<OrderedJson>,
+    /// Allow several tool calls in one reply (Hermes-style templates only).
+    #[serde(default = "default_parallel_tool_calls")]
+    pub parallel_tool_calls: bool,
+}
+
+fn default_parallel_tool_calls() -> bool {
+    true
 }
 
 /// OpenAI-style `response_format`.
@@ -60,10 +77,47 @@ fn default_repeat_penalty() -> f32 {
     1.1
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+/// Assistant message in a response. `content` is null when the reply holds
+/// only tool calls.
+#[derive(Debug, Serialize)]
 pub struct Message {
     pub role: String,
-    pub content: String,
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ResponseToolCall>>,
+}
+
+/// OpenAI `tool_calls[]` entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponseToolCall {
+    /// Position in the reply (used by streaming deltas).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ResponseFunction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponseFunction {
+    pub name: String,
+    /// Arguments object as JSON text.
+    pub arguments: String,
+}
+
+impl ResponseToolCall {
+    pub fn from_call(call: &ToolCall, index: Option<usize>) -> Self {
+        ResponseToolCall {
+            index,
+            id: call.id.clone(),
+            kind: "function".into(),
+            function: ResponseFunction {
+                name: call.name.clone(),
+                arguments: call.arguments_json(),
+            },
+        }
+    }
 }
 
 /// Non-streaming response.
@@ -114,6 +168,8 @@ pub struct Delta {
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ResponseToolCall>>,
 }
 
 impl ChatCompletionResponse {
@@ -132,7 +188,8 @@ impl ChatCompletionResponse {
                 index: 0,
                 message: Message {
                     role: "assistant".into(),
-                    content,
+                    content: Some(content),
+                    tool_calls: None,
                 },
                 finish_reason: "stop".into(),
             }],
@@ -146,7 +203,26 @@ impl ChatCompletionResponse {
 }
 
 impl ChatCompletionResponse {
-    /// Replace the finish reason (`stop` or `length`).
+    /// Attach tool calls: `content` becomes null when it is empty.
+    pub fn with_tool_calls(mut self, calls: &[ToolCall]) -> Self {
+        if calls.is_empty() {
+            return self;
+        }
+        for choice in &mut self.choices {
+            if choice.message.content.as_deref() == Some("") {
+                choice.message.content = None;
+            }
+            choice.message.tool_calls = Some(
+                calls
+                    .iter()
+                    .map(|c| ResponseToolCall::from_call(c, None))
+                    .collect(),
+            );
+        }
+        self
+    }
+
+    /// Replace the finish reason (`stop`, `length` or `tool_calls`).
     pub fn with_finish_reason(mut self, reason: &str) -> Self {
         for choice in &mut self.choices {
             choice.finish_reason = reason.into();
@@ -172,6 +248,7 @@ impl ChatCompletionChunk {
                 delta: Delta {
                     role: None,
                     content,
+                    tool_calls: None,
                 },
                 finish_reason,
             }],
@@ -189,10 +266,26 @@ impl ChatCompletionChunk {
                 delta: Delta {
                     role: Some("assistant".into()),
                     content: None,
+                    tool_calls: None,
                 },
                 finish_reason: None,
             }],
         }
+    }
+}
+
+impl ChatCompletionChunk {
+    /// A delta carrying complete tool calls (sent once each call is closed).
+    pub fn new_tool_calls(model: &str, id: &str, calls: &[ToolCall], first: usize) -> Self {
+        let mut chunk = Self::new_delta(model, id, None, None);
+        chunk.choices[0].delta.tool_calls = Some(
+            calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ResponseToolCall::from_call(c, Some(first + i)))
+                .collect(),
+        );
+        chunk
     }
 }
 
@@ -301,6 +394,55 @@ mod tests {
         assert!(json.contains("\"finish_reason\":\"stop\""));
         // content is None → should be absent (skip_serializing_if)
         assert!(!json.contains("\"content\""));
+    }
+
+    #[test]
+    fn test_deserialize_tool_request() {
+        let json = r#"{
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "w", "arguments": "{\"city\":\"Oslo\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "w", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            "tool_choice": "required",
+            "parallel_tool_calls": false
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.messages.len(), 3);
+        assert!(req.tools.is_some());
+        assert!(!req.parallel_tool_calls);
+        let defaults: ChatCompletionRequest = serde_json::from_str(r#"{"messages": []}"#).unwrap();
+        assert!(defaults.parallel_tool_calls && defaults.tools.is_none());
+    }
+
+    #[test]
+    fn test_serialize_tool_call_response() {
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "get_weather".into(),
+            arguments: OrderedJson::parse(r#"{"location":"Paris","unit":"celsius"}"#).unwrap(),
+        };
+        let resp = ChatCompletionResponse::new("m", String::new(), 3, 4)
+            .with_tool_calls(std::slice::from_ref(&call))
+            .with_finish_reason("tool_calls");
+        let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        let message = &v["choices"][0]["message"];
+        assert!(message["content"].is_null());
+        assert_eq!(message["tool_calls"][0]["type"], "function");
+        assert_eq!(message["tool_calls"][0]["id"], "call_1");
+        assert_eq!(message["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"],
+            r#"{"location":"Paris","unit":"celsius"}"#
+        );
+        assert!(message["tool_calls"][0].get("index").is_none());
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+
+        let chunk = ChatCompletionChunk::new_tool_calls("m", "id", &[call], 1);
+        let c: serde_json::Value = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(c["choices"][0]["delta"]["tool_calls"][0]["index"], 1);
+        assert!(c["choices"][0]["delta"].get("content").is_none());
     }
 
     #[test]
