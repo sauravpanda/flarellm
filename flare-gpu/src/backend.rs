@@ -27,6 +27,82 @@ pub enum GpuError {
     BufferError(String),
 }
 
+/// Optional GPU capabilities active on a [`WebGpuBackend`] device.
+///
+/// Reported by [`WebGpuBackend::features`] so callers (benchmarks, the
+/// browser `backend_info()`) can confirm which shader variants run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuFeatures {
+    /// `shader-f16` enabled: f16 KV cache and f16 attention shaders.
+    pub shader_f16: bool,
+    /// `subgroups` enabled: subgroup attention and batched matvec shaders.
+    pub subgroups: bool,
+    /// Driver pipeline cache enabled (Vulkan).
+    pub pipeline_cache: bool,
+    /// Adapter subgroup size range (0 when unknown).
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
+    /// wgpu backend, e.g. `metal`, `vulkan`, `webgpu`.
+    pub backend: String,
+    /// Adapter name as reported by the driver (empty in browsers).
+    pub adapter: String,
+}
+
+impl GpuFeatures {
+    /// JSON object with the fields above (`snake_case` keys).
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"shader_f16\":{},\"subgroups\":{},\"pipeline_cache\":{},\
+             \"subgroup_min_size\":{},\"subgroup_max_size\":{},\
+             \"wgpu_backend\":\"{}\",\"adapter\":\"{}\"}}",
+            self.shader_f16,
+            self.subgroups,
+            self.pipeline_cache,
+            self.subgroup_min_size,
+            self.subgroup_max_size,
+            json_escape(&self.backend),
+            json_escape(&self.adapter),
+        )
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .flat_map(|c| match c {
+            '"' | '\\' => vec!['\\', c],
+            _ => vec![c],
+        })
+        .collect()
+}
+
+/// Optional features disabled through `FLARE_GPU_DISABLE_FEATURES`
+/// (comma-separated: `f16`, `subgroups`).  Native only; used to A/B the
+/// fallback shader paths on hardware that supports the features.
+fn disabled_features() -> wgpu::Features {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut disabled = wgpu::Features::empty();
+        if let Ok(list) = std::env::var("FLARE_GPU_DISABLE_FEATURES") {
+            for name in list.split(',').map(str::trim) {
+                match name {
+                    "f16" | "shader-f16" => disabled |= wgpu::Features::SHADER_F16,
+                    "subgroups" | "subgroup" => disabled |= wgpu::Features::SUBGROUP,
+                    "" => {}
+                    other => log::warn!(
+                        "flare-gpu: unknown feature in FLARE_GPU_DISABLE_FEATURES: {other}"
+                    ),
+                }
+            }
+        }
+        disabled
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        wgpu::Features::empty()
+    }
+}
+
 const MATMUL_SHADER: &str = include_str!("../shaders/matmul.wgsl");
 const SILU_MUL_SHADER: &str = include_str!("../shaders/silu_mul.wgsl");
 const SOFTMAX_SHADER: &str = include_str!("../shaders/softmax.wgsl");
@@ -234,6 +310,8 @@ pub struct WebGpuBackend {
     /// Whether the GPU adapter supports the `subgroups` feature for
     /// warp-level SIMT reductions (subgroupAdd, subgroupMax, etc.).
     has_subgroups: bool,
+    /// Capabilities negotiated at device creation, for diagnostics.
+    features: GpuFeatures,
 }
 
 impl WebGpuBackend {
@@ -268,13 +346,14 @@ impl WebGpuBackend {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
-            .ok_or(GpuError::NoAdapter)?;
+            .map_err(|_| GpuError::NoAdapter)?;
 
         // Enable optional features if the backend supports them.
         // Requesting an absent feature is an error, so we check first.
-        let adapter_features = adapter.features();
+        let adapter_features = adapter.features() - disabled_features();
         let mut extra_features = wgpu::Features::empty();
 
         // PIPELINE_CACHE: reuse compiled GPU machine code across sessions (Vulkan).
@@ -282,22 +361,21 @@ impl WebGpuBackend {
             extra_features |= wgpu::Features::PIPELINE_CACHE;
         }
 
-        // SHADER_F16: native half-precision in WGSL (Chrome 120+, Vulkan, Metal).
-        // Enables f16 KV cache and f16 norm weight shaders for reduced memory
-        // bandwidth on memory-bound operations (attention, RMSNorm).
-        // Native wgpu 24 (Naga) rejects `enable f16;`, so every f16 shader
-        // would fail validation and abort GPU decode; request it only in
-        // browsers, where the browser's own WGSL compiler handles it.
-        if cfg!(target_arch = "wasm32") && adapter_features.contains(wgpu::Features::SHADER_F16) {
+        // SHADER_F16: native half-precision in WGSL (`enable f16;`).  Enables
+        // the f16 KV cache and f16 attention shaders, halving the memory
+        // bandwidth of attention.  Naga parses `enable f16;` since wgpu 25, so
+        // this is requested natively (Metal, Vulkan, DX12) as well as in
+        // browsers that expose `shader-f16`.
+        if adapter_features.contains(wgpu::Features::SHADER_F16) {
             extra_features |= wgpu::Features::SHADER_F16;
-            log::info!("flare-gpu: shader-f16 extension available, enabling f16 KV cache path");
+            log::info!("flare-gpu: shader-f16 enabled (f16 KV cache)");
         }
 
-        // Enable subgroup operations for warp-level reductions in attention
-        // and matmul shaders.  Available on Vulkan, Metal, and Chrome 144+.
-        // Native Naga rejects `enable subgroups;` too; browsers only.
-        let has_subgroups =
-            cfg!(target_arch = "wasm32") && adapter_features.contains(wgpu::Features::SUBGROUP);
+        // SUBGROUP: warp-level reductions (subgroupAdd / subgroupMax) in the
+        // attention and batched matvec shaders.  wgpu >= 31 reports the
+        // browser's `subgroups` feature on WebGPU; natively it is reported on
+        // Metal, Vulkan 1.1+ and DX12 SM6+.
+        let has_subgroups = adapter_features.contains(wgpu::Features::SUBGROUP);
         if has_subgroups {
             extra_features |= wgpu::Features::SUBGROUP;
             log::info!("flare-gpu: subgroup operations enabled");
@@ -305,15 +383,12 @@ impl WebGpuBackend {
 
         let required_limits = required_device_limits(adapter.limits(), has_subgroups)?;
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("flare-gpu"),
-                    required_features: extra_features,
-                    required_limits,
-                    ..Default::default()
-                },
-                None,
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("flare-gpu"),
+                required_features: extra_features,
+                required_limits,
+                ..Default::default()
+            })
             .await
             .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
 
@@ -324,6 +399,19 @@ impl WebGpuBackend {
             }
             None => PipelineCache::new(),
         };
+
+        let info = adapter.get_info();
+        let enabled = device.features();
+        let features = GpuFeatures {
+            shader_f16: enabled.contains(wgpu::Features::SHADER_F16),
+            subgroups: enabled.contains(wgpu::Features::SUBGROUP),
+            pipeline_cache: enabled.contains(wgpu::Features::PIPELINE_CACHE),
+            subgroup_min_size: info.subgroup_min_size,
+            subgroup_max_size: info.subgroup_max_size,
+            backend: info.backend.to_str().to_string(),
+            adapter: info.name,
+        };
+        log::info!("flare-gpu: {}", features.to_json());
 
         let uniform_arena = Mutex::new(UniformArena::new(
             device.limits().min_uniform_buffer_offset_alignment,
@@ -338,7 +426,13 @@ impl WebGpuBackend {
             gpu_forward_buffers: Mutex::new(None),
             uniform_arena,
             has_subgroups,
+            features,
         })
+    }
+
+    /// Optional capabilities active on this device (f16, subgroups, ...).
+    pub fn features(&self) -> &GpuFeatures {
+        &self.features
     }
 
     /// Serialise the driver-managed pipeline cache to bytes.
@@ -359,6 +453,15 @@ impl WebGpuBackend {
     /// halving memory bandwidth for those kernels.
     pub fn supports_shader_f16(&self) -> bool {
         self.device.features().contains(wgpu::Features::SHADER_F16)
+    }
+
+    /// Block until all submitted GPU work has finished and map callbacks
+    /// have run (native).  On WebGPU this is a no-op; callbacks fire from
+    /// the browser event loop instead.
+    fn wait_for_gpu(&self) {
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("flare-gpu: device poll failed: {e}");
+        }
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -425,12 +528,12 @@ impl WebGpuBackend {
         // Native: device.poll drains the callback.  Wasm32: no-op; we rely on
         // `rx.await` yielding microtasks so the browser can fire map_async.
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::Maintain::Wait);
+        self.wait_for_gpu();
         rx.await
             .expect("GPU readback channel closed")
             .expect("GPU readback failed");
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("GPU readback map failed");
         let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging.unmap();
@@ -471,13 +574,13 @@ impl WebGpuBackend {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             sender.send(result).ok();
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        self.wait_for_gpu();
         receiver
             .recv()
             .expect("GPU readback channel closed")
             .expect("GPU readback failed");
 
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("GPU readback map failed");
         let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging.unmap();
@@ -3955,11 +4058,11 @@ impl WebGpuBackend {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).ok();
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        self.wait_for_gpu();
         rx.recv()
             .expect("GPU readback channel closed")
             .expect("GPU readback failed");
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("GPU readback map failed");
         let logits: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging.unmap();
@@ -4027,9 +4130,9 @@ impl WebGpuBackend {
     ) -> Result<Vec<f32>, GpuError> {
         // Cover lazy pipeline creation, encoding and queue submission. Pop all
         // scopes before the first await so another call cannot nest inside them.
-        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        self.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (staging, _size) = self.forward_single_token_gpu_submit(
             token_embedding,
             pos,
@@ -4045,11 +4148,12 @@ impl WebGpuBackend {
             seq_len,
         );
 
-        let validation = self.device.pop_error_scope();
-        let internal = self.device.pop_error_scope();
-        let oom = self.device.pop_error_scope();
+        // Pop innermost first (scopes are a stack).
+        let validation = validation_scope.pop();
+        let internal = internal_scope.pop();
+        let oom = oom_scope.pop();
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::Maintain::Wait);
+        self.wait_for_gpu();
         let errors = [validation.await, internal.await, oom.await];
         if let Some(error) = errors.into_iter().flatten().next() {
             // Do not pool or read an output from a failed command buffer.
@@ -4062,11 +4166,13 @@ impl WebGpuBackend {
             let _ = tx.send(result);
         });
         #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::Maintain::Wait);
+        self.wait_for_gpu();
         rx.await
             .map_err(|e| GpuError::BufferError(e.to_string()))?
             .map_err(|e| GpuError::BufferError(e.to_string()))?;
-        let data = slice.get_mapped_range();
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferError(e.to_string()))?;
         let logits: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging.unmap();
@@ -5604,10 +5710,10 @@ mod tests {
 
     #[test]
     fn device_limits_fit_software_and_large_adapters() {
-        for storage in [128 << 20, 1 << 30, 2 << 30] {
+        for storage in [128u64 << 20, 1 << 30, 2 << 30] {
             let supported = wgpu::Limits {
                 max_storage_buffer_binding_size: storage,
-                max_buffer_size: u64::from(storage) * 2,
+                max_buffer_size: storage * 2,
                 max_compute_workgroup_storage_size: 32768,
                 ..wgpu::Limits::default()
             };
@@ -5617,10 +5723,7 @@ mod tests {
                 requested.max_storage_buffer_binding_size,
                 storage.min(1 << 30)
             );
-            assert_eq!(
-                requested.max_buffer_size,
-                (u64::from(storage) * 2).min(1 << 30)
-            );
+            assert_eq!(requested.max_buffer_size, (storage * 2).min(1 << 30));
         }
         assert!(required_device_limits(wgpu::Limits::default(), false).is_err());
     }
@@ -5643,6 +5746,57 @@ mod tests {
                 required
             );
         }
+    }
+
+    #[test]
+    fn every_shader_passes_naga_validation() {
+        // Parse and validate each WGSL file the way native wgpu does before
+        // pipeline creation, including the `enable f16;` / `enable subgroups;`
+        // variants that wgpu 24's Naga rejected.  Runs without a GPU.
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wgsl") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let source = crate::pipeline::native_wgsl(&raw);
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.emit_to_string(&source)));
+            let capabilities = Capabilities::SHADER_FLOAT16 | Capabilities::SUBGROUP;
+            Validator::new(ValidationFlags::all(), capabilities)
+                .subgroup_stages(wgpu::naga::valid::ShaderStages::COMPUTE)
+                .subgroup_operations(wgpu::naga::valid::SubgroupOperationSet::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}: {}", path.display(), e.emit_to_string(&source)));
+            checked += 1;
+        }
+        assert!(
+            checked >= 40,
+            "only {checked} shaders found in {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn gpu_features_json_is_well_formed() {
+        let features = GpuFeatures {
+            shader_f16: true,
+            subgroups: false,
+            pipeline_cache: false,
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            backend: "metal".into(),
+            adapter: "Apple \"M1\"\\ Max".into(),
+        };
+        assert_eq!(
+            features.to_json(),
+            "{\"shader_f16\":true,\"subgroups\":false,\"pipeline_cache\":false,\
+             \"subgroup_min_size\":32,\"subgroup_max_size\":32,\
+             \"wgpu_backend\":\"metal\",\"adapter\":\"Apple \\\"M1\\\"\\\\ Max\"}"
+        );
     }
 
     #[test]

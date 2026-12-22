@@ -5,6 +5,7 @@ mod common;
 
 fn engine() -> FlareEngine {
     FlareEngine {
+        gpu_features: None,
         model: common::make_model(),
         chat_template: ChatTemplate::from_architecture("llama"),
         gguf_vocab: None,

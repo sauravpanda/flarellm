@@ -54,7 +54,8 @@ fn attention_scores(
     // The index of this thread's subgroup within the workgroup.
     let sg_index = tid / sg_size;
     // Number of active subgroups in the workgroup.
-    let num_subgroups = WG_SIZE / sg_size;
+    // Rounded up: a subgroup can be wider than the workgroup.
+    let num_subgroups = (WG_SIZE + sg_size - 1u) / sg_size;
 
     // -----------------------------------------------------------------------
     // Phase 1: Compute Q @ K^T scores
@@ -89,9 +90,11 @@ fn attention_scores(
 
     // First subgroup reduces across all subgroup maxes.
     if sg_index == 0u {
+        // Strided so subgroups narrower than num_subgroups (sg_size < 16)
+        // still read every slot.
         var cross_val: f32 = -1e30;
-        if tid < num_subgroups {
-            cross_val = sg_scratch[tid];
+        for (var i: u32 = sg_id; i < num_subgroups; i = i + sg_size) {
+            cross_val = max(cross_val, sg_scratch[i]);
         }
         cross_val = subgroupMax(cross_val);
         if sg_id == 0u {
@@ -121,8 +124,8 @@ fn attention_scores(
 
     if sg_index == 0u {
         var cross_sum: f32 = 0.0;
-        if tid < num_subgroups {
-            cross_sum = sg_scratch[tid];
+        for (var i: u32 = sg_id; i < num_subgroups; i = i + sg_size) {
+            cross_sum = cross_sum + sg_scratch[i];
         }
         cross_sum = subgroupAdd(cross_sum);
         if sg_id == 0u {

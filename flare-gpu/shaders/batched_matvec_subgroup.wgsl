@@ -60,7 +60,8 @@ fn batched_matvec(
 
     // Cross-subgroup reduction via shared memory.
     let sg_index = tid / sg_size;
-    let num_subgroups = 64u / sg_size;
+    // Rounded up: a subgroup can be wider than the workgroup (sg_size > 64).
+    let num_subgroups = (64u + sg_size - 1u) / sg_size;
 
     if sg_id == 0u {
         sg_scratch[sg_index] = acc;
@@ -68,9 +69,11 @@ fn batched_matvec(
     workgroupBarrier();
 
     if sg_index == 0u {
+        // Strided so subgroups narrower than num_subgroups (sg_size < 16)
+        // still read every slot.
         var cross_sum: f32 = 0.0;
-        if tid < num_subgroups {
-            cross_sum = sg_scratch[tid];
+        for (var i: u32 = sg_id; i < num_subgroups; i = i + sg_size) {
+            cross_sum = cross_sum + sg_scratch[i];
         }
         cross_sum = subgroupAdd(cross_sum);
         if sg_id == 0u {
