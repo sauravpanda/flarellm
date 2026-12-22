@@ -17,12 +17,12 @@ fn test_q4k_real_block() {
         106, 76, 60, 140, 88, 27, 63, 158, 139, 28, 5, 144,
     ];
 
-    // Reference values from Python (llama.cpp compatible dequant)
+    // Reference values from a direct port of llama.cpp `dequantize_row_q4_K`
     let expected_0_8: [f32; 8] = [
         -0.119799, -0.468872, 0.054738, -0.003441, 0.112917, -0.119799, -0.119799, 0.112917,
     ];
     let expected_128_136: [f32; 8] = [
-        -0.087681, -0.084119, -0.059185, -0.080557, -0.066309, -0.062747, -0.055623, -0.069871,
+        -0.0616, 0.109375, 0.166367, 0.166367, 0.451324, -0.118591, -0.004608, 0.166367,
     ];
 
     let mut output = [0.0f32; 256];

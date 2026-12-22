@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- 4-bit native CPU decoding: `flarellm-native` loads dense Qwen3 up to 1.7B with Q4_0 (plus the Q4_1 tensors those files keep) and Q4_K_M (Q4_K + Q6_K) weights. Weights stay packed and memory-mapped; new Q4_0, Q4_1 and Q6_K × Q8_0 kernels (NEON on aarch64) join the Q4_K one, and the embedding and output projection stay packed in any of these formats. On an M1 Max, Qwen3-1.7B Q4_K_M decodes at 22 tok/s with a 125 MB footprint and matches llama.cpp's 32 greedy tokens (opt-in `QWEN3_Q4_GGUF` test).
+
+### Fixed
+- Q4_K, Q4_0, Q4_1 and IQ4_NL CPU dequantization now follow ggml's block layouts. Q4_K put sub-blocks in the wrong order and decoded the upper scales wrongly; the 4-bit-per-32 formats interleaved the two nibbles instead of splitting them into halves. The WebGPU shaders for these formats still use the old layouts.
+
 ### Changed
 - One benchmark harness (#557 and #556 merged): `flare-bench` gains `--chunked` (`ppN-chunked`, the TTFT cost of the SDK's cancellable prefill) and peak RSS / macOS footprint per model; the browser bench (`run.mjs --bench`) adds cold vs cached load, memory (process-tree RSS, WASM heap, `measureUserAgentSpecificMemory`) and engine-level rows for tokenizer-free models and one-pass vs chunked prefill. CI's `perf` job runs both on a synthetic fixture, and `benchmarks/check.mjs` gates on a variance-derived `ci` baseline once one is recorded (report-only until then). `benchmarks/run.mjs` and the `release_bench` example are removed.
 
