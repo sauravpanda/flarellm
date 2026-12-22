@@ -815,9 +815,11 @@ impl FlareEngine {
         let mut config = gguf
             .to_model_config()
             .map_err(|e| JsError::new(&format!("Model config error: {e}")))?;
-        limit_browser_context(&mut config);
-        if let Some(limit) = max_context {
-            config.max_seq_len = config.max_seq_len.min(limit);
+        // An explicit context length replaces the browser default cap (it may
+        // be larger than 512 for Qwen3, at the caller's memory cost).
+        match max_context {
+            Some(limit) => config.max_seq_len = config.max_seq_len.min(limit),
+            None => limit_browser_context(&mut config),
         }
         // Single-pass load with deferred f32 matmul dequant.
         //

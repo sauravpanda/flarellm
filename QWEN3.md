@@ -39,8 +39,11 @@ recommendation. No model weights are included in the package or repository.
   shared with copy-on-write mutation semantics. The logits projection reads a
   packed Q8_0 copy of the tied head (~165 MB), re-quantized losslessly from the
   file's Q8_0 embedding, instead of streaming the 622 MB f32 matrix per token.
-- The browser caps total context at **512 tokens**, including prompt and output.
-  Reserve output space and use short histories. The source config's 40,960
+- The browser caps total context at **512 tokens** by default, including prompt
+  and output. Reserve output space and use short histories. An explicit SDK
+  `contextLength` (or `FlareEngine.load_with_context`) replaces this default,
+  up to the model's context; each extra token costs 224 KiB of f32 KV cache.
+  The [text assistant](examples/text-assistant/) uses 1,024. The source config's 40,960
   positions and model card's 32,768 context are not browser memory guarantees.
   Native callers should also override `max_seq_len` before constructing a model;
   validation uses 256. A 512-position f32 KV cache alone is 112 MiB.

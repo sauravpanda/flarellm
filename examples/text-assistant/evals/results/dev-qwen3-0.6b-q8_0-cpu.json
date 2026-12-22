@@ -1,0 +1,288 @@
+{
+  "schema": 1,
+  "set": "dev",
+  "promptVersion": "text-assistant-v5",
+  "at": "2026-12-20T06:54:08.498Z",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/145.0.0.0 Safari/537.36",
+  "model": {
+    "id": "qwen3-0.6b-q8_0",
+    "name": "Qwen3-0.6B Q8_0",
+    "gguf": {
+      "path": "./models/Qwen3-0.6B-Q8_0.gguf",
+      "remote": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf",
+      "repository": "Qwen/Qwen3-0.6B-GGUF",
+      "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+      "bytes": 639446688,
+      "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+    },
+    "tokenizer": {
+      "path": "./models/qwen3-0.6b-tokenizer.json",
+      "remote": "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json",
+      "repository": "Qwen/Qwen3-0.6B",
+      "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+      "bytes": 11422654,
+      "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    },
+    "license": "Apache-2.0"
+  },
+  "settings": {
+    "backend": "cpu",
+    "budget": {
+      "contextTokens": 1024,
+      "safetyMarginTokens": 16
+    },
+    "sampling": {
+      "temperature": 0,
+      "repeatPenalty": 1,
+      "seed": 42
+    }
+  },
+  "loadMs": 24737,
+  "summary": {
+    "summarize": {
+      "cases": 2,
+      "passed": 2,
+      "refusalCases": 0,
+      "factRecall": 1,
+      "unsupportedNumbers": 0
+    },
+    "rewrite": {
+      "cases": 2,
+      "passed": 1,
+      "refusalCases": 0,
+      "factRecall": 1,
+      "unsupportedNumbers": 1
+    },
+    "actions": {
+      "cases": 2,
+      "passed": 1,
+      "refusalCases": 0,
+      "precision": 1,
+      "recall": 0.833,
+      "ownerAccuracy": 0.5,
+      "dueAccuracy": 0.5,
+      "invented": 1
+    }
+  },
+  "records": [
+    {
+      "id": "dev-sum-a",
+      "task": "summarize",
+      "inputTokens": 42,
+      "promptTokens": 156,
+      "maxTokens": 160,
+      "output": "The bakery on Elm Street will open at 6 am instead of 7 am from next month, with Rosa hiring two new bakers and adding a gluten-free bread priced at $7.",
+      "rawOutput": "The bakery on Elm Street will open at 6 am instead of 7 am from next month, with Rosa hiring two new bakers and adding a gluten-free bread priced at $7.",
+      "outputTokens": 38,
+      "stopReason": "eos",
+      "decodeTokPerS": 0.77,
+      "ttftMs": 189400,
+      "totalMs": 237148,
+      "timings": {
+        "ttftMs": 189399.29999995232,
+        "prefillMs": 189392,
+        "prefillTokens": 160,
+        "prefillTokensPerSecond": 0.8448086508405847,
+        "decodeMs": 46629.60000002384,
+        "decodeTokens": 38,
+        "decodeTokensPerSecond": 0.7934873985618809,
+        "totalMs": 237147.19999992847,
+        "loadMs": 0
+      },
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "dev-sum-b",
+      "task": "summarize",
+      "inputTokens": 40,
+      "promptTokens": 154,
+      "maxTokens": 160,
+      "output": "Our team completed the security audit two days early, fixing 14 low-risk issues and one medium-risk issue in the payment service, which Ahmed handled on Wednesday. No customer data was exposed.",
+      "rawOutput": "Our team completed the security audit two days early, fixing 14 low-risk issues and one medium-risk issue in the payment service, which Ahmed handled on Wednesday. No customer data was exposed.",
+      "outputTokens": 39,
+      "stopReason": "eos",
+      "decodeTokPerS": 0.59,
+      "ttftMs": 175121,
+      "totalMs": 239388,
+      "timings": {
+        "ttftMs": 175119.89999997616,
+        "prefillMs": 175118.89999997616,
+        "prefillTokens": 158,
+        "prefillTokensPerSecond": 0.902244132415299,
+        "decodeMs": 62452.60000002384,
+        "decodeTokens": 39,
+        "decodeTokensPerSecond": 0.6084614571688848,
+        "totalMs": 239388,
+        "loadMs": 0
+      },
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "dev-rw-a",
+      "task": "rewrite",
+      "inputTokens": 26,
+      "promptTokens": 201,
+      "maxTokens": 69,
+      "output": "Ben, I'm sorry but I can't make a 2:00 PM call because the car broke down. We could try Thursday at 10:00 AM instead. Let me know if there's anything else we need to address!",
+      "rawOutput": "Ben, I'm sorry but I can't make a 2:00 PM call because the car broke down. We could try Thursday at 10:00 AM instead. Let me know if there's anything else we need to address!",
+      "outputTokens": 51,
+      "stopReason": "eos",
+      "decodeTokPerS": 0.68,
+      "ttftMs": 251597,
+      "totalMs": 324913,
+      "timings": {
+        "ttftMs": 251594.10000002384,
+        "prefillMs": 251591,
+        "prefillTokens": 205,
+        "prefillTokensPerSecond": 0.8148145203922239,
+        "decodeMs": 70131.79999995232,
+        "decodeTokens": 51,
+        "decodeTokensPerSecond": 0.7129433438188382,
+        "totalMs": 324910,
+        "loadMs": 0
+      },
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [
+          "00"
+        ],
+        "empty": false,
+        "truncated": false,
+        "pass": false
+      }
+    },
+    {
+      "id": "dev-rw-b",
+      "task": "rewrite",
+      "inputTokens": 19,
+      "promptTokens": 193,
+      "maxTokens": 64,
+      "output": "The printer on floor 3 is broken again, and it's the third time this month. Someone needs to fix it.",
+      "rawOutput": "The printer on floor 3 is broken again, and it's the third time this month. Someone needs to fix it.",
+      "outputTokens": 25,
+      "stopReason": "eos",
+      "decodeTokPerS": 0.87,
+      "ttftMs": 217000,
+      "totalMs": 244737,
+      "timings": {
+        "ttftMs": 216999.79999995232,
+        "prefillMs": 216998.20000004768,
+        "prefillTokens": 197,
+        "prefillTokensPerSecond": 0.9078416318658713,
+        "decodeMs": 26634.700000047684,
+        "decodeTokens": 25,
+        "decodeTokensPerSecond": 0.9010801698519988,
+        "totalMs": 244736.29999995232,
+        "loadMs": 0
+      },
+      "score": {
+        "kind": "text",
+        "factRecall": 1,
+        "missing": [],
+        "forbidden": [],
+        "unsupportedNumbers": [],
+        "empty": false,
+        "truncated": false,
+        "pass": true
+      }
+    },
+    {
+      "id": "dev-act-a",
+      "task": "actions",
+      "inputTokens": 36,
+      "promptTokens": 519,
+      "maxTokens": 320,
+      "output": "- Write the release notes | Owner: Priya | Due: Tuesday\n- Upgrade the staging server | Owner: Lukas | Due: before 18th",
+      "rawOutput": "{\"items\": [{\"task\": \"Write the release notes\", \"owner\": \"Priya\", \"due\": \"Tuesday\"}, {\"task\": \"Upgrade the staging server\", \"owner\": \"Lukas\", \"due\": \"before 18th\"}]}",
+      "outputTokens": 53,
+      "stopReason": "eos",
+      "jsonComplete": true,
+      "decodeTokPerS": 0.89,
+      "ttftMs": 477376,
+      "totalMs": 535686,
+      "timings": {
+        "ttftMs": 477375.09999990463,
+        "prefillMs": 477370,
+        "prefillTokens": 523,
+        "prefillTokensPerSecond": 1.095586232901104,
+        "decodeMs": 58305.90000009537,
+        "decodeTokens": 53,
+        "decodeTokensPerSecond": 0.8918479947983814,
+        "totalMs": 535684.6999999285,
+        "loadMs": 0
+      },
+      "score": {
+        "kind": "actions",
+        "predicted": 2,
+        "expected": 3,
+        "matched": 2,
+        "precision": 1,
+        "recall": 0.6666666666666666,
+        "ownerAccuracy": 0.5,
+        "dueAccuracy": 0.5,
+        "invented": 1,
+        "pass": false
+      }
+    },
+    {
+      "id": "dev-act-b",
+      "task": "actions",
+      "inputTokens": 23,
+      "promptTokens": 506,
+      "maxTokens": 320,
+      "output": "No action items found.",
+      "rawOutput": "{\"items\": []}",
+      "outputTokens": 5,
+      "stopReason": "eos",
+      "jsonComplete": true,
+      "decodeTokPerS": 0.83,
+      "ttftMs": 499044,
+      "totalMs": 503836,
+      "timings": {
+        "ttftMs": 499044,
+        "prefillMs": 499041.2999999523,
+        "prefillTokens": 510,
+        "prefillTokensPerSecond": 1.021959505155282,
+        "decodeMs": 4787.599999904633,
+        "decodeTokens": 5,
+        "decodeTokensPerSecond": 0.8354916868743585,
+        "totalMs": 503835.5,
+        "loadMs": 0
+      },
+      "score": {
+        "pass": true,
+        "kind": "no-actions",
+        "predicted": 0,
+        "precision": 1,
+        "recall": 1
+      }
+    }
+  ],
+  "environment": {
+    "browser": "Chromium 145.0.7632.6",
+    "os": "darwin 27.0.0 x64",
+    "cpu": "Apple M1 Max",
+    "cores": 10
+  }
+}

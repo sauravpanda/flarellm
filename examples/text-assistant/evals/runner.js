@@ -4,11 +4,11 @@
 import { Flare } from '@sauravpanda/flare';
 import initWasm, { FlareTokenizer } from '@sauravpanda/flare/wasm';
 import { MODEL, BUDGET, SAMPLING, DEFAULT_BACKEND } from '../src/config.js';
-import { PROMPT_VERSION, buildMessages, checkBudget, cleanOutput, samplingFor } from '../src/tasks.js';
+import { PROMPT_VERSION, buildMessages, checkBudget, outputText, requestOptions, samplingFor } from '../src/tasks.js';
 import { scoreCase, summarise } from './scoring.js';
 
 const log = document.getElementById('log');
-const write = line => { log.textContent += `${line}\n`; };
+const write = line => { log.textContent += `${line}\n`; console.info(`[eval] ${line}`); };
 const params = new URLSearchParams(location.search);
 const backend = params.get('backend') || DEFAULT_BACKEND;
 
@@ -25,7 +25,7 @@ window.runEvals = async ({ only, set } = {}) => {
   const countTokens = s => counter.encode(s).length;
   const start = performance.now();
   const flare = await Flare.init({
-    backend, cache: true, tokenizerUrl: new URL(MODEL.tokenizer.path, new URL('../', location.href)).href,
+    backend, cache: true, contextLength: BUDGET.contextTokens, tokenizerUrl: new URL(MODEL.tokenizer.path, new URL('../', location.href)).href,
   });
   await flare.loadModel(new URL(MODEL.gguf.path, new URL('../', location.href)).href);
   const loadMs = performance.now() - start;
@@ -43,13 +43,15 @@ window.runEvals = async ({ only, set } = {}) => {
         let first;
         try {
           const result = await flare.chat({
-            messages: buildMessages(c.task, c.input), maxTokens: check.maxTokens, ...samplingFor(c.task, SAMPLING),
+            messages: buildMessages(c.task, c.input), maxTokens: check.maxTokens, ...samplingFor(c.task, SAMPLING), ...requestOptions(c.task),
             onToken: () => { first ??= performance.now(); },
           });
           const t1 = performance.now();
           Object.assign(record, {
-            output: cleanOutput(result.text), rawOutput: result.text, outputTokens: result.tokenIds.length, stopReason: result.stopReason,
-            ttftMs: Math.round(first - t0), totalMs: Math.round(t1 - t0),
+            output: outputText(c.task, result), rawOutput: result.text, outputTokens: result.tokenIds.length, stopReason: result.stopReason,
+            ...(result.jsonComplete === undefined ? {} : { jsonComplete: result.jsonComplete }),
+            decodeTokPerS: result.tokenIds.length > 1 ? Number(((result.tokenIds.length - 1) / ((t1 - first) / 1000)).toFixed(2)) : null,
+            ttftMs: Math.round(first - t0), totalMs: Math.round(t1 - t0), timings: result.timings,
           });
         } catch (error) { record.error = `${error.code || 'ERROR'}: ${error.message}`; }
       }
@@ -60,7 +62,7 @@ window.runEvals = async ({ only, set } = {}) => {
   } finally { flare.dispose(); counter.free(); }
   const results = {
     schema: 1, set: params.get('set') || 'eval', promptVersion: PROMPT_VERSION, at: new Date().toISOString(), userAgent: navigator.userAgent,
-    model: { name: MODEL.name, gguf: MODEL.gguf, tokenizer: MODEL.tokenizer, license: MODEL.license },
+    model: { id: MODEL.id, name: MODEL.name, gguf: MODEL.gguf, tokenizer: MODEL.tokenizer, license: MODEL.license },
     settings: { backend, budget: BUDGET, sampling: SAMPLING }, loadMs: Math.round(loadMs),
     summary: summarise(records.map(r => ({ task: r.task, score: r.score }))), records,
   };
