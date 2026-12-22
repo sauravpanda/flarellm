@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write  # npm provenance (only used by the real publish)
+      id-token: write  # npm Trusted Publishing (OIDC) + provenance
     env:
       PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
 
@@ -64,6 +64,12 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
+      # Trusted Publishing (OIDC) needs npm >= 11.5.1; Node 22 ships npm 10.
+      - name: Upgrade npm for Trusted Publishing
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
+
       - name: Build and test browser SDK
         run: |
           npm ci --prefix flare-web
@@ -83,9 +89,12 @@ jobs:
         working-directory: flare-web
         run: npm publish --dry-run --ignore-scripts --access public
 
+      # Authenticates with npm Trusted Publishing: GitHub's OIDC token is
+      # exchanged for a short-lived publish token, so no NPM_TOKEN secret is
+      # stored. The trusted publisher (this repo + npm-publish.yml) must be
+      # configured in the package settings on npmjs.com. Provenance is
+      # generated automatically.
       - name: Publish to npm
         if: env.PUBLISH == 'true'
         working-directory: flare-web
-        run: npm publish --provenance --ignore-scripts --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --ignore-scripts --access public
