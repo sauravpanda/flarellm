@@ -552,7 +552,9 @@ impl NativeEngine {
         let pool = &self.pool;
         match catch_unwind(AssertUnwindSafe(move || match pool {
             Some(pool) => pool.install(|| f(core)),
-            None => f(core),
+            // Enter the global pool, so each of the ~200 parallel regions per
+            // token is a cheap fork instead of a cross-thread hand-off.
+            None => rayon::scope(|_| f(core)),
         })) {
             Ok(result) => result,
             Err(_) => {
