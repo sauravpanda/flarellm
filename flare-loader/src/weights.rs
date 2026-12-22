@@ -178,16 +178,17 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
 /// [`load_model_weights_zero_copy`].
 pub struct ZeroCopyWeights {
     /// f32 tensors for everything that is not packed (norms, biases, and the
-    /// embedding when it is not Q8_0). Packed tensors are empty placeholders
+    /// embedding when it has no packed CPU kernel). Packed tensors are empty placeholders
     /// with their real shapes.
     pub weights: ModelWeights,
     /// Per-layer projections, borrowed from the source. `None` if any layer
     /// has a projection in a format without a packed kernel; its f32 tensor
     /// is then loaded instead.
     pub raw_layers: Option<Vec<RawLayerWeights>>,
-    /// Packed Q8_0 token embedding, if the file stores it as Q8_0.
+    /// Packed token embedding, if the file stores it as Q8_0, Q4_0, Q4_1,
+    /// Q4_K or Q6_K.
     pub token_embedding: Option<RawWeight>,
-    /// Packed Q8_0 output projection. For tied models this shares the
+    /// Packed output projection (same formats). For tied models this shares the
     /// embedding's bytes.
     pub output: Option<RawWeight>,
 }
@@ -199,8 +200,8 @@ const OUTPUT: &str = "output.weight";
 /// the complete GGUF file (typically a memory map, see
 /// [`crate::mmap::MappedFile`]).
 ///
-/// Per-layer projections in any packed format, and a Q8_0 token embedding and
-/// output projection, are returned as views into `source`; only small f32
+/// Per-layer projections in any packed format, and a Q8_0 / Q4_0 / Q4_1 / Q4_K /
+/// Q6_K token embedding and output projection, are returned as views into `source`; only small f32
 /// tensors such as norms are decoded into owned memory. Attach the result with
 /// `Model::set_raw_weights`, `Model::set_quantized_token_embedding` and
 /// `Model::set_quantized_output_weight`. The views keep `source` alive.
@@ -228,9 +229,13 @@ pub fn load_model_weights_zero_copy(
         let shape: Vec<usize> = info.dimensions.iter().map(|&d| d as usize).collect();
         let format = crate::gguf::quant_to_weight_format(info.dtype);
         let packed = match format {
-            Some(WeightFormat::Q8_0) if info.name == TOKEN_EMBEDDING || info.name == OUTPUT => {
-                format
-            }
+            Some(
+                WeightFormat::Q8_0
+                | WeightFormat::Q4_0
+                | WeightFormat::Q4_1
+                | WeightFormat::Q4K
+                | WeightFormat::Q6K,
+            ) if info.name == TOKEN_EMBEDDING || info.name == OUTPUT => format,
             Some(_) if matmul.contains(&info.name) => format,
             _ => None,
         };

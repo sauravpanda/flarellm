@@ -116,7 +116,7 @@ pub enum EngineError {
     /// The GGUF header or weights could not be parsed.
     #[error("{0}")]
     Model(String),
-    #[error("native mobile preview supports dense Qwen3 up to 0.6B, Q8_0/F32 only")]
+    #[error("native mobile preview supports dense Qwen3 up to 1.7B with Q8_0, Q4_0, Q4_K_M (Q4_K/Q6_K) or F32 tensors")]
     UnsupportedModel,
     #[error("model has no complete packed Q8 projection weights")]
     MissingPackedWeights,
@@ -413,8 +413,8 @@ fn thread_pool(threads: Option<NonZeroUsize>) -> Result<Option<rayon::ThreadPool
 impl NativeEngine {
     /// Load a GGUF model and a `tokenizer.json`.
     ///
-    /// This preview path accepts dense Qwen3 models up to 0.6B with Q8_0/F32
-    /// tensors only. The model file is memory-mapped and its packed weights
+    /// This preview path accepts dense Qwen3 models up to 1.7B with Q8_0,
+    /// Q4_0/Q4_1, Q4_K, Q6_K or F32 tensors. The model file is memory-mapped and its packed weights
     /// are used in place, so it must not be modified or truncated while the
     /// engine is alive. Weights are paged in on first use, so the first
     /// request is slower; call this off any UI or async executor thread.
@@ -563,6 +563,27 @@ impl NativeEngine {
     }
 }
 
+/// Largest dense Qwen3 the native engine accepts (Qwen3-1.7B).
+const MAX_HIDDEN_DIM: usize = 2048;
+const MAX_INTERMEDIATE_DIM: usize = 6144;
+const MAX_LAYERS: usize = 28;
+const MAX_KV_DIM: usize = 1024;
+const MAX_VOCAB: usize = 151_936;
+
+/// Tensor formats with packed CPU kernels (F32 is for norms). Q4_K_M files
+/// mix Q4_K and Q6_K tensors; Q4_0 files keep a few Q4_1 tensors.
+fn is_supported_tensor_format(format: QuantFormat) -> bool {
+    matches!(
+        format,
+        QuantFormat::F32
+            | QuantFormat::Q8_0
+            | QuantFormat::Q4_0
+            | QuantFormat::Q4_1
+            | QuantFormat::Q4K
+            | QuantFormat::Q6K
+    )
+}
+
 impl Core {
     fn load(model_path: &Path, tokenizer_path: &Path, context: usize) -> Result<Self> {
         let model_err = |e: &dyn std::fmt::Display| EngineError::Model(e.to_string());
@@ -571,17 +592,21 @@ impl Core {
             e => model_err(&e),
         })?;
         let mut config = gguf.to_model_config().map_err(|e| model_err(&e))?;
-        // This first mobile path deliberately matches the existing tested Qwen3
-        // CPU implementation. Larger architectures need their own memory audit.
+        // The mobile path matches the tested dense Qwen3 CPU implementation, up
+        // to Qwen3-1.7B (hidden 2048, FFN 6144, 28 layers, 8 KV heads x 128).
+        // Weights stay memory-mapped, so the resident cost is dominated by the
+        // KV cache (bounded by `MAX_KV_DIM` x layers x context) and scratch.
         if config.architecture != Architecture::Qwen3
-            || config.hidden_dim > 1024
-            || config.num_layers > 28
-            || config.vocab_size > 151936
+            || config.hidden_dim > MAX_HIDDEN_DIM
+            || config.intermediate_dim > MAX_INTERMEDIATE_DIM
+            || config.num_layers > MAX_LAYERS
+            || config.num_kv_heads * config.head_dim > MAX_KV_DIM
+            || config.vocab_size > MAX_VOCAB
             || config.moe
             || gguf
                 .tensors
                 .iter()
-                .any(|t| !matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::F32))
+                .any(|t| !is_supported_tensor_format(t.dtype))
         {
             return Err(EngineError::UnsupportedModel);
         }
@@ -595,8 +620,8 @@ impl Core {
             return Err(EngineError::TokenizerVocabMismatch);
         }
         // Packed weights borrow from the memory map (zero-copy); only norms
-        // are decoded. A Q8_0 embedding and output projection stay packed and
-        // are dequantized a row at a time, bit-identical to the f32 tables.
+        // are decoded. A packed embedding and output projection stay packed and
+        // are dequantized a row at a time (bit-identical to the f32 tables).
         let loaded = load_model_weights_zero_copy(&gguf, source).map_err(|e| model_err(&e))?;
         // Never construct a model with omitted f32 matrices unless all packed
         // matrices are available to the CPU backend.

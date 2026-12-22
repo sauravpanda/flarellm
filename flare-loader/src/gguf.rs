@@ -414,9 +414,18 @@ impl GgufFile {
                     let info = self
                         .find_tensor(&name)
                         .ok_or_else(|| GgufError::TensorNotFound(name.clone()))?;
-                    if !matches!(info.dtype, QuantFormat::F32 | QuantFormat::Q8_0) {
+                    if !matches!(
+                        info.dtype,
+                        QuantFormat::F32
+                            | QuantFormat::Q8_0
+                            | QuantFormat::Q4_0
+                            | QuantFormat::Q4_1
+                            | QuantFormat::Q4K
+                            | QuantFormat::Q6K
+                    ) {
                         return Err(GgufError::InvalidFormat(
-                            "Qwen3 currently supports F32 and Q8_0 tensors only".into(),
+                            "Qwen3 supports F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K tensors only"
+                                .into(),
                         ));
                     }
                     if info.dimensions != shape.iter().map(|&n| n as u64).collect::<Vec<_>>() {

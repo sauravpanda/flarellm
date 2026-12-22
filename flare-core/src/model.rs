@@ -13,6 +13,9 @@ use crate::kv_cache::{KvCache, QuantizedKvCache};
 use crate::tensor::Tensor;
 pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
+mod packed;
+pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
+
 /// A failed GPU step must not be sampled or advance the conversation.
 #[derive(Debug, thiserror::Error)]
 pub enum ComputeError {
@@ -158,7 +161,7 @@ pub struct RawLayerWeights {
 /// the hot prefill loop.
 #[inline]
 pub fn raw_weight_cpu_dispatchable(weight: &RawWeight) -> bool {
-    matches!(weight.format, WeightFormat::Q8_0 | WeightFormat::Q4K)
+    packed::is_cpu_packed_format(weight.format)
 }
 
 /// Fused Q8_0 weight data for projections that share the same input vector.
@@ -784,8 +787,8 @@ impl ComputeBackend for CpuBackend {
     /// f32 and loops scalar `matvec` — ~4× less memory bandwidth on the Q8_0
     /// path plus keeps the hot weight bytes in L2 across batch items.
     ///
-    /// Supported formats: `Q8_0`, `Q4K`.  Other formats panic — callers must
-    /// gate on the model's actual weight format.
+    /// Supported formats: `Q8_0`, `Q4K`, `Q4_0`, `Q4_1`, `Q6K`.  Other formats panic —
+    /// callers must gate on `raw_weight_cpu_dispatchable`.
     fn batched_dequant_matmul(&self, weight: &RawWeight, input: &[f32], batch: usize) -> Vec<f32> {
         let out_rows = weight.num_rows;
         let blocks_per_row = weight.blocks_per_row;
@@ -1075,6 +1078,22 @@ impl ComputeBackend for CpuBackend {
                         in_cols,
                         &mut output[b * out_rows..(b + 1) * out_rows],
                     );
+                }
+                output
+            }
+            WeightFormat::Q4_0 | WeightFormat::Q4_1 | WeightFormat::Q6K => {
+                // One quantized input row per batch item, each through the
+                // row-parallel single-token kernel.
+                let mut output = vec![0.0f32; batch * out_rows];
+                let preq_blocks = in_cols / Q8_0_BLOCK_SIZE;
+                let mut preq = QuantizedInput {
+                    scales: vec![0.0f32; preq_blocks],
+                    quants: vec![0i8; preq_blocks * Q8_0_BLOCK_SIZE],
+                    blocks_per_row: preq_blocks,
+                };
+                for (b, out) in output.chunks_exact_mut(out_rows).enumerate() {
+                    quantize_input_q8_0_into(&input[b * in_cols..(b + 1) * in_cols], &mut preq);
+                    matvec_packed_q8_into(weight, &preq, out);
                 }
                 output
             }
@@ -1464,8 +1483,11 @@ impl Model {
         let row = token_id as usize;
         match &self.quantized_embedding {
             Some(raw) => {
-                let bytes_per_row = raw.blocks_per_row * Q8_0_BLOCK_BYTES;
-                dequant_q8_0_row_into(
+                // Shape checked by `set_quantized_token_embedding`.
+                let bytes_per_row = packed::packed_row_bytes(raw.format, dim)
+                    .expect("checked packed embedding format");
+                packed::dequant_packed_row_into(
+                    raw.format,
                     &raw.data[row * bytes_per_row..(row + 1) * bytes_per_row],
                     out,
                 );
@@ -1683,22 +1705,21 @@ impl Model {
     /// for the output projection (often the largest single matvec).
     ///
     /// Weights in a format the CPU logits path cannot dispatch (anything other
-    /// than Q8_0 / Q4_K) or with the wrong shape are ignored, leaving any
+    /// than Q8_0 / Q4_0 / Q4_1 / Q4_K / Q6_K) or with the wrong shape are ignored, leaving any
     /// previously attached output weight in place.
     pub fn set_raw_output_weight(&mut self, rw: RawWeight) {
-        let cols_per_block = match rw.format {
-            WeightFormat::Q8_0 => Q8_0_BLOCK_SIZE,
-            WeightFormat::Q4K => 256,
-            _ => {
-                log::debug!(
-                    "ignoring raw output weight in {:?}; keeping the current logits path",
-                    rw.format
-                );
-                return;
-            }
-        };
+        if !packed::is_cpu_packed_format(rw.format) {
+            log::debug!(
+                "ignoring raw output weight in {:?}; keeping the current logits path",
+                rw.format
+            );
+            return;
+        }
         if rw.num_rows != self.config.vocab_size
-            || rw.blocks_per_row * cols_per_block != self.config.hidden_dim
+            || packed::packed_cols(&rw) != self.config.hidden_dim
+            || packed::packed_row_bytes(rw.format, self.config.hidden_dim)
+                .and_then(|row| row.checked_mul(rw.num_rows))
+                .is_none_or(|len| rw.data.len() < len)
         {
             log::warn!("ignoring raw output weight with mismatched shape");
             return;
@@ -1756,7 +1777,7 @@ impl Model {
         self.raw_output_weight.is_some()
     }
 
-    /// Keep the token embedding packed as Q8_0 instead of f32.
+    /// Keep the token embedding packed (Q8_0, Q4_0, Q4_1, Q4_K or Q6_K) instead of f32.
     ///
     /// Each lookup dequantizes one row, producing exactly the values of the
     /// f32 table, so `weights.token_embedding` may then be an empty
@@ -1785,21 +1806,17 @@ impl Model {
 
     fn check_vocab_matrix(&self, rw: &RawWeight, what: &str) -> Result<(), ModelError> {
         let rows = self.config.vocab_size;
-        let blocks = self.config.hidden_dim / Q8_0_BLOCK_SIZE;
-        let valid = rw.format == WeightFormat::Q8_0
-            && blocks * Q8_0_BLOCK_SIZE == self.config.hidden_dim
-            && rw.num_rows == rows
-            && rw.blocks_per_row == blocks
-            && rows
-                .checked_mul(blocks)
-                .and_then(|n| n.checked_mul(Q8_0_BLOCK_BYTES))
-                == Some(rw.data.len());
+        let cols = self.config.hidden_dim;
+        let valid = packed::packed_row_bytes(rw.format, cols).is_some_and(|row_bytes| {
+            rw.num_rows == rows
+                && rw.blocks_per_row * rw.format.weights_per_block() == cols
+                && rows.checked_mul(row_bytes) == Some(rw.data.len())
+        });
         if valid {
             Ok(())
         } else {
             Err(ModelError::InvalidWeights(format!(
-                "{what} must be Q8_0 with {rows} rows of {} columns",
-                self.config.hidden_dim
+                "{what} must be Q8_0, Q4_0, Q4_1, Q4_K or Q6_K with {rows} rows of {cols} columns"
             )))
         }
     }
@@ -2107,23 +2124,21 @@ impl Model {
         //
         // Run all transformer layers + final RMSNorm via forward_layers().
         // The result is left in self.forward_buffers.final_normed.
-        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_q4k_output) =
+        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_packed_output) =
             self.forward_layers(token_id, pos);
         let t_logits = self.decode_tick();
 
         // Output logits: [vocab_size] = output_weight [vocab_size, dim] x normed [dim]
         // Use quantized path when raw output weight is available (bandwidth reduction).
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_q4k_output {
+            if use_packed_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
                 );
-                matvec_q4k_q8_into(
-                    &row.data,
+                matvec_packed_q8_into(
+                    row,
                     &self.forward_buffers.output_q8,
-                    row.num_rows,
-                    dim,
                     &mut self.forward_buffers.logits,
                 );
             } else if row.format == WeightFormat::Q8_0 && use_q8_output {
@@ -2297,7 +2312,7 @@ impl Model {
 
         // Run all transformer layers + final RMSNorm, leaving the result in
         // forward_buffers.final_normed. Shared with forward().
-        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_q4k_output) =
+        let (_use_raw, _use_q8_attn, _use_q8_ffn, use_q8_output, use_packed_output) =
             self.forward_layers(token_id, pos);
 
         let dim = self.config.hidden_dim;
@@ -2306,18 +2321,13 @@ impl Model {
 
         // Fused argmax output projection — no logits buffer allocation.
         let (best_idx, mut best_val) = if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_q4k_output {
+            if use_packed_output {
                 // Fused Q4_K × Q8_0 argmax: no logits buffer write, no scan.
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
                 );
-                matvec_argmax_q4k_q8_preq(
-                    &row.data,
-                    &self.forward_buffers.output_q8,
-                    row.num_rows,
-                    dim,
-                )
+                matvec_argmax_packed_q8(row, &self.forward_buffers.output_q8)
             } else if row.format == WeightFormat::Q8_0 && use_q8_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
@@ -2378,8 +2388,25 @@ impl Model {
         // slower and Qwen3-0.6B ~2x slower than the int8 SDOT kernels.  It
         // also matters for correctness: loaders may skip the f32 copies of
         // the projection matrices once packed weights are attached.
-        let use_q8 = !use_raw && raw_format == Some(WeightFormat::Q8_0);
-        let use_cpu_q4k = !use_raw && raw_format == Some(WeightFormat::Q4K);
+        //
+        // Uniform Q8_0 models take the tuned fused-Q8 path. Any other mix of
+        // CPU-dispatchable formats (Q4_K_M ships Q4_K with Q6_K tensors, Q4_0
+        // files keep a few Q4_1 tensors) dispatches per weight.
+        let (all_q8, all_packed) = self
+            .raw_weights
+            .as_deref()
+            .map_or((false, false), |layers| {
+                let mut formats = layers.iter().flat_map(|rw| {
+                    [
+                        &rw.wq, &rw.wk, &rw.wv, &rw.wo, &rw.w_gate, &rw.w_up, &rw.w_down,
+                    ]
+                    .map(|w| w.format)
+                });
+                let all_q8 = formats.clone().all(|f| f == WeightFormat::Q8_0);
+                (all_q8, formats.all(packed::is_cpu_packed_format))
+            });
+        let use_q8 = !use_raw && raw_format.is_some() && all_q8;
+        let use_cpu_packed = !use_raw && raw_format.is_some() && !all_q8 && all_packed;
 
         // The logits head (vocab × dim, the largest single matrix in small
         // models) takes its quantized kernel whenever one is attached,
@@ -2390,8 +2417,9 @@ impl Model {
             use_q8_attn: use_q8,
             use_q8_ffn: use_q8,
             use_q8_output: output_format == Some(WeightFormat::Q8_0),
-            use_cpu_q4k,
-            use_q4k_output: output_format == Some(WeightFormat::Q4K),
+            use_cpu_packed,
+            use_packed_output: output_format
+                .is_some_and(|f| f != WeightFormat::Q8_0 && packed::is_cpu_packed_format(f)),
         }
     }
 
@@ -2402,7 +2430,7 @@ impl Model {
     /// This is the shared prefix of `forward()` and `forward_greedy()`,
     /// extracted to avoid code duplication in the ~400-line layer loop.
     ///
-    /// Returns `(use_raw, use_q8_attn, use_q8_ffn, use_q8_output, use_q4k_output)`
+    /// Returns `(use_raw, use_q8_attn, use_q8_ffn, use_q8_output, use_packed_output)`
     /// so the caller can dispatch the correct output projection variant without
     /// recomputing the flags.
     #[allow(clippy::needless_range_loop)]
@@ -2427,8 +2455,8 @@ impl Model {
             use_q8_attn,
             use_q8_ffn,
             use_q8_output,
-            use_cpu_q4k,
-            use_q4k_output,
+            use_cpu_packed,
+            use_packed_output,
         } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
 
@@ -2492,7 +2520,7 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.v_data.copy_from_slice(&v_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     // Quantize the f32 normed input to Q8_0 once and reuse it
                     // across all three Q/K/V projections.
@@ -2500,25 +2528,19 @@ impl Model {
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wq.data,
+                    matvec_packed_q8_into(
+                        &rw.wq,
                         &self.forward_buffers.normed_q8,
-                        rw.wq.num_rows,
-                        dim,
                         &mut self.forward_buffers.q_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wk.data,
+                    matvec_packed_q8_into(
+                        &rw.wk,
                         &self.forward_buffers.normed_q8,
-                        rw.wk.num_rows,
-                        dim,
                         &mut self.forward_buffers.k_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wv.data,
+                    matvec_packed_q8_into(
+                        &rw.wv,
                         &self.forward_buffers.normed_q8,
-                        rw.wv.num_rows,
-                        dim,
                         &mut self.forward_buffers.v_data,
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
@@ -2702,17 +2724,15 @@ impl Model {
                     1,
                 );
                 self.forward_buffers.attn_proj.copy_from_slice(&tmp);
-            } else if use_cpu_q4k {
+            } else if use_cpu_packed {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                 quantize_input_q8_0_into(
                     &self.forward_buffers.attn_output,
                     &mut self.forward_buffers.attn_q8,
                 );
-                matvec_q4k_q8_into(
-                    &rw.wo.data,
+                matvec_packed_q8_into(
+                    &rw.wo,
                     &self.forward_buffers.attn_q8,
-                    rw.wo.num_rows,
-                    num_heads * head_dim,
                     &mut self.forward_buffers.attn_proj,
                 );
             } else if use_q8_attn {
@@ -2826,24 +2846,20 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.up.copy_from_slice(&up_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_gate.data,
+                    matvec_packed_q8_into(
+                        &rw.w_gate,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_gate.num_rows,
-                        dim,
                         &mut self.forward_buffers.gate,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_up.data,
+                    matvec_packed_q8_into(
+                        &rw.w_up,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_up.num_rows,
-                        dim,
                         &mut self.forward_buffers.up,
                     );
                 } else if use_q8_ffn {
@@ -2946,17 +2962,15 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.ffn_out.copy_from_slice(&tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.ffn_hidden,
                         &mut self.forward_buffers.ffn_hidden_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_down.data,
+                    matvec_packed_q8_into(
+                        &rw.w_down,
                         &self.forward_buffers.ffn_hidden_q8,
-                        rw.w_down.num_rows,
-                        config.intermediate_dim,
                         &mut self.forward_buffers.ffn_out,
                     );
                 } else if use_q8_ffn {
@@ -3023,7 +3037,7 @@ impl Model {
             use_q8_attn,
             use_q8_ffn,
             use_q8_output,
-            use_q4k_output,
+            use_packed_output,
         )
     }
 
@@ -3535,20 +3549,19 @@ impl Model {
         // (e.g. 128K vocab × 2048 dim × 4 bytes > 1GB), so bypass the backend.
         // When raw Q8_0 output weight is available, use Q8_0 path for ~4x bandwidth
         // reduction on the largest single matvec in the model.
-        let use_output_q4k = self
-            .raw_output_weight
-            .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q4K);
+        let use_output_packed = self.raw_output_weight.as_ref().is_some_and(|rw| {
+            rw.format != WeightFormat::Q8_0 && packed::is_cpu_packed_format(rw.format)
+        });
         let use_output_q8 = self
             .raw_output_weight
             .as_ref()
             .is_some_and(|rw| rw.format == WeightFormat::Q8_0);
         let t_lm_head = self.tick();
-        let mut logits = if use_output_q4k {
+        let mut logits = if use_output_packed {
             let row = self.raw_output_weight.as_ref().unwrap();
             let mut out = vec![0.0f32; config.vocab_size];
             let preq = quantize_input_q8_0(&normed_final);
-            matvec_q4k_q8_into(&row.data, &preq, row.num_rows, dim, &mut out);
+            matvec_packed_q8_into(row, &preq, &mut out);
             out
         } else if use_output_q8 {
             let row = self.raw_output_weight.as_ref().unwrap();
@@ -4008,20 +4021,19 @@ impl Model {
                 .rmsnorm_vec(last_x, self.weights.output_norm.data(), config.rms_norm_eps);
         record_phase!(self, t_final_norm, final_norm_ms);
 
-        let use_output_q4k = self
-            .raw_output_weight
-            .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q4K);
+        let use_output_packed = self.raw_output_weight.as_ref().is_some_and(|rw| {
+            rw.format != WeightFormat::Q8_0 && packed::is_cpu_packed_format(rw.format)
+        });
         let use_output_q8 = self
             .raw_output_weight
             .as_ref()
             .is_some_and(|rw| rw.format == WeightFormat::Q8_0);
         let t_lm_head = self.tick();
-        let mut logits = if use_output_q4k {
+        let mut logits = if use_output_packed {
             let row = self.raw_output_weight.as_ref().unwrap();
             let mut out = vec![0.0f32; config.vocab_size];
             let preq = quantize_input_q8_0(&normed_final);
-            matvec_q4k_q8_into(&row.data, &preq, row.num_rows, dim, &mut out);
+            matvec_packed_q8_into(row, &preq, &mut out);
             out
         } else if use_output_q8 {
             let row = self.raw_output_weight.as_ref().unwrap();
@@ -4161,8 +4173,8 @@ impl Model {
             use_q8_attn,
             use_q8_ffn,
             use_q8_output,
-            use_cpu_q4k,
-            use_q4k_output,
+            use_cpu_packed,
+            use_packed_output,
         } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
 
@@ -4226,31 +4238,25 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.v_data.copy_from_slice(&v_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wq.data,
+                    matvec_packed_q8_into(
+                        &rw.wq,
                         &self.forward_buffers.normed_q8,
-                        rw.wq.num_rows,
-                        dim,
                         &mut self.forward_buffers.q_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wk.data,
+                    matvec_packed_q8_into(
+                        &rw.wk,
                         &self.forward_buffers.normed_q8,
-                        rw.wk.num_rows,
-                        dim,
                         &mut self.forward_buffers.k_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wv.data,
+                    matvec_packed_q8_into(
+                        &rw.wv,
                         &self.forward_buffers.normed_q8,
-                        rw.wv.num_rows,
-                        dim,
                         &mut self.forward_buffers.v_data,
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
@@ -4425,17 +4431,15 @@ impl Model {
                     1,
                 );
                 self.forward_buffers.attn_proj.copy_from_slice(&tmp);
-            } else if use_cpu_q4k {
+            } else if use_cpu_packed {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                 quantize_input_q8_0_into(
                     &self.forward_buffers.attn_output,
                     &mut self.forward_buffers.attn_q8,
                 );
-                matvec_q4k_q8_into(
-                    &rw.wo.data,
+                matvec_packed_q8_into(
+                    &rw.wo,
                     &self.forward_buffers.attn_q8,
-                    rw.wo.num_rows,
-                    num_heads * head_dim,
                     &mut self.forward_buffers.attn_proj,
                 );
             } else if use_q8_attn {
@@ -4538,24 +4542,20 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.up.copy_from_slice(&up_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_gate.data,
+                    matvec_packed_q8_into(
+                        &rw.w_gate,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_gate.num_rows,
-                        dim,
                         &mut self.forward_buffers.gate,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_up.data,
+                    matvec_packed_q8_into(
+                        &rw.w_up,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_up.num_rows,
-                        dim,
                         &mut self.forward_buffers.up,
                     );
                 } else if let Some(ref fused_gu) = self.fused_f32_gate_up {
@@ -4630,17 +4630,15 @@ impl Model {
                     1,
                 );
                 self.forward_buffers.ffn_out.copy_from_slice(&tmp);
-            } else if use_cpu_q4k {
+            } else if use_cpu_packed {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                 quantize_input_q8_0_into(
                     &self.forward_buffers.ffn_hidden,
                     &mut self.forward_buffers.ffn_hidden_q8,
                 );
-                matvec_q4k_q8_into(
-                    &rw.w_down.data,
+                matvec_packed_q8_into(
+                    &rw.w_down,
                     &self.forward_buffers.ffn_hidden_q8,
-                    rw.w_down.num_rows,
-                    config.intermediate_dim,
                     &mut self.forward_buffers.ffn_out,
                 );
             } else if use_q8_ffn {
@@ -4699,16 +4697,14 @@ impl Model {
         );
 
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_q4k_output {
+            if use_packed_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
                 );
-                matvec_q4k_q8_into(
-                    &row.data,
+                matvec_packed_q8_into(
+                    row,
                     &self.forward_buffers.output_q8,
-                    row.num_rows,
-                    dim,
                     &mut self.forward_buffers.logits,
                 );
             } else if row.format == WeightFormat::Q8_0 && use_q8_output {
@@ -4805,8 +4801,8 @@ impl Model {
             use_q8_attn,
             use_q8_ffn,
             use_q8_output,
-            use_cpu_q4k,
-            use_q4k_output,
+            use_cpu_packed,
+            use_packed_output,
         } = self.decode_dispatch();
         let q_dim = num_heads * head_dim;
 
@@ -4868,31 +4864,25 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.v_data.copy_from_slice(&v_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.normed,
                         &mut self.forward_buffers.normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wq.data,
+                    matvec_packed_q8_into(
+                        &rw.wq,
                         &self.forward_buffers.normed_q8,
-                        rw.wq.num_rows,
-                        dim,
                         &mut self.forward_buffers.q_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wk.data,
+                    matvec_packed_q8_into(
+                        &rw.wk,
                         &self.forward_buffers.normed_q8,
-                        rw.wk.num_rows,
-                        dim,
                         &mut self.forward_buffers.k_data,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.wv.data,
+                    matvec_packed_q8_into(
+                        &rw.wv,
                         &self.forward_buffers.normed_q8,
-                        rw.wv.num_rows,
-                        dim,
                         &mut self.forward_buffers.v_data,
                     );
                 } else if let Some(ref fused_qkv) = self.fused_f32_qkv {
@@ -5068,17 +5058,15 @@ impl Model {
                     1,
                 );
                 self.forward_buffers.attn_proj.copy_from_slice(&tmp);
-            } else if use_cpu_q4k {
+            } else if use_cpu_packed {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                 quantize_input_q8_0_into(
                     &self.forward_buffers.attn_output,
                     &mut self.forward_buffers.attn_q8,
                 );
-                matvec_q4k_q8_into(
-                    &rw.wo.data,
+                matvec_packed_q8_into(
+                    &rw.wo,
                     &self.forward_buffers.attn_q8,
-                    rw.wo.num_rows,
-                    num_heads * head_dim,
                     &mut self.forward_buffers.attn_proj,
                 );
             } else if use_q8_attn {
@@ -5179,24 +5167,20 @@ impl Model {
                         1,
                     );
                     self.forward_buffers.up.copy_from_slice(&up_tmp);
-                } else if use_cpu_q4k {
+                } else if use_cpu_packed {
                     let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                     quantize_input_q8_0_into(
                         &self.forward_buffers.ffn_normed,
                         &mut self.forward_buffers.ffn_normed_q8,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_gate.data,
+                    matvec_packed_q8_into(
+                        &rw.w_gate,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_gate.num_rows,
-                        dim,
                         &mut self.forward_buffers.gate,
                     );
-                    matvec_q4k_q8_into(
-                        &rw.w_up.data,
+                    matvec_packed_q8_into(
+                        &rw.w_up,
                         &self.forward_buffers.ffn_normed_q8,
-                        rw.w_up.num_rows,
-                        dim,
                         &mut self.forward_buffers.up,
                     );
                 } else if let Some(ref fused_gu) = self.fused_f32_gate_up {
@@ -5254,17 +5238,15 @@ impl Model {
                     1,
                 );
                 self.forward_buffers.ffn_out.copy_from_slice(&tmp);
-            } else if use_cpu_q4k {
+            } else if use_cpu_packed {
                 let rw = &self.raw_weights.as_ref().unwrap()[layer_idx];
                 quantize_input_q8_0_into(
                     &self.forward_buffers.ffn_hidden,
                     &mut self.forward_buffers.ffn_hidden_q8,
                 );
-                matvec_q4k_q8_into(
-                    &rw.w_down.data,
+                matvec_packed_q8_into(
+                    &rw.w_down,
                     &self.forward_buffers.ffn_hidden_q8,
-                    rw.w_down.num_rows,
-                    config.intermediate_dim,
                     &mut self.forward_buffers.ffn_out,
                 );
             } else if use_q8_ffn {
@@ -5324,16 +5306,14 @@ impl Model {
 
         let vocab_size = config.vocab_size;
         if let Some(ref row) = self.raw_output_weight {
-            if row.format == WeightFormat::Q4K && use_q4k_output {
+            if use_packed_output {
                 quantize_input_q8_0_into(
                     &self.forward_buffers.final_normed,
                     &mut self.forward_buffers.output_q8,
                 );
-                matvec_q4k_q8_into(
-                    &row.data,
+                matvec_packed_q8_into(
+                    row,
                     &self.forward_buffers.output_q8,
-                    row.num_rows,
-                    dim,
                     &mut self.forward_buffers.logits,
                 );
             } else if row.format == WeightFormat::Q8_0 && use_q8_output {
@@ -5894,8 +5874,8 @@ struct DecodeDispatch {
     use_q8_attn: bool,
     use_q8_ffn: bool,
     use_q8_output: bool,
-    use_cpu_q4k: bool,
-    use_q4k_output: bool,
+    use_cpu_packed: bool,
+    use_packed_output: bool,
 }
 
 /// Quantize a row-major f32 matrix into GGUF Q8_0 blocks (f16 scale + 32 i8).
@@ -9632,7 +9612,10 @@ fn output_matvec_into(
     output: &mut [f32],
 ) {
     match quantized {
-        Some(q) => matvec_q8_0_dequant_into(&q.data, vec, rows, cols, output),
+        Some(q) if q.format == WeightFormat::Q8_0 => {
+            matvec_q8_0_dequant_into(&q.data, vec, rows, cols, output)
+        }
+        Some(q) => matvec_packed_q8_into(q, &quantize_input_q8_0(vec), output),
         None => matvec_into(mat, vec, rows, cols, output),
     }
 }
@@ -9646,7 +9629,12 @@ fn output_matvec(
     cols: usize,
 ) -> Vec<f32> {
     match quantized {
-        Some(q) => matvec_q8_0_dequant(&q.data, vec, rows, cols),
+        Some(q) if q.format == WeightFormat::Q8_0 => matvec_q8_0_dequant(&q.data, vec, rows, cols),
+        Some(q) => {
+            let mut output = vec![0.0f32; rows];
+            matvec_packed_q8_into(q, &quantize_input_q8_0(vec), &mut output);
+            output
+        }
         None => matvec(mat, vec, rows, cols),
     }
 }
@@ -9660,7 +9648,10 @@ fn output_argmax_f32(
     cols: usize,
 ) -> (usize, f32) {
     match quantized {
-        Some(q) => matvec_argmax_q8_0_dequant(&q.data, vec, rows, cols),
+        Some(q) if q.format == WeightFormat::Q8_0 => {
+            matvec_argmax_q8_0_dequant(&q.data, vec, rows, cols)
+        }
+        Some(q) => matvec_argmax_packed_q8(q, &quantize_input_q8_0(vec)),
         None => matvec_argmax_f32(mat, vec, rows, cols),
     }
 }
@@ -9675,8 +9666,9 @@ fn output_argmax_f32(
 //   u8[12]     (12 bytes) — packed sub-block scales + mins
 //   u8[128]    (128 bytes)— 256 4-bit quantized values (2 per byte)
 //
-// Nibble layout: low nibble → weights 0..127, high nibble → weights 128..255
-// (matching llama.cpp / our GPU shader).
+// Nibble layout (ggml): byte-group g (32 bytes) holds weights 64g..64g+32 in
+// its low nibbles and 64g+32..64g+64 in its high nibbles
+// (`dequantize_row_q4_K` in llama.cpp).
 
 const Q4K_BLOCK_VALUES: usize = 256;
 const Q4K_BLOCK_BYTES: usize = 144;
@@ -9686,11 +9678,25 @@ const Q4K_BLOCK_BYTES: usize = 144;
 fn unpack_q4k_scales(scales_raw: &[u8]) -> ([u8; 8], [u8; 8]) {
     let mut sc = [0u8; 8];
     let mut mn = [0u8; 8];
-    for i in 0..4 {
-        sc[i] = scales_raw[i] & 0x3F;
-        mn[i] = scales_raw[i + 4] & 0x3F;
-        sc[i + 4] = (scales_raw[i] >> 6) | ((scales_raw[i + 8] & 0x0F) << 2);
-        mn[i + 4] = (scales_raw[i + 4] >> 6) | ((scales_raw[i + 8] >> 4) << 2);
+    // ggml `get_scale_min_k4`: sub-blocks 0..3 use the low 6 bits of bytes
+    // 0..3 (scale) and 4..7 (min); sub-blocks 4..7 combine a nibble of bytes
+    // 8..11 with the top 2 bits of bytes 0..3 (scale) and 4..7 (min).
+    let mut by_sub_sc = [0u8; 8];
+    let mut by_sub_mn = [0u8; 8];
+    for j in 0..4 {
+        by_sub_sc[j] = scales_raw[j] & 0x3F;
+        by_sub_mn[j] = scales_raw[j + 4] & 0x3F;
+        by_sub_sc[j + 4] = (scales_raw[j + 8] & 0x0F) | ((scales_raw[j] >> 6) << 4);
+        by_sub_mn[j + 4] = (scales_raw[j + 8] >> 4) | ((scales_raw[j + 4] >> 6) << 4);
+    }
+    // Reorder into byte-group order: the kernels walk the 4 groups of 32
+    // packed bytes; group g's low nibbles are sub-block 2g and its high
+    // nibbles sub-block 2g + 1.
+    for g in 0..4 {
+        sc[g] = by_sub_sc[2 * g];
+        mn[g] = by_sub_mn[2 * g];
+        sc[g + 4] = by_sub_sc[2 * g + 1];
+        mn[g + 4] = by_sub_mn[2 * g + 1];
     }
     (sc, mn)
 }
@@ -9734,8 +9740,8 @@ fn dot_q4k_f32_scalar(row_bytes: &[u8], input: &[f32], blocks_per_row: usize) ->
                 let hi = (byte >> 4) as f32;
                 let w_lo = d_sc_lo * lo - dmin_mn_lo;
                 let w_hi = d_sc_hi * hi - dmin_mn_hi;
-                s0 += w_lo * input[input_base + j + k];
-                s1 += w_hi * input[input_base + j + k + 128];
+                s0 += w_lo * input[input_base + 2 * j + k];
+                s1 += w_hi * input[input_base + 2 * j + 32 + k];
                 k += 1;
             }
             j += 32;
@@ -9782,8 +9788,8 @@ unsafe fn dot_q4k_f32_neon(row_bytes: &[u8], input: &[f32], blocks_per_row: usiz
             let v_dmin_mn_hi = vdupq_n_f32(dmin_mn_hi);
 
             let qs_offset = sub * 32;
-            let in_lo_offset = input_base + sub * 32;
-            let in_hi_offset = input_base + sub * 32 + 128;
+            let in_lo_offset = input_base + sub * 64;
+            let in_hi_offset = input_base + sub * 64 + 32;
 
             // Process 32 bytes in two groups of 16
             for half in 0..2 {
@@ -9922,9 +9928,10 @@ pub fn matvec_q4k_into(
 // Q4_K weight × Q8_0 input matvec
 // ---------------------------------------------------------------------------
 //
-// Each Q4_K block has 256 weights split into 8 sub-blocks of 32 values
-// (sub 0..3 = low nibbles, sub 4..7 = high nibbles). These 8 sub-blocks line
-// up exactly with 8 consecutive Q8_0 input blocks of 32 values each.
+// Each Q4_K block has 256 weights split into 8 sub-blocks of 32 values, stored
+// as 4 groups of 32 bytes: group g's low nibbles are sub-block 2g and its high
+// nibbles sub-block 2g + 1 (ggml `block_q4_K`). These 8 sub-blocks line up
+// exactly with 8 consecutive Q8_0 input blocks of 32 values each.
 //
 // For sub-block `s` of Q4_K block `b`:
 //   w[i] = d * sc[s] * nibble[i] - dmin * mn[s]
@@ -9964,14 +9971,14 @@ fn dot_q4k_q8_0_scalar(
         let iq_base = block * 8 * Q8_0_BLOCK_SIZE;
         let is_base = block * 8;
 
-        // Sub-blocks 0..3: low nibbles of bytes[0..32], [32..64], [64..96], [96..128]
-        // Sub-blocks 4..7: high nibbles of the same byte groups -> weights 128..255
+        // Byte-group `sub` (bytes 32*sub..32*sub+32): low nibbles are
+        // sub-block 2*sub, high nibbles sub-block 2*sub + 1.
         for sub in 0..4 {
             let byte_off = sub * 32;
-            let in_off_lo = iq_base + sub * Q8_0_BLOCK_SIZE;
-            let in_off_hi = iq_base + (sub + 4) * Q8_0_BLOCK_SIZE;
-            let s_lo = input_q8_scales[is_base + sub];
-            let s_hi = input_q8_scales[is_base + sub + 4];
+            let in_off_lo = iq_base + 2 * sub * Q8_0_BLOCK_SIZE;
+            let in_off_hi = iq_base + (2 * sub + 1) * Q8_0_BLOCK_SIZE;
+            let s_lo = input_q8_scales[is_base + 2 * sub];
+            let s_hi = input_q8_scales[is_base + 2 * sub + 1];
 
             let mut dot_lo = 0i32;
             let mut dot_hi = 0i32;
@@ -10058,10 +10065,10 @@ unsafe fn dot_q4k_q8_0_neon(
             let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(b1));
 
             // Load corresponding Q8_0 input quants
-            let il0 = vld1q_s8(iq_base.add(group * Q8_0_BLOCK_SIZE));
-            let il1 = vld1q_s8(iq_base.add(group * Q8_0_BLOCK_SIZE + 16));
-            let ih0 = vld1q_s8(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE));
-            let ih1 = vld1q_s8(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE + 16));
+            let il0 = vld1q_s8(iq_base.add(2 * group * Q8_0_BLOCK_SIZE));
+            let il1 = vld1q_s8(iq_base.add(2 * group * Q8_0_BLOCK_SIZE + 16));
+            let ih0 = vld1q_s8(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE));
+            let ih1 = vld1q_s8(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
             // Dot products: nibble * input_q  (SDOT → int32x4)
             let dot_lo = vaddq_s32(
@@ -10082,8 +10089,8 @@ unsafe fn dot_q4k_q8_0_neon(
             let dot_lo_i32 = vaddvq_s32(dot_lo);
             let dot_hi_i32 = vaddvq_s32(dot_hi);
 
-            let s_lo = *is_base.add(group);
-            let s_hi = *is_base.add(group + 4);
+            let s_lo = *is_base.add(2 * group);
+            let s_hi = *is_base.add(2 * group + 1);
 
             let d_sc_lo = d * sc[group] as f32;
             let dmin_mn_lo = dmin * mn[group] as f32;
@@ -10154,12 +10161,12 @@ unsafe fn dot_q4k_q8_0_wasm_simd(
             let hi1 = u8x16_shr(b1, 4);
 
             // Load the matching 32-byte Q8 input chunks for both the
-            // low-nibble sub-block (group) and the high-nibble sub-block
-            // (group + 4).
-            let il0 = v128_load(iq_base.add(group * Q8_0_BLOCK_SIZE) as *const v128);
-            let il1 = v128_load(iq_base.add(group * Q8_0_BLOCK_SIZE + 16) as *const v128);
-            let ih0 = v128_load(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE) as *const v128);
-            let ih1 = v128_load(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE + 16) as *const v128);
+            // low-nibble sub-block (2 * group) and the high-nibble sub-block
+            // (2 * group + 1).
+            let il0 = v128_load(iq_base.add(2 * group * Q8_0_BLOCK_SIZE) as *const v128);
+            let il1 = v128_load(iq_base.add(2 * group * Q8_0_BLOCK_SIZE + 16) as *const v128);
+            let ih0 = v128_load(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE) as *const v128);
+            let ih1 = v128_load(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16) as *const v128);
 
             // --- SDOT-equivalent: 32 int8 × int8 -> 4 int32 partial sums ---
             // For each 16-byte chunk: extmul gives 8 int16 products; pairwise-add
@@ -10217,8 +10224,8 @@ unsafe fn dot_q4k_q8_0_wasm_simd(
                 + i32x4_extract_lane::<3>(qsum_hi_vec);
 
             // Scale fold (scalar).
-            let s_lo = *is_base.add(group);
-            let s_hi = *is_base.add(group + 4);
+            let s_lo = *is_base.add(2 * group);
+            let s_hi = *is_base.add(2 * group + 1);
             let d_sc_lo = d * sc[group] as f32;
             let dmin_mn_lo = dmin * mn[group] as f32;
             let d_sc_hi = d * sc[group + 4] as f32;
@@ -10300,10 +10307,10 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
 
             // --- Token 0 ---
             {
-                let il0 = vld1q_s8(iq0_base.add(group * Q8_0_BLOCK_SIZE));
-                let il1 = vld1q_s8(iq0_base.add(group * Q8_0_BLOCK_SIZE + 16));
-                let ih0 = vld1q_s8(iq0_base.add((group + 4) * Q8_0_BLOCK_SIZE));
-                let ih1 = vld1q_s8(iq0_base.add((group + 4) * Q8_0_BLOCK_SIZE + 16));
+                let il0 = vld1q_s8(iq0_base.add(2 * group * Q8_0_BLOCK_SIZE));
+                let il1 = vld1q_s8(iq0_base.add(2 * group * Q8_0_BLOCK_SIZE + 16));
+                let ih0 = vld1q_s8(iq0_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE));
+                let ih1 = vld1q_s8(iq0_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
                     ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
@@ -10316,8 +10323,8 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
 
-                let s_lo = *is0_base.add(group);
-                let s_hi = *is0_base.add(group + 4);
+                let s_lo = *is0_base.add(2 * group);
+                let s_hi = *is0_base.add(2 * group + 1);
 
                 let term_lo =
                     s_lo * (d_sc_lo * vaddvq_s32(dot_lo) as f32 - dmin_mn_lo * qsum_lo as f32);
@@ -10331,10 +10338,10 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
 
             // --- Token 1 ---
             {
-                let il0 = vld1q_s8(iq1_base.add(group * Q8_0_BLOCK_SIZE));
-                let il1 = vld1q_s8(iq1_base.add(group * Q8_0_BLOCK_SIZE + 16));
-                let ih0 = vld1q_s8(iq1_base.add((group + 4) * Q8_0_BLOCK_SIZE));
-                let ih1 = vld1q_s8(iq1_base.add((group + 4) * Q8_0_BLOCK_SIZE + 16));
+                let il0 = vld1q_s8(iq1_base.add(2 * group * Q8_0_BLOCK_SIZE));
+                let il1 = vld1q_s8(iq1_base.add(2 * group * Q8_0_BLOCK_SIZE + 16));
+                let ih0 = vld1q_s8(iq1_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE));
+                let ih1 = vld1q_s8(iq1_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
                     ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
@@ -10347,8 +10354,8 @@ unsafe fn dot_q4k_q8_0_2tok_neon(
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
 
-                let s_lo = *is1_base.add(group);
-                let s_hi = *is1_base.add(group + 4);
+                let s_lo = *is1_base.add(2 * group);
+                let s_hi = *is1_base.add(2 * group + 1);
 
                 let term_lo =
                     s_lo * (d_sc_lo * vaddvq_s32(dot_lo) as f32 - dmin_mn_lo * qsum_lo as f32);
@@ -10442,10 +10449,10 @@ unsafe fn dot_q4k_q8_0_4tok_neon(
                 let iq_base = iq_ptrs[ti].add(block * 8 * Q8_0_BLOCK_SIZE);
                 let is_base = is_ptrs[ti].add(block * 8);
 
-                let il0 = vld1q_s8(iq_base.add(group * Q8_0_BLOCK_SIZE));
-                let il1 = vld1q_s8(iq_base.add(group * Q8_0_BLOCK_SIZE + 16));
-                let ih0 = vld1q_s8(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE));
-                let ih1 = vld1q_s8(iq_base.add((group + 4) * Q8_0_BLOCK_SIZE + 16));
+                let il0 = vld1q_s8(iq_base.add(2 * group * Q8_0_BLOCK_SIZE));
+                let il1 = vld1q_s8(iq_base.add(2 * group * Q8_0_BLOCK_SIZE + 16));
+                let ih0 = vld1q_s8(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE));
+                let ih1 = vld1q_s8(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16));
 
                 let dot_lo = vaddq_s32(
                     ggml_vdotq_s32(vdupq_n_s32(0), lo0, il0),
@@ -10458,8 +10465,8 @@ unsafe fn dot_q4k_q8_0_4tok_neon(
                 let qsum_lo = vaddvq_s16(vaddq_s16(vpaddlq_s8(il0), vpaddlq_s8(il1))) as i32;
                 let qsum_hi = vaddvq_s16(vaddq_s16(vpaddlq_s8(ih0), vpaddlq_s8(ih1))) as i32;
 
-                let s_lo = *is_base.add(group);
-                let s_hi = *is_base.add(group + 4);
+                let s_lo = *is_base.add(2 * group);
+                let s_hi = *is_base.add(2 * group + 1);
 
                 let term_lo =
                     s_lo * (d_sc_lo * vaddvq_s32(dot_lo) as f32 - dmin_mn_lo * qsum_lo as f32);
@@ -13048,77 +13055,63 @@ mod tests {
 
     // ---- Q4_K matvec tests ----
 
+    /// Index of weight `w` (0..256) in a ggml Q4_K block: byte-group `g`,
+    /// byte `l` within it, and whether it is the high nibble. Group `g` holds
+    /// weights `64g..64g+32` in low nibbles and `64g+32..64g+64` in high ones.
+    fn q4k_position(w: usize) -> (usize, bool) {
+        let g = w / 64;
+        let high = (w % 64) >= 32;
+        (g * 32 + w % 32, high)
+    }
+
     /// Build a Q4_K block from f32 values (simple quantization for testing).
-    /// This is intentionally simple: scale = max(abs(vals)), min = 0.
-    /// All sub-blocks share the same scale, no min offset.
+    /// This is intentionally simple: one block scale, every sub-block scale 1
+    /// and min 0, laid out exactly as ggml `block_q4_K`.
     fn quantize_f32_to_q4k_block(vals: &[f32; 256]) -> [u8; 144] {
         let mut block = [0u8; 144];
-
-        // Find scale for the block: max absolute value across all 256 weights
         let amax = vals.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         let d = amax / 15.0; // 4-bit range is 0-15
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-
-        // d (f16) at bytes 0-1, dmin=0 at bytes 2-3
         let d_bits = f32_to_f16(d);
         block[0] = d_bits as u8;
         block[1] = (d_bits >> 8) as u8;
-        block[2] = 0; // dmin = 0
-        block[3] = 0;
-
-        // scales[12]: all sub-block scales = 1, all mins = 0
-        // sc[0..4] = 1 (in low 6 bits of scales_raw[0..4])
-        // mn[0..4] = 0 (in low 6 bits of scales_raw[4..8])
-        // sc[4..8] from upper bits: (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2)
-        //   so scales_raw[0..4] high 2 bits = 0, scales_raw[8..12] low 4 bits = 1 => sc[4..7] = 4? No.
-        //   Actually sc[i+4] = (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2)
-        //   We want sc[4..8] = 1 also. So (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2) = 1
-        //   Simplest: scales_raw[0..4] = 1 (low 6 bits = 1, high 2 bits = 0)
-        //   scales_raw[4..8] = 0 (mins = 0)
-        //   scales_raw[8..12]: for sc[i+4] = 1, need (0 >> 6) | ((scales_raw[i+8] & 0x0F) << 2) = 1
-        //   That means (scales_raw[i+8] & 0x0F) << 2 = 1, but 1 is not a multiple of 4.
-        //   Let's just use sc[4..8] = 0 (set scales_raw[8..12] = 0) and handle it.
-        //   Actually for simplicity: use only the first 4 sub-blocks (low nibbles give weights 0-127)
-        //   and make the high nibbles give weights that also use scale 1.
-        //
-        //   Let me just set all sub-block scales to 1 the simple way:
-        //   sc[0..4] = 1: scales_raw[0..4] = 0x01 (low 6 bits = 1)
-        //   sc[4..8] = 1: need (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2) = 1
-        //     Since scales_raw[i] >> 6 can give 0-3 and the second term gives multiples of 4,
-        //     set scales_raw[i] >> 6 = 1 => scales_raw[0..4] |= (1 << 6) = 0x41
-        //     but that changes sc[0..4] since sc[i] = scales_raw[i] & 0x3F = 1. Still 1. Good.
-        //     Then scales_raw[8..12] & 0x0F = 0.
+        // dmin = 0 (bytes 2-3). Scales: sub-blocks 0..3 take the low 6 bits
+        // of bytes 4..8, sub-blocks 4..7 the low nibble of bytes 12..16.
         for i in 0..4 {
-            block[4 + i] = 0x41; // sc[i]=1 (low 6 bits), sc[i+4] gets (0x41>>6)=1 from high bits
+            block[4 + i] = 1;
+            block[12 + i] = 1;
         }
-        // scales_raw[4..8] = 0 (mn[0..4] = 0, mn[4..8] gets 0 from both parts)
-        // scales_raw[8..12] = 0
-
-        // qs[128]: pack weights as 4-bit nibbles
-        // Low nibble → weight j (0..127), high nibble → weight j+128
-        for j in 0..128 {
-            let q_lo = (vals[j] * id + 0.5).clamp(0.0, 15.0) as u8;
-            let q_hi = (vals[j + 128] * id + 0.5).clamp(0.0, 15.0) as u8;
-            block[16 + j] = (q_lo & 0x0F) | ((q_hi & 0x0F) << 4);
+        for (w, &v) in vals.iter().enumerate() {
+            let q = (v * id + 0.5).clamp(0.0, 15.0) as u8;
+            let (byte, high) = q4k_position(w);
+            block[16 + byte] |= if high { q << 4 } else { q };
         }
-
         block
     }
 
-    /// Dequantize a Q4_K block back to f32 for comparison (uses our known-correct reference).
+    /// Dequantize a Q4_K block back to f32 for comparison: a direct port of
+    /// ggml `dequantize_row_q4_K` (independent of `unpack_q4k_scales`).
     fn dequant_q4k_block_test(block: &[u8; 144]) -> [f32; 256] {
         let mut output = [0.0f32; 256];
         let d = f16_to_f32_inline(u16::from_le_bytes([block[0], block[1]]));
         let dmin = f16_to_f32_inline(u16::from_le_bytes([block[2], block[3]]));
-        let (sc, mn) = unpack_q4k_scales(&block[4..16]);
-        let qs = &block[16..144];
-
-        for j in 0..128 {
-            let sub = j / 32;
-            let lo = (qs[j] & 0x0F) as f32;
-            let hi = (qs[j] >> 4) as f32;
-            output[j] = d * sc[sub] as f32 * lo - dmin * mn[sub] as f32;
-            output[j + 128] = d * sc[sub + 4] as f32 * hi - dmin * mn[sub + 4] as f32;
+        let q = &block[4..16];
+        let scale_min = |j: usize| -> (f32, f32) {
+            if j < 4 {
+                ((q[j] & 63) as f32, (q[j + 4] & 63) as f32)
+            } else {
+                (
+                    ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)) as f32,
+                    ((q[j + 4] >> 4) | ((q[j] >> 6) << 4)) as f32,
+                )
+            }
+        };
+        for (w, out) in output.iter_mut().enumerate() {
+            let (byte, high) = q4k_position(w);
+            let packed = block[16 + byte];
+            let nibble = if high { packed >> 4 } else { packed & 0xF };
+            let (sc, mn) = scale_min(w / 32);
+            *out = d * sc * nibble as f32 - dmin * mn;
         }
         output
     }

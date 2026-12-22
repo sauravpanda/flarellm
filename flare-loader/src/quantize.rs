@@ -164,8 +164,9 @@ pub fn dequant_iq4nl_block(block: &[u8], output: &mut [f32; 32]) {
         let byte = block[2 + i];
         let lo = KVALUES_IQ4NL[(byte & 0x0F) as usize];
         let hi = KVALUES_IQ4NL[((byte >> 4) & 0x0F) as usize];
-        output[i * 2] = lo as f32 * scale;
-        output[i * 2 + 1] = hi as f32 * scale;
+        // ggml: low nibble of qs[i] is weight i, high nibble weight i + 16.
+        output[i] = lo as f32 * scale;
+        output[i + 16] = hi as f32 * scale;
     }
 }
 
@@ -180,8 +181,9 @@ pub fn dequant_q4_0_block(block: &[u8], output: &mut [f32; 32]) {
         let byte = block[2 + i];
         let lo = (byte & 0x0F) as i8 - 8;
         let hi = ((byte >> 4) & 0x0F) as i8 - 8;
-        output[i * 2] = lo as f32 * scale;
-        output[i * 2 + 1] = hi as f32 * scale;
+        // ggml: low nibble of qs[i] is weight i, high nibble weight i + 16.
+        output[i] = lo as f32 * scale;
+        output[i + 16] = hi as f32 * scale;
     }
 }
 
@@ -248,8 +250,9 @@ pub fn dequant_q4_1_block(block: &[u8], output: &mut [f32; 32]) {
         let byte = block[4 + i];
         let lo = (byte & 0x0F) as f32;
         let hi = ((byte >> 4) & 0x0F) as f32;
-        output[i * 2] = d * lo + m;
-        output[i * 2 + 1] = d * hi + m;
+        // ggml: low nibble of qs[i] is weight i, high nibble weight i + 16.
+        output[i] = d * lo + m;
+        output[i + 16] = d * hi + m;
     }
 }
 
@@ -397,26 +400,32 @@ pub fn dequant_q4k_block(block: &[u8], output: &mut [f32; 256]) {
     let scales_raw = &block[4..16];
     let qs = &block[16..144];
 
-    // Decode the 8 scale/min pairs from 12 bytes
-    let mut sc = [0u8; 8];
-    let mut mn = [0u8; 8];
-    for i in 0..4 {
-        sc[i] = scales_raw[i] & 0x3F;
-        mn[i] = scales_raw[i + 4] & 0x3F;
-        sc[i + 4] = (scales_raw[i] >> 6) | ((scales_raw[i + 8] & 0x0F) << 2);
-        mn[i + 4] = (scales_raw[i + 4] >> 6) | ((scales_raw[i + 8] >> 4) << 2);
-    }
+    // Decode the 8 scale/min pairs from 12 bytes (ggml `get_scale_min_k4`).
+    let scale_min = |j: usize| -> (f32, f32) {
+        if j < 4 {
+            (
+                (scales_raw[j] & 0x3F) as f32,
+                (scales_raw[j + 4] & 0x3F) as f32,
+            )
+        } else {
+            (
+                ((scales_raw[j + 4] & 0x0F) | ((scales_raw[j - 4] >> 6) << 4)) as f32,
+                ((scales_raw[j + 4] >> 4) | ((scales_raw[j] >> 6) << 4)) as f32,
+            )
+        }
+    };
 
-    // First 128 values from low nibbles, second 128 from high nibbles
-    // (matching llama.cpp layout)
-    for j in 0..128 {
-        let block_idx = j / 32;
-        let low = qs[j] & 0x0F;
-        let high = (qs[j] >> 4) & 0x0F;
-
-        output[j] = d * sc[block_idx] as f32 * low as f32 - dmin * mn[block_idx] as f32;
-        output[j + 128] =
-            d * sc[block_idx + 4] as f32 * high as f32 - dmin * mn[block_idx + 4] as f32;
+    // ggml `dequantize_row_q4_K`: 4 groups of 32 bytes; group g holds
+    // weights 64g..64g+32 in its low nibbles (sub-block 2g) and
+    // 64g+32..64g+64 in its high nibbles (sub-block 2g + 1).
+    for g in 0..4 {
+        let (sc_lo, mn_lo) = scale_min(2 * g);
+        let (sc_hi, mn_hi) = scale_min(2 * g + 1);
+        for l in 0..32 {
+            let q = qs[g * 32 + l];
+            output[g * 64 + l] = d * sc_lo * (q & 0x0F) as f32 - dmin * mn_lo;
+            output[g * 64 + 32 + l] = d * sc_hi * (q >> 4) as f32 - dmin * mn_hi;
+        }
     }
 }
 
@@ -1060,21 +1069,24 @@ mod tests {
             "lo nibble=0: expected -8.0, got {}",
             output[0]
         );
+        // ggml layout: the high nibble of qs[0] is weight 16.
         assert!(
-            (output[1] - 7.0).abs() < 1e-4,
+            (output[16] - 7.0).abs() < 1e-4,
             "hi nibble=15: expected 7.0, got {}",
-            output[1]
+            output[16]
         );
         // remaining bytes are 0x88 → nibble 8-8=0
-        for (i, &v) in output[2..].iter().enumerate() {
-            assert!(v.abs() < 1e-5, "expected 0.0 at {}, got {}", i + 2, v);
+        for (i, &v) in output.iter().enumerate() {
+            if i != 0 && i != 16 {
+                assert!(v.abs() < 1e-5, "expected 0.0 at {i}, got {v}");
+            }
         }
     }
 
     #[test]
     fn test_dequant_q4_0_negative_scale() {
         // scale=-1.0 (f16 0xBC00), block[2]=0xF9: lo=9→9-8=1, hi=0xF=15→7
-        // output[0]= 1*(-1.0)=-1.0; output[1]= 7*(-1.0)=-7.0
+        // output[0]= 1*(-1.0)=-1.0; output[16]= 7*(-1.0)=-7.0 (ggml layout)
         let mut block = vec![0x00u8, 0xBC]; // f16 -1.0
         block.push(0xF9); // lo=9, hi=15
         block.extend_from_slice(&[0x88u8; 15]);
@@ -1086,9 +1098,9 @@ mod tests {
             output[0]
         );
         assert!(
-            (output[1] - (-7.0)).abs() < 1e-4,
+            (output[16] - (-7.0)).abs() < 1e-4,
             "expected -7.0, got {}",
-            output[1]
+            output[16]
         );
     }
 
@@ -1434,21 +1446,21 @@ mod tests {
 
     #[test]
     fn test_dequant_q4k_scale_upper_bits() {
-        // Test sc[i+4] decoding: sc[4] = (scales_raw[0]>>6) | ((scales_raw[8]&0x0F)<<2)
-        // scales_raw[0]=0x40 → sc[0]=0, upper 2 bits → 1; scales_raw[8]=0x01 → (0x01&0x0F)<<2=4
-        // sc[4] = 1 | 4 = 5
-        // d=1.0, dmin=0.0, qs[0]=0x30 (hi nibble=3) → output[128] = 1*5*3 = 15.0
+        // ggml get_scale_min_k4(4): sc[4] = (scales_raw[8] & 0x0F) | ((scales_raw[0] >> 6) << 4)
+        // scales_raw[0]=0x40 → 1 << 4 = 16; scales_raw[8]=0x01 → 1; sc[4] = 17.
+        // Sub-block 4 is the low nibbles of byte-group 2 (qs[64..96]) → weights 128..160.
+        // d=1.0, dmin=0.0, qs[64]=0x03 → output[128] = 17 * 3 = 51.0
         let mut block = vec![0u8; 144];
         block[0] = 0x00;
         block[1] = 0x3C; // d = 1.0
-        block[4] = 0x40; // scales_raw[0]: upper 2 bits = 01 → contributes 1 to sc[4]
-        block[12] = 0x01; // scales_raw[8]: low 4 bits = 1 → contributes 4 to sc[4]
-        block[16] = 0x30; // qs[0]: hi nibble = 3
+        block[4] = 0x40; // scales_raw[0]: top 2 bits = 01 → high bits of sc[4]
+        block[12] = 0x01; // scales_raw[8]: low 4 bits = 1 → low bits of sc[4]
+        block[16 + 64] = 0x03; // qs[64]: lo nibble = 3
         let mut output = [0.0f32; 256];
         dequant_q4k_block(&block, &mut output);
         assert!(
-            (output[128] - 15.0).abs() < 1e-4,
-            "upper-bits sc[4]: expected 15.0, got {}",
+            (output[128] - 51.0).abs() < 1e-4,
+            "upper-bits sc[4]: expected 51.0, got {}",
             output[128]
         );
     }
@@ -1473,20 +1485,24 @@ mod tests {
 
     #[test]
     fn test_dequant_q4k_second_block_idx() {
-        // sc[1] from scales_raw[1]=0x04 → sc[1]=4; d=1.0, dmin=0.0
-        // qs[32]=0x05 (lo nibble=5, block_idx=32/32=1)
-        // output[32] = 1*4*5 = 20.0
+        // sc[1] from scales_raw[1]=0x04 → sc[1]=4; d=1.0, dmin=0.0.
+        // Sub-block 1 is the high nibbles of byte-group 0, so qs[0]=0x50
+        // (hi nibble 5) gives output[32] = 1*4*5 = 20.0.
         let mut block = vec![0u8; 144];
         block[0] = 0x00;
         block[1] = 0x3C; // d = 1.0
         block[5] = 0x04; // scales_raw[1]: sc[1] = 4
-        block[48] = 0x05; // qs[32] lo nibble = 5
+        block[16] = 0x50; // qs[0] hi nibble = 5
         let mut output = [0.0f32; 256];
         dequant_q4k_block(&block, &mut output);
         assert!(
             (output[32] - 20.0).abs() < 1e-4,
             "second block_idx: expected 20.0, got {}",
             output[32]
+        );
+        assert_eq!(
+            output[0], 0.0,
+            "low nibble of qs[0] is sub-block 0 (scale 0)"
         );
     }
 
@@ -2135,8 +2151,8 @@ mod tests {
     #[test]
     fn test_dequant_q4_1_split_nibbles() {
         // d=1.0, m=0.0, block[4]=0x12 → lo nibble=2, hi nibble=1
-        // Q4_1 layout: output[i*2]=d*lo+m, output[i*2+1]=d*hi+m
-        // → output[0]=2.0, output[1]=1.0
+        // Q4_1 layout (ggml): output[i]=d*lo+m, output[i+16]=d*hi+m
+        // → output[0]=2.0, output[16]=1.0
         let mut block = vec![0u8; 20];
         block[0] = 0x00;
         block[1] = 0x3C; // f16 1.0
@@ -2149,9 +2165,9 @@ mod tests {
             output[0]
         );
         assert!(
-            (output[1] - 1.0).abs() < 1e-4,
-            "q4_1 split: output[1] = {}, expected 1.0",
-            output[1]
+            (output[16] - 1.0).abs() < 1e-4,
+            "q4_1 split: output[16] = {}, expected 1.0",
+            output[16]
         );
     }
 
@@ -4415,22 +4431,16 @@ mod tests {
 
     #[test]
     fn test_dequant_iq4nl_all_kvalues_entries() {
-        // Use 8 bytes to exercise all 16 KVALUES_IQ4NL entries in order.
-        // Byte k = (k<<4)|(k-1) for k=1..8 gives pairs (0,1),(2,3),...,(14,15).
-        // bytes: 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE; remaining=0x00.
+        // ggml layout: the low nibble of qs[i] is weight i, the high nibble
+        // weight i + 16. Low nibbles 0..16 walk every KVALUES_IQ4NL entry in
+        // order for weights 0..16; high nibbles 15..0 walk them in reverse.
         // KVALUES_IQ4NL: [-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113]
         let mut block = vec![0u8; 18];
         block[0] = 0x00;
         block[1] = 0x3C; // f16 1.0
-        block[2] = 0x10; // lo=0→-127, hi=1→-104
-        block[3] = 0x32; // lo=2→ -83, hi=3→ -65
-        block[4] = 0x54; // lo=4→ -49, hi=5→ -35
-        block[5] = 0x76; // lo=6→ -22, hi=7→ -10
-        block[6] = 0x98; // lo=8→   1, hi=9→  13
-        block[7] = 0xBA; // lo=10→ 25, hi=11→ 38
-        block[8] = 0xDC; // lo=12→ 53, hi=13→ 69
-        block[9] = 0xFE; // lo=14→ 89, hi=15→113
-                         // block[10..18] = 0 → nibble=0 → -127.0 for output[20..32]
+        for i in 0..16u8 {
+            block[2 + i as usize] = ((15 - i) << 4) | i;
+        }
         let mut output = [0.0f32; 32];
         dequant_iq4nl_block(&block, &mut output);
         let expected_first16: [f32; 16] = [
@@ -4441,6 +4451,17 @@ mod tests {
             assert!(
                 (v - exp).abs() < 1e-4,
                 "iq4nl all_kvalues output[{i}]: got {v}, expected {exp}"
+            );
+        }
+        for (i, (&v, &exp)) in output[16..]
+            .iter()
+            .zip(expected_first16.iter().rev())
+            .enumerate()
+        {
+            assert!(
+                (v - exp).abs() < 1e-4,
+                "iq4nl all_kvalues output[{}]: got {v}, expected {exp}",
+                i + 16
             );
         }
     }
