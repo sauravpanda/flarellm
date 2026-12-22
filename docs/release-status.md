@@ -76,7 +76,10 @@ keep #520 open or move that requirement into #532 §3.
 Still needed before #532 can close:
 
 1. An npm release containing the SDK (#447). Today a new consumer cannot
-   install it from npm.
+   install it from npm. The 0.3.0 publish failed for lack of an npm token; the
+   workflow now uses npm Trusted Publishing (GitHub OIDC, no secret), which
+   needs `npm-publish.yml` registered as a trusted publisher in the package's
+   npm settings before a manual `Publish to npm` run with `dry_run` unchecked.
 2. ~~Fully offline reload, with WASM, tokenizer and model all served from cache.~~
    Done: `cache: true` / `offline: true`, checked in browser CI.
 3. Reproducible measurements on named hardware: run `scripts/record_baseline.sh`

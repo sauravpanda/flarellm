@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write  # npm provenance (only used by the real publish)
+      id-token: write  # npm Trusted Publishing (OIDC) and provenance
     env:
       PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
 
@@ -62,7 +62,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+
+      # Trusted Publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      # No registry-url above: setup-node would write an .npmrc with a
+      # placeholder token, and there is no token to give it.
+      - name: Install npm with Trusted Publishing support
+        run: npm install -g npm@^11.5.1 && npm --version
 
       - name: Build and test browser SDK
         run: |
@@ -83,9 +88,11 @@ jobs:
         working-directory: flare-web
         run: npm publish --dry-run --ignore-scripts --access public
 
+      # Authenticates with npm Trusted Publishing: npm exchanges this job's
+      # GitHub OIDC token for a short-lived publish token. No NPM_TOKEN secret
+      # is used. The package's npm settings must list this repository and
+      # workflow file (npm-publish.yml) as a trusted publisher.
       - name: Publish to npm
         if: env.PUBLISH == 'true'
         working-directory: flare-web
         run: npm publish --provenance --ignore-scripts --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
