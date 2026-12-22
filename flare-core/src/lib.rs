@@ -16,10 +16,12 @@
 //! let tokens = gen.generate(&prompt, 128, None, || 0.5, |tok, _| true);
 //! ```
 
+pub mod attention;
 pub mod chat;
 pub mod config;
 pub mod decision;
 pub mod error;
+pub mod gemm;
 pub mod generate;
 pub mod json_constraint;
 pub mod kv_cache;

@@ -159,6 +159,9 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 | Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8×Q8 kernels + Q8_0 output head: 6.8–7.6 → 16.5 tok/s sustained (512 tok), 7.3–7.8 → 22.8–23.7 tok/s decode (64 tok) | `e2e_bench`, interleaved runs |
 | WASM CPU (SDK) | SmolLM2-135M Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after Q8_0 output head: decode median 13.8 → 22.3 tok/s over 4 interleaved rounds | [text assistant](examples/text-assistant/) `scripts/measure.mjs` |
 | WASM CPU | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after: 0.7–1.1 → 4.5–7.9 decode steps/s; 19-token prefill 14–23 s → 1.5–4.6 s; typed decision warm median 32.5 s → 6.5 s | browser reference runner, [QWEN3.md](QWEN3.md) |
+| Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after blocked GEMM + tiled attention: pp128 763 → 1818, pp512 426 → 2128, pp2048 126 → 1461 tok/s (2.6× / 5.8× / 11.4×) | `flare-bench`, 3 interleaved rounds, [BENCHMARKS.md](BENCHMARKS.md#cpu-prefill-blocked-gemm-and-tiled-attention-2026-12-22) |
+| Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after: pp128 210 → 716, pp512 137 → 609, pp2048 25 → 413 tok/s (3.6× / 4.4× / 16.3×) | `flare-bench`, 3 interleaved rounds |
+| WASM CPU (SDK) | SmolLM2-135M Q8_0 | Chromium 145 (arm64), M1 Max, single-threaded WASM (2026-12-22) | TTFT before → after: 128 tok 957 → 685 ms, 512 tok 6.1 → 3.2 s, 2048 tok 59.7 → 21.2 s; decode after a 2048-token prompt 16.9 → 37.6 tok/s | `run.mjs --bench`, 2 interleaved rounds |
 
 These are single-host observations, not regression gates. The April native
 numbers predate the correctness fixes in #533 and #539. Hardware and load
