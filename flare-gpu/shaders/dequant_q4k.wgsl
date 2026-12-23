@@ -4,18 +4,18 @@
 //   bytes  0-1  : d    (f16 LE overall delta)
 //   bytes  2-3  : dmin (f16 LE overall min delta)
 //   bytes  4-15 : scales[12] — 8 sub-block (scale, min) pairs encoded in 12 bytes
-//   bytes 16-143: qs[128]    — 4-bit nibbles; low nibbles → weights 0..127,
-//                              high nibbles → weights 128..255
+//   bytes 16-143: qs[128]    — 4-bit nibbles in 4 groups of 32 bytes; group g holds
+//                              weights 64g..64g+31 in its low nibbles (sub-block 2g)
+//                              and 64g+32..64g+63 in its high nibbles (sub-block 2g+1)
 //
-// Scale decoding (matches llama.cpp Q4_K):
+// Scale decoding (ggml `get_scale_min_k4`):
 //   For i in 0..4:
 //     sc[i]     = scales_raw[i]     & 0x3F
 //     mn[i]     = scales_raw[i+4]   & 0x3F
-//     sc[i+4]   = (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2)
-//     mn[i+4]   = (scales_raw[i+4] >> 6) | ((scales_raw[i+8] >>  4) << 2)
+//     sc[i+4]   = (scales_raw[i+8] & 0x0F) | ((scales_raw[i]   >> 6) << 4)
+//     mn[i+4]   = (scales_raw[i+8] >> 4)   | ((scales_raw[i+4] >> 6) << 4)
 //
-// Reconstruction: output[j]     = d * sc[j/32]   * low_nibble  - dmin * mn[j/32]
-//                 output[j+128] = d * sc[j/32+4] * high_nibble - dmin * mn[j/32+4]
+// Reconstruction: output[j] = d * sc[j/32] * nibble - dmin * mn[j/32]
 //
 // Each thread handles one block.
 
@@ -56,8 +56,8 @@ fn dequant_q4k(
         let sr_i8 = (raw[u + 3u] >> (i * 8u)) & 0xFFu;
         sc[i]      = sr_i & 0x3Fu;
         mn[i]      = sr_i4 & 0x3Fu;
-        sc[i + 4u] = (sr_i >> 6u) | ((sr_i8 & 0x0Fu) << 2u);
-        mn[i + 4u] = (sr_i4 >> 6u) | ((sr_i8 >> 4u) << 2u);
+        sc[i + 4u] = (sr_i8 & 0x0Fu) | ((sr_i >> 6u) << 4u);
+        mn[i + 4u] = (sr_i8 >> 4u) | ((sr_i4 >> 6u) << 4u);
     }
 
     // qs[128] at bytes 16-143 = raw[u+4 .. u+36]  (32 u32 = 128 bytes)
@@ -68,8 +68,10 @@ fn dequant_q4k(
         let lo_nibble = byte_val & 0x0Fu;
         let hi_nibble = (byte_val >> 4u) & 0x0Fu;
 
-        let sub = j / 32u;
-        output[out_base + j]       = d * f32(sc[sub])      * f32(lo_nibble) - dmin * f32(mn[sub]);
-        output[out_base + j + 128u] = d * f32(sc[sub + 4u]) * f32(hi_nibble) - dmin * f32(mn[sub + 4u]);
+        // Byte j is in group g: weights 32g + j (low) and 32g + j + 32 (high).
+        let g = j / 32u;
+        let pos = out_base + 32u * g + j;
+        output[pos]       = d * f32(sc[2u * g])      * f32(lo_nibble) - dmin * f32(mn[2u * g]);
+        output[pos + 32u] = d * f32(sc[2u * g + 1u]) * f32(hi_nibble) - dmin * f32(mn[2u * g + 1u]);
     }
 }
