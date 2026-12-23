@@ -517,7 +517,8 @@ heap reached 2.19 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
 ## Roadmap
 
 Statuses below describe what is delivered and tested on `main`. A closed issue
-alone does not mean a feature is supported.
+alone does not mean a feature is supported. Proposed next steps and an audit of
+the open issues are in [`docs/milestones.md`](docs/milestones.md) (draft).
 
 ### Delivered
 - [x] CPU inference with GGUF parser, sampling and tokenizer. Llama family, Qwen3 and Granite 4.2 are reference-tested
@@ -525,6 +526,8 @@ alone does not mean a feature is supported.
 - [x] Packaged browser CI: real WASM inference in Chromium, plus weekly SwiftShader WebGPU and software-Vulkan jobs (#537)
 - [x] Correctness fixes: final prompt token (#533), GGUF Q/K RoPE layout (#539), SmolLM2 tokenizer boundaries (#538), WebGPU attention limits (#536), generated JS syntax (#534)
 - [x] Qwen3-0.6B Q8_0 on native and WASM CPU (#540)
+- [x] Qwen3 up to 1.7B with Q4_0 and Q4_K_M weights on native CPU. An opt-in test compares its text with llama.cpp (#568)
+- [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API
@@ -534,6 +537,7 @@ alone does not mean a feature is supported.
 - [x] OPFS model caching: the SDK's `ModelManager` and the low-level helpers ([#394](../../issues/394), [#523](../../issues/523))
 - [x] GGUF preflight inspection, memory estimate and resumable verified downloads ([#523](../../issues/523), #547)
 - [x] Cooperative cancel that keeps the model loaded, chunked prefill, `countTokens` and per-result timings (#551)
+- [x] Fully offline browser startup ([#532](../../issues/532))
 - [x] Constrained JSON decoding with a JSON Schema subset in core, the SDK and the server ([#524](../../issues/524), #552)
 - [x] Tool calling with schema-constrained arguments in core, the SDK and the server ([TOOLS.md](TOOLS.md))
 - [x] Typed public Rust API on `NativeEngine` (#550)
@@ -544,12 +548,10 @@ alone does not mean a feature is supported.
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
-- [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
-- [ ] Non-Q8_0 quantizations end to end, especially browser Q4_0 ([#529](../../issues/529), [#441](../../issues/441))
-- [x] Fully offline browser startup ([#532](../../issues/532))
-- [ ] Measured browser performance on named hardware ([#532](../../issues/532))
+- [ ] 4-bit and other non-Q8_0 weights beyond native Qwen3: Llama-family Q4_K_M has no reference test ([#441](../../issues/441)), and the browser refuses Q4_0 ([#529](../../issues/529))
+- [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [ ] Publish the SDK in an npm release ([#447](../../issues/447))
 
 ### Not implemented
