@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::error::ModelError;
 use crate::json_constraint::{ConstraintError, JsonConstraint};
 use crate::model::Model;
 use crate::sampling::{self, SamplingParams};
@@ -193,6 +194,42 @@ impl<'a> Generator<'a> {
         let logits = output.data().to_vec();
         self.pending_logits = Some(logits.clone());
         logits
+    }
+
+    /// Like [`Self::prefill`], but processes the prompt `chunk_size` tokens at
+    /// a time and calls `keep_going` before each chunk, so a long prompt can be
+    /// abandoned. Returns `Ok(false)` when `keep_going` stopped it; reset the
+    /// model before reusing it in that case.
+    ///
+    /// The prompt's logits stay pending, so `generate(&[], ...)` or `step`
+    /// continues from here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ContextLengthExceeded`] when the prompt does not
+    /// fit in the context after the tokens already cached.
+    pub fn prefill_chunked(
+        &mut self,
+        prompt_tokens: &[u32],
+        chunk_size: usize,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> Result<bool, ModelError> {
+        let mut logits = None;
+        for chunk in prompt_tokens.chunks(chunk_size.max(1)) {
+            if !keep_going() {
+                return Ok(false);
+            }
+            logits = Some(self.model.forward_prefill_chunk(chunk)?);
+            self.tokens.extend_from_slice(chunk);
+            self.position += chunk.len();
+        }
+        if let Some(logits) = logits {
+            self.pending_logits = Some(logits.data().to_vec());
+            if self.is_speculative() {
+                self.record_prompt_ngrams();
+            }
+        }
+        Ok(true)
     }
 
     /// Record n-grams from the entire current token sequence (used after prefill).
@@ -737,6 +774,38 @@ mod tests {
         };
 
         Model::new(config, weights)
+    }
+
+    #[test]
+    fn test_prefill_chunked_matches_prefill_and_can_stop() {
+        let prompt = [1, 2, 3, 4, 5, 6, 7];
+        let params = SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        };
+        let mut whole_model = tiny_model();
+        let mut whole = Generator::new(&mut whole_model, params.clone());
+        let expected = whole.generate(&prompt, 6, None, || 0.0, |_, _| true);
+
+        let mut chunked_model = tiny_model();
+        let mut chunked = Generator::new(&mut chunked_model, params.clone());
+        assert!(chunked.prefill_chunked(&prompt, 3, || true).unwrap());
+        assert_eq!(chunked.position(), prompt.len());
+        let actual = chunked.generate(&[], 6, None, || 0.0, |_, _| true);
+        assert_eq!(actual, expected);
+
+        let mut stopped_model = tiny_model();
+        let mut stopped = Generator::new(&mut stopped_model, params);
+        let mut calls = 0;
+        let finished = stopped
+            .prefill_chunked(&prompt, 3, || {
+                calls += 1;
+                calls < 2
+            })
+            .unwrap();
+        assert!(!finished);
+        assert_eq!(stopped.position(), 3);
     }
 
     #[test]

@@ -13,8 +13,9 @@ use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio::time::timeout;
+use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tower_http::cors::{Any, CorsLayer};
 
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
@@ -65,14 +66,18 @@ enum TokenizerState {
 /// Shared server state.
 struct AppState {
     model_name: String,
-    /// The model itself, behind a Mutex for exclusive mutable access during inference.
-    model: Option<Mutex<Model>>,
+    /// The model itself, behind a Mutex for exclusive mutable access during
+    /// inference. Shared so that an inference thread can own the lock guard.
+    model: Option<Arc<Mutex<Model>>>,
     /// Tokenizer state, immutable after loading.
     tokenizer: Option<TokenizerState>,
     /// Chat template for formatting messages.
     chat_template: Option<ChatTemplate>,
     /// Token bytes for `response_format: json_schema`, built on first use.
     json_vocab: std::sync::OnceLock<Arc<TokenBytes>>,
+    /// How long a streaming client may stop reading before its request is
+    /// cancelled and the model released.
+    stall_timeout: Duration,
 }
 
 /// Build the application router. Extracted for testability.
@@ -105,7 +110,7 @@ async fn main() {
         Some(ref model_path) => match load_model_from_path(model_path, args.tokenizer.as_deref()) {
             Ok((m, t, c)) => {
                 eprintln!("Model loaded successfully");
-                (Some(Mutex::new(m)), Some(t), Some(c))
+                (Some(Arc::new(Mutex::new(m))), Some(t), Some(c))
             }
             Err(e) => {
                 eprintln!("Failed to load model: {e}");
@@ -124,6 +129,7 @@ async fn main() {
         tokenizer,
         chat_template,
         json_vocab: Default::default(),
+        stall_timeout: STREAM_STALL_TIMEOUT,
     });
 
     let addr = format!("{}:{}", args.host, port);
@@ -280,6 +286,17 @@ fn model_not_loaded_error() -> Response {
 
 /// How long a request will wait for the model lock before returning 503.
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default for [`AppState::stall_timeout`].
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SSE events buffered per streaming request. When the client reads more
+/// slowly than the model generates, generation waits instead of dropping
+/// tokens or buffering the whole reply.
+const STREAM_BUFFER_EVENTS: usize = 16;
+
+/// Prompt tokens processed between checks for a disconnected client.
+const PREFILL_CHUNK_TOKENS: usize = 128;
 
 fn bad_request(message: &str) -> Response {
     (
@@ -508,51 +525,191 @@ async fn chat_completions(
         Ok(plan) => plan,
         Err(message) => return bad_request(&message),
     };
-    let model_mutex = match &state.model {
-        Some(m) => m,
-        None => return model_not_loaded_error(),
+    let model = match &state.model {
+        Some(m) if state.tokenizer.is_some() && state.chat_template.is_some() => m.clone(),
+        _ => return model_not_loaded_error(),
     };
-    let tokenizer = match &state.tokenizer {
-        Some(t) => t,
-        None => return model_not_loaded_error(),
-    };
-    if state.chat_template.is_none() {
-        return model_not_loaded_error();
-    }
 
     // Use the client-supplied model name if present, else fall back to the
     // name the server was started with.
     let model_name = req
         .model
-        .as_deref()
-        .unwrap_or(&state.model_name)
-        .to_string();
+        .clone()
+        .unwrap_or_else(|| state.model_name.clone());
 
-    let request = Request {
-        model_name: &model_name,
-        req: &req,
-        model_mutex,
-        tokenizer,
-        plan: &plan,
-        state: &state,
-        schema: schema.as_ref(),
+    let guard = match timeout(INFERENCE_TIMEOUT, model.lock_owned()).await {
+        Ok(guard) => guard,
+        Err(_) => return server_busy_error(),
     };
-    if req.stream {
-        stream_response(request).await
+    let stream = req.stream;
+    let job = Job {
+        model_name,
+        req,
+        plan,
+        state,
+        schema,
+    };
+    if stream {
+        stream_response(job, guard).await
     } else {
-        non_stream_response(request).await
+        non_stream_response(job, guard).await
     }
 }
 
-/// Everything one chat completion needs.
-struct Request<'a> {
-    model_name: &'a str,
-    req: &'a ChatCompletionRequest,
-    model_mutex: &'a Mutex<Model>,
-    tokenizer: &'a TokenizerState,
-    plan: &'a PromptPlan,
-    state: &'a AppState,
-    schema: Option<&'a Arc<JsonSchema>>,
+/// Everything one chat completion needs, owned so that it can move to an
+/// inference thread.
+struct Job {
+    model_name: String,
+    req: ChatCompletionRequest,
+    plan: PromptPlan,
+    state: Arc<AppState>,
+    schema: Option<Arc<JsonSchema>>,
+}
+
+/// A finished generation.
+struct Completion {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    finish: &'static str,
+    /// Content and calls of a tool request, which are parsed from the whole
+    /// reply. `None` for plain requests, whose text went to `on_text`.
+    tool_reply: Option<(String, Vec<tools::ToolCall>)>,
+}
+
+enum InferenceError {
+    /// Invalid request, found before generation started.
+    BadRequest(String),
+    /// The output constraint could not be satisfied.
+    Constraint(String),
+    /// The model rejected the input.
+    Model(String),
+    /// The client went away or stopped reading.
+    Cancelled,
+}
+
+impl InferenceError {
+    fn into_response(self) -> Response {
+        match self {
+            InferenceError::BadRequest(message) => bad_request(&message),
+            InferenceError::Constraint(message) => constraint_failure(&message),
+            InferenceError::Model(message) => internal_error(&message),
+            InferenceError::Cancelled => internal_error("Generation was cancelled"),
+        }
+    }
+}
+
+fn internal_error(message: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": { "message": message, "type": "server_error", "code": 500 }
+        })),
+    )
+        .into_response()
+}
+
+impl Job {
+    /// Run the whole generation. Blocks: call it from a blocking thread.
+    ///
+    /// `on_ready` runs once the request is known to be valid, before prefill.
+    /// `on_text` gets each piece of plain-text output; returning `false`
+    /// stops. `cancelled` is polled between prefill chunks and tokens.
+    fn run(
+        &self,
+        model: &mut Model,
+        cancelled: impl Fn() -> bool,
+        on_ready: impl FnOnce(),
+        mut on_text: impl FnMut(String) -> bool,
+    ) -> Result<Completion, InferenceError> {
+        let Some(tokenizer) = &self.state.tokenizer else {
+            return Err(InferenceError::Model("No tokenizer loaded".into()));
+        };
+        let constraint = build_constraint(
+            &self.state,
+            self.schema.as_ref(),
+            &self.plan,
+            tokenizer,
+            model,
+        )
+        .map_err(InferenceError::BadRequest)?;
+        on_ready();
+
+        let mut prompt_tokens = encode_prompt(&self.plan.prompt, tokenizer);
+        // Truncate from the left if the prompt exceeds the model's context window.
+        let max_seq = model.config().max_seq_len;
+        if prompt_tokens.len() > max_seq {
+            let excess = prompt_tokens.len() - max_seq;
+            eprintln!(
+                "prompt truncated from {} to {max_seq} tokens",
+                prompt_tokens.len()
+            );
+            prompt_tokens.drain(..excess);
+        }
+
+        let params = SamplingParams {
+            temperature: self.req.temperature,
+            top_p: self.req.top_p,
+            top_k: 40,
+            repeat_penalty: self.req.repeat_penalty,
+            min_p: 0.0,
+            ..Default::default()
+        };
+        let eos_token = get_eos(tokenizer);
+        let config = model.config().clone();
+        let constrained = constraint.is_some();
+        let tool_request = self.plan.tools.is_some();
+
+        model.reset();
+        let mut gen = Generator::new(model, params);
+        gen.set_json_constraint(constraint);
+        match gen.prefill_chunked(&prompt_tokens, PREFILL_CHUNK_TOKENS, || !cancelled()) {
+            Ok(true) => {}
+            Ok(false) => return Err(InferenceError::Cancelled),
+            Err(e) => return Err(InferenceError::Model(e.to_string())),
+        }
+
+        let mut stopped = false;
+        let mut text_stream = TextStream::default();
+        let generated = gen.generate(
+            &[],
+            self.req.max_tokens,
+            eos_token,
+            make_rng(),
+            |token_id, _step| {
+                stopped = cancelled();
+                // Tool replies are parsed from the complete output.
+                if !stopped && !tool_request {
+                    if let Some(text) = text_stream.push(token_id, tokenizer) {
+                        stopped = !on_text(text);
+                    }
+                }
+                !stopped
+            },
+        );
+        if stopped {
+            return Err(InferenceError::Cancelled);
+        }
+        if let Some(error) = gen.constraint_error() {
+            return Err(InferenceError::Constraint(error.to_string()));
+        }
+
+        let (tool_reply, finish) = if tool_request {
+            let (content, calls, finish) = tool_reply(&self.plan, &gen);
+            (Some((content, calls)), finish)
+        } else {
+            let hit_eos = generated
+                .last()
+                .is_some_and(|&id| config.is_eos_token(id, eos_token));
+            let complete = gen.json_constraint().is_some_and(|c| c.is_complete());
+            (None, finish_reason(constrained, complete, hit_eos))
+        };
+        Ok(Completion {
+            prompt_tokens: prompt_tokens.len(),
+            completion_tokens: generated.len(),
+            finish,
+            tool_reply,
+        })
+    }
 }
 
 /// Encode text to tokens using the loaded tokenizer.
@@ -608,19 +765,14 @@ fn get_eos(tokenizer: &TokenizerState) -> Option<u32> {
     }
 }
 
-/// `length` when the token budget ended the response, or when a JSON
-/// constraint was set and the value is incomplete; otherwise `stop`.
-fn finish_reason(
-    constrained: bool,
-    gen: &Generator<'_>,
-    generated: usize,
-    max_tokens: usize,
-) -> &'static str {
-    let complete = gen.json_constraint().is_some_and(|c| c.is_complete());
-    if (constrained && !complete) || (!constrained && generated >= max_tokens) {
-        "length"
-    } else {
+/// `stop` when the model ended its reply (or completed the constrained JSON
+/// value); `length` when the token budget cut it off.
+fn finish_reason(constrained: bool, json_complete: bool, hit_eos: bool) -> &'static str {
+    let finished = if constrained { json_complete } else { hit_eos };
+    if finished {
         "stop"
+    } else {
+        "length"
     }
 }
 
@@ -654,228 +806,161 @@ fn server_busy_error() -> Response {
         .into_response()
 }
 
-async fn non_stream_response(request: Request<'_>) -> Response {
-    let Request {
-        model_name,
-        req,
-        model_mutex,
-        tokenizer,
-        plan,
-        state,
-        schema,
-    } = request;
-    let mut model = match timeout(INFERENCE_TIMEOUT, model_mutex.lock()).await {
-        Ok(guard) => guard,
-        Err(_) => return server_busy_error(),
-    };
-
-    let mut prompt_tokens = encode_prompt(&plan.prompt, tokenizer);
-    // Truncate from the left if the prompt exceeds the model's context window.
-    let max_seq = model.config().max_seq_len;
-    if prompt_tokens.len() > max_seq {
-        let excess = prompt_tokens.len() - max_seq;
-        eprintln!(
-            "prompt truncated from {} to {max_seq} tokens",
-            prompt_tokens.len()
-        );
-        prompt_tokens.drain(..excess);
-    }
-    let prompt_token_count = prompt_tokens.len();
-    let eos_token = get_eos(tokenizer);
-
-    let params = SamplingParams {
-        temperature: req.temperature,
-        top_p: req.top_p,
-        top_k: 40,
-        repeat_penalty: req.repeat_penalty,
-        min_p: 0.0,
-        ..Default::default()
-    };
-
-    let constraint = match build_constraint(state, schema, plan, tokenizer, &model) {
-        Ok(c) => c,
-        Err(message) => return bad_request(&message),
-    };
-    model.reset();
-    let mut rng = make_rng();
-    let mut gen = Generator::new(&mut model, params);
-    let constrained = constraint.is_some();
-    gen.set_json_constraint(constraint);
-
-    let mut collected = String::new();
-    let mut stream = TextStream::default();
-    let generated = gen.generate(
-        &prompt_tokens,
-        req.max_tokens,
-        eos_token,
-        &mut rng,
-        |token_id, _step| {
-            if let Some(text) = stream.push(token_id, tokenizer) {
+async fn non_stream_response(job: Job, mut model: OwnedMutexGuard<Model>) -> Response {
+    let (result_tx, result_rx) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut collected = String::new();
+        // The receiver is dropped with this handler when the client disconnects.
+        let result = job.run(
+            &mut model,
+            || result_tx.is_closed(),
+            || {},
+            |text| {
                 collected.push_str(&text);
+                true
+            },
+        );
+        drop(model);
+        let response = match result {
+            Ok(done) => {
+                let (content, calls) = done.tool_reply.unwrap_or((collected, Vec::new()));
+                Json(
+                    ChatCompletionResponse::new(
+                        &job.model_name,
+                        content,
+                        done.prompt_tokens,
+                        done.completion_tokens,
+                    )
+                    .with_tool_calls(&calls)
+                    .with_finish_reason(done.finish),
+                )
+                .into_response()
             }
-            true
-        },
-    );
-
-    if let Some(error) = gen.constraint_error() {
-        return constraint_failure(&error.to_string());
-    }
-    let completion_tokens = generated.len();
-    if plan.tools.is_some() {
-        let (content, calls, finish) = tool_reply(plan, &gen);
-        return Json(
-            ChatCompletionResponse::new(model_name, content, prompt_token_count, completion_tokens)
-                .with_tool_calls(&calls)
-                .with_finish_reason(finish),
-        )
-        .into_response();
-    }
-    // Truncated constrained output is reported as `length`, never `stop`.
-    let finish = finish_reason(constrained, &gen, generated.len(), req.max_tokens);
-
-    Json(
-        ChatCompletionResponse::new(model_name, collected, prompt_token_count, completion_tokens)
-            .with_finish_reason(finish),
-    )
-    .into_response()
+            Err(error) => error.into_response(),
+        };
+        let _ = result_tx.send(response);
+    });
+    // The sender is dropped without a value only if inference panicked.
+    result_rx
+        .await
+        .unwrap_or_else(|_| internal_error("Inference failed"))
 }
 
-async fn stream_response(request: Request<'_>) -> Response {
-    let Request {
-        model_name,
-        req,
-        model_mutex,
-        tokenizer,
-        plan,
-        state,
-        schema,
-    } = request;
-    let mut model = match timeout(INFERENCE_TIMEOUT, model_mutex.lock()).await {
-        Ok(guard) => guard,
-        Err(_) => return server_busy_error(),
-    };
+/// Sends SSE events from an inference thread to the response body.
+struct EventSender {
+    events: mpsc::Sender<String>,
+    runtime: tokio::runtime::Handle,
+    stall_timeout: Duration,
+}
 
-    let model_name_owned = model_name.to_string();
-    let id = format!("chatcmpl-stream-{}", rand_id());
-
-    let mut prompt_tokens = encode_prompt(&plan.prompt, tokenizer);
-    // Truncate from the left if the prompt exceeds the model's context window.
-    let max_seq = model.config().max_seq_len;
-    if prompt_tokens.len() > max_seq {
-        let excess = prompt_tokens.len() - max_seq;
-        eprintln!(
-            "prompt truncated from {} to {max_seq} tokens",
-            prompt_tokens.len()
-        );
-        prompt_tokens.drain(..excess);
-    }
-    let eos_token = get_eos(tokenizer);
-
-    let params = SamplingParams {
-        temperature: req.temperature,
-        top_p: req.top_p,
-        top_k: 40,
-        repeat_penalty: req.repeat_penalty,
-        min_p: 0.0,
-        ..Default::default()
-    };
-
-    let max_tokens = req.max_tokens;
-
-    // Collect all SSE-formatted event strings while holding the model lock.
-    // Using a Vec avoids the bounded-channel token-drop bug: a channel with
-    // capacity N would silently lose tokens after the first N are generated.
-    let mut events: Vec<String> = Vec::new();
-
-    // Role chunk: assistant turn opens with role = "assistant", no content yet.
-    let role_chunk = ChatCompletionChunk::new_role(&model_name_owned, &id);
-    if let Ok(json) = serde_json::to_string(&role_chunk) {
-        events.push(format!("data: {json}\n\n"));
-    }
-
-    // Run the actual generation, appending one SSE event per token.
-    let constraint = match build_constraint(state, schema, plan, tokenizer, &model) {
-        Ok(c) => c,
-        Err(message) => return bad_request(&message),
-    };
-    model.reset();
-    let mut rng = make_rng();
-    let mut gen = Generator::new(&mut model, params);
-    let constrained = constraint.is_some();
-    gen.set_json_constraint(constraint);
-
-    let tool_request = plan.tools.is_some();
-    let mut stream = TextStream::default();
-    let generated = gen.generate(
-        &prompt_tokens,
-        max_tokens,
-        eos_token,
-        &mut rng,
-        |token_id, _step| {
-            // Tool replies are sent after generation (see below).
-            if tool_request {
-                return true;
+impl EventSender {
+    /// Queue a `data:` event, waiting while the buffer is full. Returns `false`
+    /// when the client disconnected or stopped reading for `stall_timeout`.
+    fn send(&self, data: &impl serde::Serialize) -> bool {
+        match serde_json::to_string(data) {
+            Ok(json) => self.send_raw(&json),
+            Err(e) => {
+                eprintln!("Could not serialize a stream event: {e}");
+                false
             }
-            if let Some(text) = stream.push(token_id, tokenizer) {
-                let chunk =
-                    ChatCompletionChunk::new_delta(&model_name_owned, &id, Some(text), None);
-                if let Ok(json) = serde_json::to_string(&chunk) {
-                    events.push(format!("data: {json}\n\n"));
+        }
+    }
+
+    fn send_raw(&self, data: &str) -> bool {
+        let event = format!("data: {data}\n\n");
+        self.runtime
+            .block_on(self.events.send_timeout(event, self.stall_timeout))
+            .is_ok()
+    }
+}
+
+/// Stream the reply as SSE while a blocking thread generates it. Errors found
+/// before generation keep their HTTP status; later ones arrive as an
+/// `{"error": ...}` event, because the status has already been sent.
+async fn stream_response(job: Job, mut model: OwnedMutexGuard<Model>) -> Response {
+    let (events, body) = mpsc::channel(STREAM_BUFFER_EVENTS);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), Response>>();
+    let sender = EventSender {
+        events,
+        runtime: tokio::runtime::Handle::current(),
+        stall_timeout: job.state.stall_timeout,
+    };
+    tokio::task::spawn_blocking(move || {
+        let id = format!("chatcmpl-stream-{}", rand_id());
+        let name = job.model_name.as_str();
+        let mut ready = Some(ready_tx);
+        let result = job.run(
+            &mut model,
+            || sender.events.is_closed(),
+            || {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Ok(()));
                 }
+                // The assistant turn opens with its role and no content.
+                sender.send(&ChatCompletionChunk::new_role(name, &id));
+            },
+            |text| sender.send(&ChatCompletionChunk::new_delta(name, &id, Some(text), None)),
+        );
+        // Free the model first: the client may be slow to read the rest.
+        drop(model);
+        let done = match result {
+            Ok(done) => done,
+            Err(InferenceError::Cancelled) => return,
+            Err(error) => {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(error.into_response()));
+                    return;
+                }
+                let (message, kind) = match error {
+                    InferenceError::Constraint(m) => (m, "json_constraint_error"),
+                    InferenceError::BadRequest(m) => (m, "invalid_request_error"),
+                    InferenceError::Model(m) => (m, "server_error"),
+                    InferenceError::Cancelled => return,
+                };
+                let _ = sender.send(&serde_json::json!({
+                    "error": { "message": message, "type": kind }
+                })) && sender.send_raw("[DONE]");
+                return;
             }
-            true
-        },
-    );
-
-    if let Some(error) = gen.constraint_error() {
-        return constraint_failure(&error.to_string());
-    }
-    let finish = if tool_request {
-        // Events are buffered until generation ends anyway, so a tool reply is
-        // sent as one content delta and one delta with all complete calls.
-        let (content, calls, finish) = tool_reply(plan, &gen);
-        if !content.is_empty() {
-            let chunk = ChatCompletionChunk::new_delta(&model_name_owned, &id, Some(content), None);
-            if let Ok(json) = serde_json::to_string(&chunk) {
-                events.push(format!("data: {json}\n\n"));
+        };
+        if let Some((content, calls)) = done.tool_reply {
+            if !content.is_empty()
+                && !sender.send(&ChatCompletionChunk::new_delta(
+                    name,
+                    &id,
+                    Some(content),
+                    None,
+                ))
+            {
+                return;
+            }
+            if !calls.is_empty()
+                && !sender.send(&ChatCompletionChunk::new_tool_calls(name, &id, &calls, 0))
+            {
+                return;
             }
         }
-        if !calls.is_empty() {
-            let chunk = ChatCompletionChunk::new_tool_calls(&model_name_owned, &id, &calls, 0);
-            if let Ok(json) = serde_json::to_string(&chunk) {
-                events.push(format!("data: {json}\n\n"));
-            }
-        }
-        finish
-    } else {
-        finish_reason(constrained, &gen, generated.len(), max_tokens)
-    };
+        // Finish chunk, then the OpenAI [DONE] sentinel.
+        let finish = Some(done.finish.to_string());
+        let _ = sender.send(&ChatCompletionChunk::new_delta(name, &id, None, finish))
+            && sender.send_raw("[DONE]");
+    });
 
-    // Finish chunk (finish_reason = "stop" or "length") then the OpenAI [DONE] sentinel.
-    let done_chunk =
-        ChatCompletionChunk::new_delta(&model_name_owned, &id, None, Some(finish.to_string()));
-    if let Ok(json) = serde_json::to_string(&done_chunk) {
-        events.push(format!("data: {json}\n\n"));
+    match ready_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => return internal_error("Inference failed"),
     }
-    events.push("data: [DONE]\n\n".to_string());
-
-    // Convert the collected events into a stream the Axum Body can consume.
-    let stream = tokio_stream::iter(events.into_iter().map(Ok::<_, std::convert::Infallible>));
-    let body = Body::from_stream(stream);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::CONNECTION, "keep-alive")
-        .body(body)
-        .unwrap_or_else(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to build response",
-            )
-                .into_response()
-        })
+    let body = ReceiverStream::new(body).map(Ok::<_, std::convert::Infallible>);
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
 }
 
 fn rand_id() -> String {
@@ -901,7 +986,309 @@ mod tests {
             tokenizer: None,
             chat_template: None,
             json_vocab: Default::default(),
+            stall_timeout: STREAM_STALL_TIMEOUT,
         })
+    }
+
+    /// The untrained 128-token fixture model with one ASCII character per
+    /// token. `eos_id: None` makes generation run for exactly `max_tokens`.
+    fn loaded_state(eos_id: Option<u32>, stall_timeout: Duration) -> Arc<AppState> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../flare-loader/tests/fixtures/rope/gqa.gguf"
+        );
+        let mut reader = BufReader::new(File::open(path).unwrap());
+        let gguf = GgufFile::parse_header(&mut reader).unwrap();
+        let (weights, raw) = load_model_weights_with_raw(&gguf, &mut reader).unwrap();
+        let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
+        if let Some(raw) = raw {
+            model.set_raw_weights(raw);
+        }
+        let id_to_token: Vec<String> = (0..128u8).map(|b| (b as char).to_string()).collect();
+        let vocab = GgufVocab {
+            token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
+            scores: vec![0.0; id_to_token.len()],
+            token_types: vec![flare_loader::tokenizer::TokenType::Normal; id_to_token.len()],
+            bos_id: None,
+            eos_id,
+            vocab_size: id_to_token.len(),
+            id_to_token,
+        };
+        Arc::new(AppState {
+            model_name: "fixture".into(),
+            model: Some(Arc::new(Mutex::new(model))),
+            tokenizer: Some(TokenizerState::Gguf(vocab)),
+            chat_template: Some(ChatTemplate::ChatML),
+            json_vocab: Default::default(),
+            stall_timeout,
+        })
+    }
+
+    /// More tokens than any test could generate before it finishes.
+    const ENDLESS: usize = 1_000_000_000;
+
+    async fn send_chat(
+        state: &Arc<AppState>,
+        prompt: &str,
+        max_tokens: usize,
+        stream: bool,
+    ) -> Response {
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "stream": stream,
+        });
+        app(state.clone())
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The next SSE event's payload, or `None` at the end of the body.
+    async fn next_event(body: &mut Body) -> Option<String> {
+        let frame = timeout(Duration::from_secs(20), body.frame())
+            .await
+            .expect("no event arrived")?;
+        let data = frame.unwrap().into_data().unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let payload = text.strip_prefix("data: ").unwrap();
+        Some(payload.strip_suffix("\n\n").unwrap().to_string())
+    }
+
+    fn delta(event: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(event).unwrap()["choices"][0].clone()
+    }
+
+    async fn assert_model_released(state: &Arc<AppState>) {
+        let model = state.model.as_ref().unwrap();
+        let _guard = timeout(Duration::from_secs(20), model.lock())
+            .await
+            .expect("the model was not released");
+    }
+
+    async fn assert_healthy(state: &Arc<AppState>) {
+        let health =
+            app(state.clone()).oneshot(Request::get("/health").body(Body::empty()).unwrap());
+        let resp = timeout(Duration::from_secs(20), health)
+            .await
+            .expect("health was blocked by inference")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_stream_delivers_content_during_generation_and_stops_on_disconnect() {
+        let state = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let resp = send_chat(&state, "Hi", ENDLESS, true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut body = resp.into_body();
+
+        let role = delta(&next_event(&mut body).await.unwrap());
+        assert_eq!(role["delta"]["role"], "assistant");
+        let content = delta(&next_event(&mut body).await.unwrap());
+        assert!(content["delta"]["content"].is_string());
+        // Generation cannot have finished, so it still owns the model.
+        let model = state.model.as_ref().unwrap();
+        assert!(model.try_lock().is_err());
+        assert_healthy(&state).await;
+
+        drop(body);
+        assert_model_released(&state).await;
+        // The model is usable again.
+        let resp = send_chat(&state, "Hi", 3, false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_slow_consumer_gets_every_token_in_order() {
+        let state = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let max_tokens = STREAM_BUFFER_EVENTS * 4;
+        let resp = send_chat(&state, "Hi", max_tokens, false).await;
+        let whole = resp.into_body().collect().await.unwrap().to_bytes();
+        let whole: serde_json::Value = serde_json::from_slice(&whole).unwrap();
+        assert_eq!(whole["choices"][0]["finish_reason"], "length");
+        let expected = whole["choices"][0]["message"]["content"].as_str().unwrap();
+        assert_eq!(expected.len(), max_tokens);
+
+        let mut body = send_chat(&state, "Hi", max_tokens, true).await.into_body();
+        let mut events = Vec::new();
+        while let Some(event) = next_event(&mut body).await {
+            events.push(event);
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        assert_eq!(events.pop().as_deref(), Some("[DONE]"));
+        assert_eq!(delta(&events.pop().unwrap())["finish_reason"], "length");
+        assert_eq!(delta(&events.remove(0))["delta"]["role"], "assistant");
+        let text: String = events
+            .iter()
+            .map(|e| delta(e)["delta"]["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(text, expected);
+    }
+
+    #[tokio::test]
+    async fn test_stalled_client_releases_model() {
+        let state = loaded_state(None, Duration::from_millis(50));
+        // Keep the connection open without reading from it.
+        let resp = send_chat(&state, "Hi", ENDLESS, true).await;
+        assert_model_released(&state).await;
+        drop(resp);
+    }
+
+    #[tokio::test]
+    async fn test_non_stream_keeps_server_responsive_and_stops_on_disconnect() {
+        let state = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let request = tokio::spawn({
+            let state = state.clone();
+            async move { send_chat(&state, "Hi", ENDLESS, false).await }
+        });
+        while state.model.as_ref().unwrap().try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        assert_healthy(&state).await;
+        assert!(!request.is_finished());
+        // Dropping the handler is what a client disconnect does.
+        request.abort();
+        assert_model_released(&state).await;
+    }
+
+    /// A client closing its real TCP connection cancels both kinds of request.
+    #[tokio::test]
+    async fn test_closed_connection_releases_model() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let app = app(state.clone());
+            async move { axum::serve(listener, app).await }
+        });
+        for stream in [true, false] {
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": ENDLESS,
+                "stream": stream,
+            })
+            .to_string();
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: localhost\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            client.write_all(body.as_bytes()).await.unwrap();
+            if stream {
+                let mut received = String::new();
+                while !received.contains("\"content\"") {
+                    let mut buf = [0; 1024];
+                    let n = client.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "connection closed early: {received}");
+                    received.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            } else {
+                while state.model.as_ref().unwrap().try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            drop(client);
+            assert_model_released(&state).await;
+        }
+        server.abort();
+    }
+
+    async fn stream_events(state: &Arc<AppState>, body: serde_json::Value) -> Vec<String> {
+        let resp = app(state.clone())
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let mut events = Vec::new();
+        while let Some(event) = next_event(&mut body).await {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn test_streamed_json_schema_and_tool_calls() {
+        let state = loaded_state(Some(0), STREAM_STALL_TIMEOUT);
+        let events = stream_events(
+            &state,
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.0,
+                "stream": true,
+                "response_format": {"type": "json_schema", "json_schema": {
+                    "schema": {"enum": ["yes"]}
+                }},
+            }),
+        )
+        .await;
+        let n = events.len();
+        let text: String = events[1..n - 2]
+            .iter()
+            .map(|e| delta(e)["delta"]["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(text.trim(), "\"yes\"");
+        assert_eq!(delta(&events[n - 2])["finish_reason"], "stop");
+        assert_eq!(events[n - 1], "[DONE]");
+
+        let events = stream_events(
+            &state,
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.0,
+                "stream": true,
+                "parallel_tool_calls": false,
+                "tool_choice": "required",
+                "tools": [{"type": "function", "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {
+                        "to": {"enum": ["me"]}
+                    }, "required": ["to"], "additionalProperties": false},
+                }}],
+            }),
+        )
+        .await;
+        assert_eq!(events.len(), 4, "{events:?}");
+        let call = &delta(&events[1])["delta"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "ping");
+        assert_eq!(call["arguments"], "{\"to\":\"me\"}");
+        assert_eq!(delta(&events[2])["finish_reason"], "tool_calls");
+        assert_eq!(events[3], "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn test_eos_is_stop_even_on_the_last_budgeted_token() {
+        let state = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let first = send_chat(&state, "Hi", 1, false).await;
+        let first = first.into_body().collect().await.unwrap().to_bytes();
+        let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(first["choices"][0]["finish_reason"], "length");
+        let token = first["choices"][0]["message"]["content"].as_str().unwrap();
+        let eos = u32::from(token.as_bytes()[0]);
+
+        // Same greedy token, now configured as EOS.
+        let state = loaded_state(Some(eos), STREAM_STALL_TIMEOUT);
+        let reply = send_chat(&state, "Hi", 1, false).await;
+        let reply = reply.into_body().collect().await.unwrap().to_bytes();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+        assert_eq!(reply["choices"][0]["message"]["content"], "");
     }
 
     async fn post_chat(body: serde_json::Value) -> (StatusCode, serde_json::Value) {
