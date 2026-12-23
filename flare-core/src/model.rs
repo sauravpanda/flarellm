@@ -1587,6 +1587,12 @@ pub struct Model {
     /// quantized cache; reads from the CPU attention path use the quantized
     /// version for ~8x memory savings on long contexts.
     quantized_kv_cache: Option<QuantizedKvCache>,
+    /// The tokens behind the leading entries of `kv_cache`, from position 0,
+    /// that full CPU forward passes wrote. Entries after them came from passes
+    /// that leave the CPU cache incomplete (GPU-resident decode, layer
+    /// skipping). `None` when the content is unknown. See
+    /// [`Self::retain_kv_prefix`].
+    kv_tokens: Option<Vec<u32>>,
     backend: Box<dyn ComputeBackend>,
     /// Pre-allocated buffers for the forward() hot path to avoid per-token
     /// heap allocations. Initialized in `new()`.
@@ -1716,6 +1722,7 @@ impl Model {
             quantized_output: None,
             kv_cache,
             quantized_kv_cache,
+            kv_tokens: Some(Vec::new()),
             backend,
             forward_buffers,
             layers_loaded: None,
@@ -1806,6 +1813,7 @@ impl Model {
     /// will use the fused dequant+matvec shaders instead of the f32 projection
     /// matrices, saving memory bandwidth.
     pub fn set_raw_weights(&mut self, raw: Vec<RawLayerWeights>) {
+        self.kv_tokens = None;
         // Build fused Q8_0 weights by concatenating bytes for shared-input
         // projections. This is done once at load time so forward() can use
         // a single matvec call instead of 3 (QKV) or 2 (gate/up).
@@ -2059,6 +2067,7 @@ impl Model {
 
     /// Remove raw weights and fused weight data, reverting to the f32 weight path.
     pub fn clear_raw_weights(&mut self) {
+        self.kv_tokens = None;
         self.raw_weights = None;
         self.fused_weights = None;
     }
@@ -2080,6 +2089,7 @@ impl Model {
     ///
     /// Returns the previous backend.
     pub fn set_backend(&mut self, backend: Box<dyn ComputeBackend>) -> Box<dyn ComputeBackend> {
+        self.kv_tokens = None;
         let backend = if self.config.architecture == Architecture::Qwen3 {
             if backend.supports_gpu_forward() {
                 log::warn!("Qwen3 uses CPU: resident GPU Q/K normalization is not implemented");
@@ -2134,6 +2144,7 @@ impl Model {
     }
 
     pub fn kv_cache_mut(&mut self) -> &mut KvCache {
+        self.kv_tokens = None;
         &mut self.kv_cache
     }
 
@@ -2142,6 +2153,52 @@ impl Model {
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.clear();
         }
+        self.kv_tokens = Some(Vec::new());
+    }
+
+    /// Note that a full forward pass is about to add `token` at `pos` to the
+    /// KV cache. Call before `kv_cache.advance()`.
+    fn record_kv_token(&mut self, token: u32, pos: usize) {
+        let len = self.kv_cache.len();
+        match &mut self.kv_tokens {
+            Some(tokens) if tokens.len() == len && pos == len && len < self.config.max_seq_len => {
+                tokens.push(token);
+            }
+            // Out of order, after an unrecorded entry, or evicting the oldest.
+            known => *known = None,
+        }
+    }
+
+    /// Keep the cached context that `prompt` starts with and drop the rest,
+    /// returning how many prompt tokens are already processed. Continue with
+    /// [`Self::forward_prefill_chunk`] on `prompt[reused..]`.
+    ///
+    /// The comparison uses the tokens that were actually processed, so an
+    /// edited history or a different chat template keeps only the part before
+    /// the first difference. At least one prompt token is always left, because
+    /// its logits are needed.
+    ///
+    /// Returns 0 and resets the cache when nothing can be reused: no common
+    /// prefix, a full context (older entries may have been evicted), 2-bit KV
+    /// quantization, or weights or a backend changed since the last reset.
+    pub fn retain_kv_prefix(&mut self, prompt: &[u32]) -> usize {
+        let usable =
+            self.quantized_kv_cache.is_none() && self.kv_cache.len() < self.config.max_seq_len;
+        let reused = match &self.kv_tokens {
+            Some(tokens) if usable => tokens
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(prompt.len().saturating_sub(1)),
+            _ => 0,
+        };
+        if reused == 0 {
+            self.reset();
+        } else {
+            self.truncate_kv_cache(reused);
+        }
+        reused
     }
 
     /// Run a dummy forward pass to warm caches and initialize thread pools.
@@ -2176,6 +2233,9 @@ impl Model {
         if adapter.layers.is_empty() {
             return Err(LoraError::EmptyAdapter);
         }
+
+        // Cached K/V came from the old weights.
+        self.kv_tokens = None;
 
         let scale = adapter.alpha / adapter.rank as f32;
         let rank = adapter.rank;
@@ -2609,6 +2669,7 @@ impl Model {
     /// recomputing the flags.
     #[allow(clippy::needless_range_loop)]
     fn forward_layers(&mut self, token_id: u32, pos: usize) -> (bool, bool, bool, bool, bool) {
+        self.record_kv_token(token_id, pos);
         let config = &self.config;
         let dim = config.hidden_dim;
         let head_dim = config.head_dim;
@@ -3719,6 +3780,7 @@ impl Model {
                     v_slice,
                 );
             }
+            self.record_kv_token(tokens[t], start_pos + t);
             self.kv_cache.advance();
             if let Some(ref mut qkv) = self.quantized_kv_cache {
                 qkv.advance();
@@ -4196,6 +4258,7 @@ impl Model {
                     v_slice,
                 );
             }
+            self.record_kv_token(tokens[t], t);
             self.kv_cache.advance();
             if let Some(ref mut qkv) = self.quantized_kv_cache {
                 qkv.advance();
@@ -4274,6 +4337,7 @@ impl Model {
     /// The model becomes usable for [`forward_partial`](Self::forward_partial)
     /// as soon as at least one layer is loaded.
     pub fn load_layer_weights(&mut self, layer_idx: usize, weights: LayerWeights) {
+        self.kv_tokens = None;
         assert!(
             layer_idx < self.config.num_layers,
             "layer_idx {layer_idx} out of range (model has {} layers)",
@@ -5536,6 +5600,9 @@ impl Model {
         self.kv_cache.truncate_to(target_len);
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.truncate_to(target_len);
+        }
+        if let Some(tokens) = &mut self.kv_tokens {
+            tokens.truncate(self.kv_cache.len());
         }
     }
 }
