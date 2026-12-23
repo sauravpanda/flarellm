@@ -183,6 +183,58 @@ background load. `benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json`
 is a worked example: it shows that the SmolLM2 drop from ~175 to 54 tok/s in
 `BENCHMARK_HISTORY.md` was a hardware change, not a code regression.
 
+### Llama-3.2-1B-Instruct: Q4_K_M vs Q8_0 (2026-12-23, provisional)
+
+Pinned files from `./scripts/download_q4k_model.sh` (`q4_k_m`: 808 MB,
+`q8_0`: 1.32 GB). Apple M1 Max, 64 GiB, macOS, rustc 1.92.0, 8 threads,
+`flare-bench -p 128,512 -n 64 -r 3`, five interleaved rounds. **Provisional:**
+the machine was shared (1-minute load average 12–55, all samples in
+`benchmarks/native/2026-12-23-apple-m1-max-llama32-q4km.json`). Median of the
+five round medians, with their range:
+
+| test | Q8_0 | Q4_K_M | Q4_K_M / Q8_0 |
+|---|---:|---:|---:|
+| prefill 128 tokens (tok/s) | 501 (382–508) | 113 (23–117) | 0.23× |
+| prefill 512 tokens (tok/s) | 496 (433–523) | 120 (108–125) | 0.24× |
+| decode 64 tokens (tok/s) | 52.2 (51.3–55.8) | 52.6 (47.7–53.7) | 1.01× |
+| load, file cache warm (s) | 1.24 | 1.17 | |
+| peak RSS, `flare-bench` (keeps f32 copies) | 9.05 GiB | 7.93 GiB | |
+| peak RSS, memory-mapped loader, 2048-token context | 2.03 GiB | 0.83 GiB | |
+
+The first Q4_K_M round coincided with a load spike (55), which explains its
+23 tok/s. `flare-bench`, `flare-cli` and `flare-server` use the copying loader;
+the memory-mapped figure is for `load_model_weights_zero_copy`, 64 decoded
+tokens.
+
+**Q4_K_M decodes as fast as Q8_0 but prefills about four times slower.** Matrix
+products take 1.08 s of a 1.12 s profiled 128-token prefill. Per operation,
+Q8_0 → Q4_K_M: gate/up (all Q4_K) 102 → 507 ms, down (half Q6_K) 71 → 345 ms,
+Q/K/V 26 → 155 ms, attention output 20 → 73 ms. Q4_K already goes through the
+blocked GEMM, but its row kernel unpacks nibbles and scales again for every
+group of four tokens. Q6_K has no batched kernel and runs one token at a time.
+In decode each matrix product is within 20% of the other format, and both total
+18.5 ms per token.
+
+Quality, `compare_quants` (six short texts written for this: English and
+German prose, code, a word problem and a dialogue; 723 predicted tokens; a
+sanity check, not an evaluation):
+
+| | Q8_0 | Q4_K_M |
+|---|---:|---:|
+| mean negative log-likelihood (nats/token) | 2.070 | 2.093 (+0.023) |
+| perplexity | 7.93 | 8.11 (+2.3%) |
+| same top token as Q8_0 | | 91.6% |
+| mean KL divergence from Q8_0 (nats) | | 0.035 |
+
+```bash
+cargo run --release -p flarellm-loader --example compare_quants -- \
+  models/llama-3.2-1b-instruct-q8_0.gguf models/llama-3.2-1b-instruct-q4_k_m.gguf \
+  /path/to/tokenizer.json
+```
+
+Every greedy token over four prompts matches llama.cpp for both files
+([fixture README](flare-loader/tests/fixtures/q4km/README.md)).
+
 ### CPU prefill: blocked GEMM and tiled attention (2026-12-22)
 
 Prefill used to run each projection as a sequence of 2- or 4-token matvec
