@@ -6,30 +6,29 @@
 // Q3_K block layout (110 bytes per block, 256 weights per block):
 //   bytes   0-31:  hmask[32]  — high bit (bit 2) for each weight, 8 per byte
 //   bytes  32-95:  qs[64]     — low 2 bits, 4 weights per byte
-//   bytes  96-107: scales[12] — 8 sub-block scales (6-bit) via kmask transform
+//   bytes  96-107: scales[12] — 16 sub-block scales (6-bit), one per 16 weights
 //   bytes 108-109: d (f16 LE)
 //
 // 110 bytes is not u32-aligned.  The Rust caller pads the raw byte buffer to the
 // nearest 4-byte multiple before upload.  Weights are accessed via byte-offset
 // helpers that extract individual bytes from the u32 storage array.
 //
-// Scale decoding (kmask transform, b = block bytes 96..108):
-//   scales[0..3] : (b[k] & 0x0F) | (((b[8+k]  >> 4) & 3) << 4) − 32  for k in 0..3
-//   scales[4..7] : (b[k] & 0x0F) | (((b[8+k-4] >> 6) & 3) << 4) − 32  for k in 4..7
-//   i.e. scales[k+4] = (b[k+4] & 0x0F) | (((b[8+k] >> 6) & 3) << 4) − 32
+// Scale decoding (b = block bytes 96..108), for i in 0..16:
+//   low       = i < 8 ? b[i] & 0x0F : b[i-8] >> 4
+//   high      = (b[8 + i%4] >> (2*(i/4))) & 3
+//   scales[i] = (low | (high << 4)) − 32
 //
 // Weight reconstruction:
-//   8 sub-blocks, each 32 weights.  Indexed as oi=0..1 (outer), si=0..3 (inner).
-//   scale_idx = oi*4 + si
-//   m = 1 << scale_idx  — hmask bit selector (bits cycle through bit 0..7 of each byte)
-//   shift = si*2        — bit position in qs byte for this sub-block
+//   8 runs of 32 weights.  Indexed as oi=0..1 (outer), si=0..3 (inner).
+//   m = 1 << (oi*4 + si) — hmask bit selector (bits cycle through bit 0..7 of each byte)
+//   shift = si*2        — bit position in qs byte for this run
 //   For l in 0..32:
 //     qs_byte   = block byte at 32 + oi*32 + l
 //     low2      = (qs_byte >> shift) & 3
 //     hmask_bit = (block byte at l) & m
 //     sub       = if hmask_bit != 0 { 0 } else { 4 }
 //     q         = i32(low2) - sub   — range [−4, 3]
-//     w         = d * scales[scale_idx] * q
+//     w         = d * scales[oi*8 + si*2 + l/16] * q
 //
 // One workgroup per (output row, batch item). 64 threads stride over blocks;
 // a tree reduction over workgroup-shared memory accumulates partial sums.
@@ -90,23 +89,19 @@ fn dequant_matvec_q3k(
         let d_packed = read_byte(bb + 108u) | (read_byte(bb + 109u) << 8u);
         let d = unpack2x16float(d_packed).x;
 
-        // Decode 8 scales from block bytes 96..108 using kmask transform.
-        var scales: array<i32, 8>;
-        for (var k = 0u; k < 4u; k = k + 1u) {
-            let bk  = read_byte(bb + 96u + k);
-            let bk4 = read_byte(bb + 96u + k + 4u);
-            let bk8 = read_byte(bb + 96u + k + 8u);
-            scales[k]      = i32((bk  & 0x0Fu) | (((bk8 >> 4u) & 3u) << 4u)) - 32;
-            scales[k + 4u] = i32((bk4 & 0x0Fu) | (((bk8 >> 6u) & 3u) << 4u)) - 32;
+        // Decode 16 scales from block bytes 96..108.
+        var scales: array<i32, 16>;
+        for (var i = 0u; i < 16u; i = i + 1u) {
+            let low  = (read_byte(bb + 96u + i % 8u) >> ((i / 8u) * 4u)) & 0x0Fu;
+            let high = (read_byte(bb + 104u + i % 4u) >> ((i / 4u) * 2u)) & 3u;
+            scales[i] = i32(low | (high << 4u)) - 32;
         }
 
-        // 8 sub-blocks: oi in 0..1 (outer), si in 0..3 (inner), 32 weights each.
+        // 8 runs of 32 weights: oi in 0..1 (outer), si in 0..3 (inner).
         for (var oi = 0u; oi < 2u; oi = oi + 1u) {
             for (var si = 0u; si < 4u; si = si + 1u) {
-                let scale_idx = oi * 4u + si;
-                let m         = 1u << scale_idx; // hmask bit selector
-                let shift     = si * 2u;         // bit position in qs byte
-                let d_scale   = d * f32(scales[scale_idx]);
+                let m     = 1u << (oi * 4u + si); // hmask bit selector
+                let shift = si * 2u;              // bit position in qs byte
 
                 for (var l = 0u; l < 32u; l = l + 1u) {
                     // qs byte: block byte at 32 + oi*32 + l
@@ -119,6 +114,7 @@ fn dequant_matvec_q3k(
                     let q   = i32(low2) - sub; // range [-4, 3]
 
                     let w_idx = oi * 128u + si * 32u + l;
+                    let d_scale = d * f32(scales[w_idx / 16u]);
                     acc = acc + d_scale * f32(q) * vec[vec_base + w_idx];
                 }
             }

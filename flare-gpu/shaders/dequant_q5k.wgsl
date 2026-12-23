@@ -4,16 +4,13 @@
 //   bytes  0-1  : d    (f16 LE)
 //   bytes  2-3  : dmin (f16 LE)
 //   bytes  4-15 : scales[12] — 8 (scale, min) pairs, same 6-bit encoding as Q4_K
-//   bytes 16-47 : qh[32]    — one high bit per weight; qh[j/8] bit (j%8) = 5th bit
-//                             of weight j; qh[(j+128)/8] bit (j%8) = 5th bit of weight j+128
-//   bytes 48-175: ql[128]   — low 4 bits per weight; ql[j] & 0xF = lo nibble (weight j),
-//                             ql[j] >> 4 = hi nibble (weight j+128)
+//   bytes 16-47 : qh[32]    — high bits; bit w/32 of qh[w%32] is the 5th bit of weight w
+//   bytes 48-175: ql[128]   — low 4 bits in 4 groups of 32 bytes; group g holds
+//                             weights 64g..64g+31 in its low nibbles (sub-block 2g)
+//                             and 64g+32..64g+63 in its high nibbles (sub-block 2g+1)
 //
-// Weight reconstruction:
-//   q_lo  = (ql[j] & 0x0F) | ((qh[j/8] >> (j%8)) & 1) << 4)    — 5-bit value
-//   q_hi  = ((ql[j] >> 4) & 0x0F) | (((qh[(j+128)/8] >> (j%8)) & 1) << 4)
-//   output[j]     = d * sc[j/32]   * q_lo - dmin * mn[j/32]
-//   output[j+128] = d * sc[j/32+4] * q_hi - dmin * mn[j/32+4]
+// Reconstruction: output[j] = d * sc[j/32] * q - dmin * mn[j/32]
+//   where q = nibble | (high bit << 4)
 //
 // Scale decoding: identical to Q4_K (scales_raw[0..12] in bytes 4-15).
 // Each thread handles one block.
@@ -56,38 +53,30 @@ fn dequant_q5k(
         let sr_i8 = (raw[u + 3u] >> (i * 8u)) & 0xFFu;
         sc[i]      = sr_i & 0x3Fu;
         mn[i]      = sr_i4 & 0x3Fu;
-        sc[i + 4u] = (sr_i >> 6u) | ((sr_i8 & 0x0Fu) << 2u);
-        mn[i + 4u] = (sr_i4 >> 6u) | ((sr_i8 >> 4u) << 2u);
+        sc[i + 4u] = (sr_i8 & 0x0Fu) | ((sr_i >> 6u) << 4u);
+        mn[i + 4u] = (sr_i8 >> 4u) | ((sr_i4 >> 6u) << 4u);
     }
 
     // qh at raw[u+4 .. u+12]  (8 u32 = 32 bytes, bytes 16-47 of block)
     // ql at raw[u+12 .. u+44] (32 u32 = 128 bytes, bytes 48-175 of block)
     let out_base = block_idx * 256u;
+    // Each ql byte yields a low-nibble and a high-nibble weight; qh holds the 5th bits.
+    // Byte j is in group g = j / 32: weights 32g + j (low) and 32g + j + 32 (high).
     for (var j = 0u; j < 128u; j = j + 1u) {
-        // ql[j]: u32 index u+12+j/4, byte (j%4)
-        let ql_u32  = raw[u + 12u + j / 4u];
-        let ql_byte = (ql_u32 >> ((j % 4u) * 8u)) & 0xFFu;
-        let lo_nibble = ql_byte & 0x0Fu;
-        let hi_nibble = (ql_byte >> 4u) & 0x0Fu;
+        let ql_byte = (raw[u + 12u + j / 4u] >> ((j % 4u) * 8u)) & 0xFFu;
+        let g = j / 32u;
+        let l = j % 32u;
 
-        // qh bit for weight j (lo):  qh byte at index j/8, bit (j%8).
-        //   qh byte j/8 is in u32[4 + j/32], at byte-within-u32 = (j/8) % 4.
-        let qh_lo_u32  = raw[u + 4u + j / 32u];
-        let qh_lo_byte = (qh_lo_u32 >> (((j / 8u) % 4u) * 8u)) & 0xFFu;
-        let qh_lo_bit  = (qh_lo_byte >> (j % 8u)) & 1u;
+        // Bits 2g (low) and 2g+1 (high) of qh byte l.
+        let qh_bits = raw[u + 4u + l / 4u] >> ((l % 4u) * 8u + 2u * g);
+        let q_lo = (ql_byte & 0x0Fu) | ((qh_bits & 1u) << 4u);
+        let q_hi = (ql_byte >> 4u) | (((qh_bits >> 1u) & 1u) << 4u);
 
-        // qh bit for weight j+128 (hi): qh byte at index j/8+16, bit (j%8).
-        //   qh byte (j/8+16) is in u32[8 + j/32], same byte-within-u32 = (j/8) % 4.
-        let qh_hi_u32  = raw[u + 8u + j / 32u];
-        let qh_hi_byte = (qh_hi_u32 >> (((j / 8u) % 4u) * 8u)) & 0xFFu;
-        let qh_hi_bit  = (qh_hi_byte >> (j % 8u)) & 1u;
+        let w_lo = d * f32(sc[2u * g])      * f32(q_lo) - dmin * f32(mn[2u * g]);
+        let w_hi = d * f32(sc[2u * g + 1u]) * f32(q_hi) - dmin * f32(mn[2u * g + 1u]);
 
-        // Assemble 5-bit quantized values.
-        let q_lo = lo_nibble | (qh_lo_bit << 4u);
-        let q_hi = hi_nibble | (qh_hi_bit << 4u);
-        let sub  = j / 32u;
-
-        output[out_base + j]        = d * f32(sc[sub])      * f32(q_lo) - dmin * f32(mn[sub]);
-        output[out_base + j + 128u] = d * f32(sc[sub + 4u]) * f32(q_hi) - dmin * f32(mn[sub + 4u]);
+        let pos = out_base + 32u * g + j;
+        output[pos]       = w_lo;
+        output[pos + 32u] = w_hi;
     }
 }

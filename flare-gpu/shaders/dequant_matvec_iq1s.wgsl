@@ -21,7 +21,8 @@
 //       signed_byte = int8(iq1s_grid[grid_idx][j])  — value ∈ {-1, 0, +1}
 //       weight = dl * (f32(signed_byte) + delta)
 //
-// 50 bytes is not u32-aligned. Rust caller pads to 52 bytes before upload.
+// Blocks are packed back to back. 50 bytes is not u32-aligned, so weights are read
+// by byte offset and the Rust caller pads the whole buffer to a multiple of 4.
 //
 // Bindings:
 //   binding 0: raw    — packed IQ1_S weight data (u32-padded)
@@ -614,12 +615,12 @@ fn dequant_matvec_iq1s(
 
     var acc = 0.0f;
 
-    // 52 bytes per block (50 padded to u32 multiple). Threads stride across blocks.
+    // Threads stride across blocks.
     for (var b = tid; b < params.num_blocks_per_row; b = b + 64u) {
         if b >= params.num_blocks_per_row { break; }
 
-        // Byte offset of this block (52 bytes per padded block).
-        let bb = (row * params.num_blocks_per_row + b) * 52u;
+        // Byte offset of this block (50 bytes per block).
+        let bb = (row * params.num_blocks_per_row + b) * 50u;
 
         let d_bits = read_u16(bb);
         let d = f16_to_f32(d_bits);
