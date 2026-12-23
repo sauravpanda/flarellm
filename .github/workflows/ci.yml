@@ -33,6 +33,31 @@ jobs:
       - name: Validate frozen decision-scoring experiment
         run: python3 -m unittest discover -s evaluations/decision/scoring -p 'test_*.py'
 
+  # The i8mm (SMMLA) prefill GEMM kernel is selected on CPUs with FEAT_I8MM
+  # (Apple M2 and later, recent phones, Neoverse V/N2). Developer machines
+  # without it never execute it, so run the core tests on an ARM runner that
+  # has it, and fail if it does not rather than silently testing SDOT only.
+  test-arm-i8mm:
+    name: Test (aarch64 Linux, i8mm)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require FEAT_I8MM
+        run: |
+          grep -m1 -E '^(Features|flags)' /proc/cpuinfo
+          if ! grep -m1 '^Features' /proc/cpuinfo | grep -qw i8mm; then
+            echo "::error::this runner lacks i8mm, so the SMMLA GEMM kernel would not be tested"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: flare-core tests with the SMMLA kernel required
+        env:
+          FLARE_REQUIRE_GEMM_KERNEL: Smmla
+        run: |
+          cargo test --release -p flarellm-core --lib required_gemm_kernel -- --nocapture
+          cargo test --release -p flarellm-core --lib
+
   fmt:
     name: Format
     runs-on: ubuntu-24.04

@@ -358,26 +358,22 @@ pub trait ComputeBackend: Send + Sync {
         head_dim: usize,
         attn_softcap: f32,
     ) -> Vec<f32> {
-        // CPU fallback: iterate over positions and call the per-position GQA.
-        let q_dim = num_heads * head_dim;
-        let kv_dim = num_kv_heads * head_dim;
-        let mut output = vec![0.0f32; seq_len * q_dim];
-        for t in 0..seq_len {
-            let q_t = &q[t * q_dim..(t + 1) * q_dim];
-            let k_t = &k[0..(t + 1) * kv_dim];
-            let v_t = &v[0..(t + 1) * kv_dim];
-            let attn_t = cpu_grouped_query_attention(
-                q_t,
-                k_t,
-                v_t,
+        // CPU fallback: tiled causal attention, parallel over heads.
+        let mut output = vec![0.0f32; seq_len * num_heads * head_dim];
+        crate::attention::causal_attention(
+            q,
+            k,
+            v,
+            crate::attention::AttentionShape {
+                n_q: seq_len,
+                n_kv: seq_len,
                 num_heads,
                 num_kv_heads,
                 head_dim,
-                t + 1,
-                attn_softcap,
-            );
-            output[t * q_dim..(t + 1) * q_dim].copy_from_slice(&attn_t);
-        }
+                softcap: attn_softcap,
+            },
+            &mut output,
+        );
         output
     }
 
@@ -673,6 +669,10 @@ pub trait ComputeBackend: Send + Sync {
 /// Default CPU compute backend. Uses optimized scalar loops.
 pub struct CpuBackend;
 
+/// Elements below which batched row-wise ops (norm, RoPE) stay serial.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+const PARALLEL_ROW_OP_MIN: usize = 1 << 15;
+
 /// Dispatch a 2-token Q8_0 matmul into the platform's best paired kernel.
 ///
 /// Centralised here so the rayon-parallel and serial loops in
@@ -704,6 +704,57 @@ fn pair_dispatch(
 }
 
 impl ComputeBackend for CpuBackend {
+    /// Row-parallel on native (and wasm32 with `wasm_threads`); the per-row
+    /// arithmetic is the same `rmsnorm_into` the decode path uses.
+    fn batched_rmsnorm(
+        &self,
+        input: &[f32],
+        weight: &[f32],
+        dim: usize,
+        batch: usize,
+        eps: f32,
+    ) -> Vec<f32> {
+        let mut output = vec![0.0f32; batch * dim];
+        let norm = |(x, o): (&[f32], &mut [f32])| rmsnorm_into(x, weight, eps, o);
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+        if batch * dim >= PARALLEL_ROW_OP_MIN {
+            use rayon::prelude::*;
+            input
+                .par_chunks(dim)
+                .zip(output.par_chunks_mut(dim))
+                .for_each(norm);
+            return output;
+        }
+        input.chunks(dim).zip(output.chunks_mut(dim)).for_each(norm);
+        output
+    }
+
+    /// Token-parallel version of the default; same per-token `apply_rope`.
+    fn batched_rope(
+        &self,
+        inp: &[f32],
+        num_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        start_pos: usize,
+        theta: f32,
+    ) -> Vec<f32> {
+        let stride = num_heads * head_dim;
+        let mut output = inp[..seq_len * stride].to_vec();
+        let freqs = rope_inv_freqs(head_dim, theta);
+        let rope = |(t, row): (usize, &mut [f32])| {
+            apply_rope_freqs(row, num_heads, head_dim, start_pos + t, &freqs)
+        };
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+        if seq_len * stride >= PARALLEL_ROW_OP_MIN {
+            use rayon::prelude::*;
+            output.par_chunks_mut(stride).enumerate().for_each(rope);
+            return output;
+        }
+        output.chunks_mut(stride).enumerate().for_each(rope);
+        output
+    }
+
     fn matmul(&self, a: &Tensor, b: &Tensor, output: &mut Tensor) {
         let a_shape = a.shape();
         let b_shape = b.shape();
@@ -803,167 +854,29 @@ impl ComputeBackend for CpuBackend {
         );
 
         match weight.format {
-            WeightFormat::Q8_0 => {
+            WeightFormat::Q8_0 if batch >= crate::gemm::MIN_BATCH => {
                 let mut output = vec![0.0f32; batch * out_rows];
-
-                // Pre-quantize every batch input row up front.  All matmul tiles
-                // below read from this preq array, so each input row is
-                // quantized exactly once regardless of which tile-shape (quad /
-                // pair / single) lands on it.  The kernels that follow write
-                // directly into per-tile output slices, so we drop the
-                // scratch+memcpy buffers (`quad_out` / `pair_out`) entirely.
-                // Quantize all batch input rows up front.  Each row is an
-                // independent map; we run it serially because quantization is
-                // cheap (one f32 pass per row) and the rayon spawn cost
-                // exceeds the per-row work for typical prefill batches.
-                let mk_preq = |b: usize| {
-                    let mut preq = QuantizedInput {
-                        scales: vec![0.0f32; blocks_per_row],
-                        quants: vec![0i8; blocks_per_row * Q8_0_BLOCK_SIZE],
+                let acts = crate::gemm::PackedActivations::new(input, batch, in_cols);
+                crate::gemm::gemm_q8_0(&weight.data, out_rows, &acts, &mut output);
+                output
+            }
+            WeightFormat::Q8_0 => batched_q8_0_matvec_tiles(weight, input, batch),
+            WeightFormat::Q4K if batch >= crate::gemm::MIN_BATCH => {
+                let mut output = vec![0.0f32; batch * out_rows];
+                let acts = crate::gemm::PackedActivations::new(input, batch, in_cols);
+                let row_bytes = blocks_per_row * Q4K_BLOCK_BYTES;
+                let data = &weight.data;
+                if data.len() < out_rows * row_bytes {
+                    return output;
+                }
+                crate::gemm::gemm_rows(out_rows, row_bytes, &acts, &mut output, |r, g| {
+                    q4k_q8_row_x4(
+                        &data[r * row_bytes..(r + 1) * row_bytes],
+                        &acts,
+                        g,
                         blocks_per_row,
-                    };
-                    quantize_input_q8_0_into(&input[b * in_cols..(b + 1) * in_cols], &mut preq);
-                    preq
-                };
-                let preqs: Vec<QuantizedInput> = (0..batch).map(mk_preq).collect();
-
-                #[cfg(target_arch = "aarch64")]
-                let has_smmla = std::arch::is_aarch64_feature_detected!("i8mm");
-
-                // Decide the tile partitioning up front so each section writes
-                // into a non-overlapping output range:
-                //   [0 .. quad_tiles*4)               : 4-token SMMLA tiles
-                //   [quad_end .. quad_end + pair_tiles*2) : 2-token pair tiles
-                //   [pair_end .. batch)               : trailing 1-token
-                #[cfg(target_arch = "aarch64")]
-                let quad_tiles = if has_smmla { batch / 4 } else { 0 };
-                #[cfg(not(target_arch = "aarch64"))]
-                let quad_tiles = 0usize;
-                let quad_end = quad_tiles * 4;
-                let pair_tiles = (batch - quad_end) / 2;
-                let pair_end = quad_end + pair_tiles * 2;
-
-                // 4-token SMMLA tiles.  Independent across tiles so we hand
-                // the work to rayon on native (M-series 10 cores idle during
-                // the previous serial loop).  Gate parallelism on
-                // `out_rows >= PARALLEL_TILE_THRESHOLD`: small projections
-                // (e.g. K/V heads at 192 rows on SmolLM2-135M) take less per
-                // tile than the rayon spawn cost, so we run them serially.
-                // The threshold catches the dominant matmuls (gate/up at
-                // 1536 rows, down/Q/attn_out at 576) and skips the small
-                // kv-projection cases.  On wasm32 this branch is unreachable
-                // (quad_tiles = 0).
-                #[cfg(not(target_arch = "wasm32"))]
-                const PARALLEL_TILE_THRESHOLD: usize = 384;
-                #[cfg(target_arch = "aarch64")]
-                if quad_tiles > 0 {
-                    let weight_data = &weight.data;
-                    let preqs_ref = &preqs;
-                    if out_rows >= PARALLEL_TILE_THRESHOLD {
-                        use rayon::prelude::*;
-                        output[..quad_end * out_rows]
-                            .par_chunks_mut(4 * out_rows)
-                            .enumerate()
-                            .for_each(|(tile, out_chunk)| {
-                                let b = tile * 4;
-                                matvec_q8_0_preq_quad_into(
-                                    weight_data,
-                                    [
-                                        &preqs_ref[b],
-                                        &preqs_ref[b + 1],
-                                        &preqs_ref[b + 2],
-                                        &preqs_ref[b + 3],
-                                    ],
-                                    out_rows,
-                                    out_chunk,
-                                );
-                            });
-                    } else {
-                        for (tile, out_chunk) in output[..quad_end * out_rows]
-                            .chunks_mut(4 * out_rows)
-                            .enumerate()
-                        {
-                            let b = tile * 4;
-                            matvec_q8_0_preq_quad_into(
-                                weight_data,
-                                [
-                                    &preqs_ref[b],
-                                    &preqs_ref[b + 1],
-                                    &preqs_ref[b + 2],
-                                    &preqs_ref[b + 3],
-                                ],
-                                out_rows,
-                                out_chunk,
-                            );
-                        }
-                    }
-                }
-
-                // 2-token tiles (aarch64 SDOT pair, wasm32 simd128 pair, scalar
-                // fallback elsewhere).  Same parallel-by-tile pattern; on
-                // wasm32 / non-aarch64 the loop runs serially because rayon's
-                // worker pool either has no extra threads or isn't compiled in.
-                if pair_tiles > 0 {
-                    let weight_data = &weight.data;
-                    let preqs_ref = &preqs;
-                    let pair_section = &mut output[quad_end * out_rows..pair_end * out_rows];
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        if out_rows >= PARALLEL_TILE_THRESHOLD {
-                            use rayon::prelude::*;
-                            pair_section
-                                .par_chunks_mut(2 * out_rows)
-                                .enumerate()
-                                .for_each(|(tile, out_chunk)| {
-                                    let b = quad_end + tile * 2;
-                                    pair_dispatch(
-                                        weight_data,
-                                        &preqs_ref[b],
-                                        &preqs_ref[b + 1],
-                                        out_rows,
-                                        out_chunk,
-                                    );
-                                });
-                        } else {
-                            for (tile, out_chunk) in
-                                pair_section.chunks_mut(2 * out_rows).enumerate()
-                            {
-                                let b = quad_end + tile * 2;
-                                pair_dispatch(
-                                    weight_data,
-                                    &preqs_ref[b],
-                                    &preqs_ref[b + 1],
-                                    out_rows,
-                                    out_chunk,
-                                );
-                            }
-                        }
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        for (tile, out_chunk) in pair_section.chunks_mut(2 * out_rows).enumerate() {
-                            let b = quad_end + tile * 2;
-                            pair_dispatch(
-                                weight_data,
-                                &preqs_ref[b],
-                                &preqs_ref[b + 1],
-                                out_rows,
-                                out_chunk,
-                            );
-                        }
-                    }
-                }
-
-                // Trailing single token (odd batch).
-                if pair_end < batch {
-                    let b = pair_end;
-                    matvec_q8_0_preq_into(
-                        &weight.data,
-                        &preqs[b],
-                        out_rows,
-                        &mut output[b * out_rows..(b + 1) * out_rows],
-                    );
-                }
+                    )
+                });
                 output
             }
             WeightFormat::Q4K => {
@@ -1105,6 +1018,215 @@ impl ComputeBackend for CpuBackend {
     }
 }
 
+/// One Q4_K weight row against four packed Q8_0 tokens: the 4-token NEON
+/// kernel on aarch64, else the single-token SIMD128 / scalar kernel per token.
+#[inline]
+fn q4k_q8_row_x4(
+    row: &[u8],
+    acts: &crate::gemm::PackedActivations,
+    g: usize,
+    blocks_per_row: usize,
+) -> [f32; 4] {
+    let toks: [(&[i8], &[f32]); 4] = std::array::from_fn(|i| acts.token(g, i));
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; `row` holds `blocks_per_row`
+        // super-blocks and each token `blocks_per_row * 8` Q8_0 blocks.
+        unsafe {
+            dot_q4k_q8_0_4tok_neon(
+                row,
+                [toks[0].1, toks[1].1, toks[2].1, toks[3].1],
+                [toks[0].0, toks[1].0, toks[2].0, toks[3].0],
+                blocks_per_row,
+            )
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with simd128; shapes as above.
+        toks.map(|(q, s)| unsafe { dot_q4k_q8_0_wasm_simd(row, s, q, blocks_per_row) })
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        toks.map(|(q, s)| dot_q4k_q8_0_scalar(row, s, q, blocks_per_row))
+    }
+}
+
+/// Q8_0 batched matmul as a sequence of 4-/2-/1-token matvec tiles.
+///
+/// Each tile streams the whole weight matrix, so this is only the right
+/// shape for small batches; [`CpuBackend::batched_dequant_matmul`] sends
+/// batches of [`crate::gemm::MIN_BATCH`] or more to the blocked GEMM in
+/// [`crate::gemm`]. Public so benchmarks can compare the two.
+pub fn batched_q8_0_matvec_tiles(weight: &RawWeight, input: &[f32], batch: usize) -> Vec<f32> {
+    let out_rows = weight.num_rows;
+    let blocks_per_row = weight.blocks_per_row;
+    let in_cols = blocks_per_row * Q8_0_BLOCK_SIZE;
+    debug_assert_eq!(input.len(), batch * in_cols);
+    let mut output = vec![0.0f32; batch * out_rows];
+
+    // Pre-quantize every batch input row up front.  All matmul tiles
+    // below read from this preq array, so each input row is
+    // quantized exactly once regardless of which tile-shape (quad /
+    // pair / single) lands on it.  The kernels that follow write
+    // directly into per-tile output slices, so we drop the
+    // scratch+memcpy buffers (`quad_out` / `pair_out`) entirely.
+    // Quantize all batch input rows up front.  Each row is an
+    // independent map; we run it serially because quantization is
+    // cheap (one f32 pass per row) and the rayon spawn cost
+    // exceeds the per-row work for typical prefill batches.
+    let mk_preq = |b: usize| {
+        let mut preq = QuantizedInput {
+            scales: vec![0.0f32; blocks_per_row],
+            quants: vec![0i8; blocks_per_row * Q8_0_BLOCK_SIZE],
+            blocks_per_row,
+        };
+        quantize_input_q8_0_into(&input[b * in_cols..(b + 1) * in_cols], &mut preq);
+        preq
+    };
+    let preqs: Vec<QuantizedInput> = (0..batch).map(mk_preq).collect();
+
+    #[cfg(target_arch = "aarch64")]
+    let has_smmla = std::arch::is_aarch64_feature_detected!("i8mm");
+
+    // Decide the tile partitioning up front so each section writes
+    // into a non-overlapping output range:
+    //   [0 .. quad_tiles*4)               : 4-token SMMLA tiles
+    //   [quad_end .. quad_end + pair_tiles*2) : 2-token pair tiles
+    //   [pair_end .. batch)               : trailing 1-token
+    #[cfg(target_arch = "aarch64")]
+    let quad_tiles = if has_smmla { batch / 4 } else { 0 };
+    #[cfg(not(target_arch = "aarch64"))]
+    let quad_tiles = 0usize;
+    let quad_end = quad_tiles * 4;
+    let pair_tiles = (batch - quad_end) / 2;
+    let pair_end = quad_end + pair_tiles * 2;
+
+    // 4-token SMMLA tiles.  Independent across tiles so we hand
+    // the work to rayon on native (M-series 10 cores idle during
+    // the previous serial loop).  Gate parallelism on
+    // `out_rows >= PARALLEL_TILE_THRESHOLD`: small projections
+    // (e.g. K/V heads at 192 rows on SmolLM2-135M) take less per
+    // tile than the rayon spawn cost, so we run them serially.
+    // The threshold catches the dominant matmuls (gate/up at
+    // 1536 rows, down/Q/attn_out at 576) and skips the small
+    // kv-projection cases.  On wasm32 this branch is unreachable
+    // (quad_tiles = 0).
+    #[cfg(not(target_arch = "wasm32"))]
+    const PARALLEL_TILE_THRESHOLD: usize = 384;
+    #[cfg(target_arch = "aarch64")]
+    if quad_tiles > 0 {
+        let weight_data = &weight.data;
+        let preqs_ref = &preqs;
+        if out_rows >= PARALLEL_TILE_THRESHOLD {
+            use rayon::prelude::*;
+            output[..quad_end * out_rows]
+                .par_chunks_mut(4 * out_rows)
+                .enumerate()
+                .for_each(|(tile, out_chunk)| {
+                    let b = tile * 4;
+                    matvec_q8_0_preq_quad_into(
+                        weight_data,
+                        [
+                            &preqs_ref[b],
+                            &preqs_ref[b + 1],
+                            &preqs_ref[b + 2],
+                            &preqs_ref[b + 3],
+                        ],
+                        out_rows,
+                        out_chunk,
+                    );
+                });
+        } else {
+            for (tile, out_chunk) in output[..quad_end * out_rows]
+                .chunks_mut(4 * out_rows)
+                .enumerate()
+            {
+                let b = tile * 4;
+                matvec_q8_0_preq_quad_into(
+                    weight_data,
+                    [
+                        &preqs_ref[b],
+                        &preqs_ref[b + 1],
+                        &preqs_ref[b + 2],
+                        &preqs_ref[b + 3],
+                    ],
+                    out_rows,
+                    out_chunk,
+                );
+            }
+        }
+    }
+
+    // 2-token tiles (aarch64 SDOT pair, wasm32 simd128 pair, scalar
+    // fallback elsewhere).  Same parallel-by-tile pattern; on
+    // wasm32 / non-aarch64 the loop runs serially because rayon's
+    // worker pool either has no extra threads or isn't compiled in.
+    if pair_tiles > 0 {
+        let weight_data = &weight.data;
+        let preqs_ref = &preqs;
+        let pair_section = &mut output[quad_end * out_rows..pair_end * out_rows];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if out_rows >= PARALLEL_TILE_THRESHOLD {
+                use rayon::prelude::*;
+                pair_section
+                    .par_chunks_mut(2 * out_rows)
+                    .enumerate()
+                    .for_each(|(tile, out_chunk)| {
+                        let b = quad_end + tile * 2;
+                        pair_dispatch(
+                            weight_data,
+                            &preqs_ref[b],
+                            &preqs_ref[b + 1],
+                            out_rows,
+                            out_chunk,
+                        );
+                    });
+            } else {
+                for (tile, out_chunk) in pair_section.chunks_mut(2 * out_rows).enumerate() {
+                    let b = quad_end + tile * 2;
+                    pair_dispatch(
+                        weight_data,
+                        &preqs_ref[b],
+                        &preqs_ref[b + 1],
+                        out_rows,
+                        out_chunk,
+                    );
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            for (tile, out_chunk) in pair_section.chunks_mut(2 * out_rows).enumerate() {
+                let b = quad_end + tile * 2;
+                pair_dispatch(
+                    weight_data,
+                    &preqs_ref[b],
+                    &preqs_ref[b + 1],
+                    out_rows,
+                    out_chunk,
+                );
+            }
+        }
+    }
+
+    // Trailing single token (odd batch).
+    if pair_end < batch {
+        let b = pair_end;
+        matvec_q8_0_preq_into(
+            &weight.data,
+            &preqs[b],
+            out_rows,
+            &mut output[b * out_rows..(b + 1) * out_rows],
+        );
+    }
+    output
+}
+
 /// Weights for a single expert in a Mixture-of-Experts (MoE) layer.
 ///
 /// Each expert is a standard SwiGLU FFN: gate_proj -> silu -> up_proj -> down_proj.
@@ -1134,14 +1256,24 @@ pub struct MoeLayerWeights {
 fn normalize_attention_heads(data: &mut [f32], weight: Option<&Tensor>, head_dim: usize, eps: f32) {
     if let Some(weight) = weight {
         assert_eq!(weight.numel(), head_dim);
-        for head in data.chunks_exact_mut(head_dim) {
+        let w = weight.data();
+        let norm = |head: &mut [f32]| {
             let inv = (head.iter().map(|x| x * x).sum::<f32>() / head_dim as f32 + eps)
                 .sqrt()
                 .recip();
-            for (x, w) in head.iter_mut().zip(weight.data()) {
+            for (x, w) in head.iter_mut().zip(w) {
                 *x = *x * inv * w;
             }
+        };
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+        if data.len() >= PARALLEL_ROW_OP_MIN {
+            use rayon::prelude::*;
+            // Whole heads per task; the per-head arithmetic is unchanged.
+            data.par_chunks_mut(head_dim * 64)
+                .for_each(|c| c.chunks_exact_mut(head_dim).for_each(norm));
+            return;
         }
+        data.chunks_exact_mut(head_dim).for_each(norm);
     }
 }
 
@@ -1154,6 +1286,26 @@ fn scale_queries(data: &mut [f32], factor: Option<f32>) {
             *x *= factor;
         }
     }
+}
+
+/// Calls `f(row_index, row)` for every `row_len`-sized row of `data`, on the
+/// rayon workers when the buffer is large (native, or wasm32 with
+/// `wasm_threads`).
+fn for_each_row_mut<F>(data: &mut [f32], row_len: usize, f: F)
+where
+    F: Fn(usize, &mut [f32]) + Sync + Send,
+{
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+    if data.len() >= PARALLEL_ROW_OP_MIN {
+        use rayon::prelude::*;
+        data.par_chunks_mut(row_len)
+            .enumerate()
+            .for_each(|(i, r)| f(i, r));
+        return;
+    }
+    data.chunks_mut(row_len)
+        .enumerate()
+        .for_each(|(i, r)| f(i, r));
 }
 
 fn dense_silu_mul_into(architecture: Architecture, gate: &[f32], up: &[f32], output: &mut [f32]) {
@@ -3344,20 +3496,20 @@ impl Model {
                 v_ctx.extend_from_slice(&self.kv_cache.values(layer_idx).data()[..prefix]);
                 v_ctx.extend_from_slice(&v_all[layer_idx]);
                 let mut out = vec![0.0f32; seq_len * q_dim];
-                for t in 0..seq_len {
-                    let visible = start_pos + t + 1;
-                    cpu_grouped_query_attention_into(
-                        &q_batch[t * q_dim..(t + 1) * q_dim],
-                        &k_ctx[..visible * kv_dim],
-                        &v_ctx[..visible * kv_dim],
+                crate::attention::causal_attention(
+                    &q_batch,
+                    &k_ctx,
+                    &v_ctx,
+                    crate::attention::AttentionShape {
+                        n_q: seq_len,
+                        n_kv: start_pos + seq_len,
                         num_heads,
                         num_kv_heads,
                         head_dim,
-                        visible,
-                        config.attn_logit_softcap,
-                        &mut out[t * q_dim..(t + 1) * q_dim],
-                    );
-                }
+                        softcap: config.attn_logit_softcap,
+                    },
+                    &mut out,
+                );
                 out
             };
             record_phase!(self, t_attn, attention_ms);
@@ -3446,26 +3598,47 @@ impl Model {
                         None
                     };
                     let t_gate_up = self.tick();
-                    let gate_batch = if let Some(rw) =
-                        raw_layer.filter(|l| raw_weight_cpu_dispatchable(&l.w_gate))
-                    {
-                        self.backend
-                            .batched_dequant_matmul(&rw.w_gate, &normed_batch2, seq_len)
+                    // One GEMM over the fused [gate; up] Q8_0 weight when it
+                    // exists (rows per token: gate then up), else two.
+                    let fused_gate_up = self
+                        .fused_weights
+                        .as_ref()
+                        .map(|fw| &fw[layer_idx].gate_up)
+                        .filter(|rw| raw_weight_cpu_dispatchable(rw));
+                    let (gate_batch, up_batch, gu_stride) = if let Some(gu_w) = fused_gate_up {
+                        let gu = self
+                            .backend
+                            .batched_dequant_matmul(gu_w, &normed_batch2, seq_len);
+                        (gu, Vec::new(), 2 * inter)
                     } else {
-                        let w_gate: Vec<f32> =
-                            self.weights.layers[layer_idx].w_gate.data().to_vec();
-                        self.backend
-                            .batched_matmul(&w_gate, &normed_batch2, inter, dim, seq_len)
-                    };
-                    let up_batch = if let Some(rw) =
-                        raw_layer.filter(|l| raw_weight_cpu_dispatchable(&l.w_up))
-                    {
-                        self.backend
-                            .batched_dequant_matmul(&rw.w_up, &normed_batch2, seq_len)
-                    } else {
-                        let w_up: Vec<f32> = self.weights.layers[layer_idx].w_up.data().to_vec();
-                        self.backend
-                            .batched_matmul(&w_up, &normed_batch2, inter, dim, seq_len)
+                        let gate_batch = if let Some(rw) =
+                            raw_layer.filter(|l| raw_weight_cpu_dispatchable(&l.w_gate))
+                        {
+                            self.backend
+                                .batched_dequant_matmul(&rw.w_gate, &normed_batch2, seq_len)
+                        } else {
+                            let w_gate: Vec<f32> =
+                                self.weights.layers[layer_idx].w_gate.data().to_vec();
+                            self.backend.batched_matmul(
+                                &w_gate,
+                                &normed_batch2,
+                                inter,
+                                dim,
+                                seq_len,
+                            )
+                        };
+                        let up_batch = if let Some(rw) =
+                            raw_layer.filter(|l| raw_weight_cpu_dispatchable(&l.w_up))
+                        {
+                            self.backend
+                                .batched_dequant_matmul(&rw.w_up, &normed_batch2, seq_len)
+                        } else {
+                            let w_up: Vec<f32> =
+                                self.weights.layers[layer_idx].w_up.data().to_vec();
+                            self.backend
+                                .batched_matmul(&w_up, &normed_batch2, inter, dim, seq_len)
+                        };
+                        (gate_batch, up_batch, inter)
                     };
                     record_phase!(self, t_gate_up, gate_up_ms);
 
@@ -3475,16 +3648,22 @@ impl Model {
                     // would otherwise do.
                     let t_silu = self.tick();
                     let mut ffn_hidden_batch = vec![0.0f32; seq_len * inter];
-                    for t in 0..seq_len {
-                        let gate_t = &gate_batch[t * inter..(t + 1) * inter];
-                        let up_t = &up_batch[t * inter..(t + 1) * inter];
-                        let dst = &mut ffn_hidden_batch[t * inter..(t + 1) * inter];
+                    for_each_row_mut(&mut ffn_hidden_batch, inter, |t, dst| {
+                        let (gate_t, up_t) = if up_batch.is_empty() {
+                            let row = &gate_batch[t * gu_stride..(t + 1) * gu_stride];
+                            row.split_at(inter)
+                        } else {
+                            (
+                                &gate_batch[t * inter..(t + 1) * inter],
+                                &up_batch[t * inter..(t + 1) * inter],
+                            )
+                        };
                         if config.architecture == Architecture::Gemma2 {
                             gelu_mul_into(gate_t, up_t, dst);
                         } else {
                             dense_silu_mul_into(config.architecture, gate_t, up_t, dst);
                         }
-                    }
+                    });
                     record_phase!(self, t_silu, silu_mul_ms);
 
                     // Single batched dispatch for the down projection.
@@ -3939,16 +4118,15 @@ impl Model {
 
                     let t_silu = self.tick();
                     let mut ffn_hidden_batch = vec![0.0f32; seq_len * inter];
-                    for t in 0..seq_len {
+                    for_each_row_mut(&mut ffn_hidden_batch, inter, |t, dst| {
                         let gate_t = &gate_batch[t * inter..(t + 1) * inter];
                         let up_t = &up_batch[t * inter..(t + 1) * inter];
-                        let dst = &mut ffn_hidden_batch[t * inter..(t + 1) * inter];
                         if config.architecture == Architecture::Gemma2 {
                             gelu_mul_into(gate_t, up_t, dst);
                         } else {
                             dense_silu_mul_into(config.architecture, gate_t, up_t, dst);
                         }
-                    }
+                    });
                     record_phase!(self, t_silu, silu_mul_ms);
 
                     let t_down = self.tick();
@@ -5821,7 +5999,7 @@ pub fn matvec_scalar(mat: &[f32], vec: &[f32], rows: usize, cols: usize) -> Vec<
 /// Convert f16 (as u16 bits) to f32.  Inlined here to avoid a cross-crate
 /// dependency on flare_loader for this hot path.
 #[inline(always)]
-fn f16_to_f32_inline(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32_inline(bits: u16) -> f32 {
     let sign = ((bits >> 15) & 1) as u32;
     let exp = ((bits >> 10) & 0x1F) as u32;
     let mant = (bits & 0x3FF) as u32;
@@ -7379,10 +7557,6 @@ const TASK_WORK: std::ops::RangeInclusive<usize> = 1 << 17..=1 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 const TASKS_PER_THREAD: usize = 8;
 
-/// KV values read by one attention call from which its heads are split.
-#[cfg(not(target_arch = "wasm32"))]
-const PARALLEL_ATTENTION_WORK: usize = 1 << 17;
-
 /// Rows per rayon task for a `rows x cols` matvec, or `None` to run it serially.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
@@ -8040,14 +8214,30 @@ pub fn apply_rope_with_table(
 /// [`apply_rope_with_table`] on the hot path when a [`RopeTable`] is
 /// available — it eliminates transcendental function calls entirely.
 pub fn apply_rope(data: &mut [f32], num_heads: usize, head_dim: usize, pos: usize, theta: f32) {
-    let half = head_dim / 2;
+    let freqs = rope_inv_freqs(head_dim, theta);
+    apply_rope_freqs(data, num_heads, head_dim, pos, &freqs);
+}
 
-    // Precompute cos/sin once for each frequency
+/// `1 / theta^(2i / head_dim)` for each rotary pair, as `apply_rope` uses.
+fn rope_inv_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
+    (0..head_dim / 2)
+        .map(|i| 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32))
+        .collect()
+}
+
+/// [`apply_rope`] with the frequencies precomputed (bit-identical).
+fn apply_rope_freqs(
+    data: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    freqs: &[f32],
+) {
+    let half = head_dim / 2;
     let mut cos_table = vec![0.0f32; half];
     let mut sin_table = vec![0.0f32; half];
     for i in 0..half {
-        let freq = 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32);
-        let angle = pos as f32 * freq;
+        let angle = pos as f32 * freqs[i];
         let (sin_val, cos_val) = angle.sin_cos();
         cos_table[i] = cos_val;
         sin_table[i] = sin_val;
@@ -8116,45 +8306,6 @@ fn apply_rope_neon(
             let x1 = data[offset + i + half];
             data[offset + i] = x0 * c - x1 * s;
             data[offset + i + half] = x0 * s + x1 * c;
-        }
-    }
-}
-
-/// NEON-accelerated attention dot-product scoring.
-///
-/// Computes `scores[t] = dot(q[q_offset..], k_cache[t * kv_stride + kv_head * head_dim..]) * scale`
-/// for all `t` in `0..seq_len`, processing 4 dimensions per iteration.
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-fn attn_dot_scores_neon(
-    q: &[f32],
-    k_cache: &[f32],
-    scores: &mut [f32],
-    q_offset: usize,
-    kv_head: usize,
-    head_dim: usize,
-    kv_stride: usize,
-    seq_len: usize,
-    scale: f32,
-) {
-    use std::arch::aarch64::*;
-    let dim4 = head_dim & !3;
-
-    for (t, score) in scores[..seq_len].iter_mut().enumerate() {
-        let k_offset = t * kv_stride + kv_head * head_dim;
-        unsafe {
-            let mut acc = vdupq_n_f32(0.0);
-            for d in (0..dim4).step_by(4) {
-                let qv = vld1q_f32(q.as_ptr().add(q_offset + d));
-                let kv = vld1q_f32(k_cache.as_ptr().add(k_offset + d));
-                acc = vmlaq_f32(acc, qv, kv);
-            }
-            let mut dot = vaddvq_f32(acc);
-            // Scalar tail
-            for d in dim4..head_dim {
-                dot += q[q_offset + d] * k_cache[k_offset + d];
-            }
-            *score = dot * scale;
         }
     }
 }
@@ -10924,10 +11075,9 @@ pub fn gelu_mul_into(gate: &[f32], up: &[f32], output: &mut [f32]) {
 
 /// Grouped-query attention writing into a pre-allocated output slice.
 ///
-/// Uses fused online softmax (Flash Attention style) for the common non-softcap
-/// path: scores, softmax, and value accumulation are computed in a single pass
-/// over the KV cache, eliminating the scores buffer and improving cache locality.
-/// Falls back to multi-pass for softcap (Gemma 2).
+/// One decode step of [`crate::attention::causal_attention`]: block-wise
+/// online softmax, and over long contexts the keys are split across the
+/// rayon workers and the partial softmaxes merged (flash-decoding).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn cpu_grouped_query_attention_into(
@@ -10941,372 +11091,20 @@ pub fn cpu_grouped_query_attention_into(
     attn_softcap: f32,
     output: &mut [f32],
 ) {
-    // Softcap path: multi-pass (online softmax doesn't compose cleanly
-    // with tanh capping since the cap distorts the score distribution).
-    if attn_softcap > 0.0 {
-        cpu_gqa_softcap(
-            q,
-            k_cache,
-            v_cache,
+    crate::attention::causal_attention(
+        q,
+        k_cache,
+        v_cache,
+        crate::attention::AttentionShape {
+            n_q: 1,
+            n_kv: seq_len,
             num_heads,
             num_kv_heads,
             head_dim,
-            seq_len,
-            attn_softcap,
-            output,
-        );
-        return;
-    }
-
-    let heads_per_kv = num_heads / num_kv_heads;
-    let kv_stride = num_kv_heads * head_dim;
-    let scale = 1.0 / (head_dim as f32).sqrt();
-
-    // Heads write disjoint slices of `output`, so splitting them across threads
-    // gives the same bits as the serial loop.
-    let head = |h: usize, out: &mut [f32]| {
-        let kv_head = h / heads_per_kv;
-        let q_offset = h * head_dim;
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON always available on aarch64.
-        // Handles all head_dim sizes: NEON for multiples of 4, scalar tail for remainder.
-        unsafe {
-            fused_attention_head_neon(
-                q, q_offset, k_cache, v_cache, out, 0, head_dim, seq_len, kv_stride, kv_head, scale,
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        fused_attention_head_scalar(
-            q, q_offset, k_cache, v_cache, out, 0, head_dim, seq_len, kv_stride, kv_head, scale,
-        );
-    };
-    let output = &mut output[..num_heads * head_dim];
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Values read per head: keys and values of every cached position.
-        let head_work = 2 * seq_len * head_dim;
-        let threads = rayon::current_num_threads();
-        if threads > 1 && num_heads * head_work >= PARALLEL_ATTENTION_WORK {
-            use rayon::prelude::*;
-            output
-                .par_chunks_mut(head_dim)
-                .enumerate()
-                .with_min_len(num_heads.div_ceil(threads * 2))
-                .for_each(|(h, out)| head(h, out));
-            return;
-        }
-    }
-    for (h, out) in output.chunks_mut(head_dim).enumerate() {
-        head(h, out);
-    }
-}
-
-/// Fused single-pass attention with online softmax (scalar fallback).
-///
-/// For each KV position: compute QK^T, update running max, rescale accumulated
-/// output, and add new value contribution. No intermediate scores buffer needed.
-#[cfg(not(target_arch = "aarch64"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn fused_attention_head_scalar(
-    q: &[f32],
-    q_offset: usize,
-    k_cache: &[f32],
-    v_cache: &[f32],
-    output: &mut [f32],
-    out_offset: usize,
-    head_dim: usize,
-    seq_len: usize,
-    kv_stride: usize,
-    kv_head: usize,
-    scale: f32,
-) {
-    // Initialize output to zero
-    for d in 0..head_dim {
-        output[out_offset + d] = 0.0;
-    }
-
-    let mut max_score = f32::NEG_INFINITY;
-    let mut sum_exp = 0.0f32;
-
-    for t in 0..seq_len {
-        // Compute QK^T dot product
-        let k_offset = t * kv_stride + kv_head * head_dim;
-        let mut dot = 0.0f32;
-        for d in 0..head_dim {
-            dot += q[q_offset + d] * k_cache[k_offset + d];
-        }
-        let score = dot * scale;
-
-        // Online softmax update
-        let new_max = max_score.max(score);
-        let old_scale = (max_score - new_max).exp();
-        let new_weight = (score - new_max).exp();
-        sum_exp = sum_exp * old_scale + new_weight;
-
-        // Rescale existing output and add new value contribution
-        let v_offset = t * kv_stride + kv_head * head_dim;
-        for d in 0..head_dim {
-            output[out_offset + d] =
-                output[out_offset + d] * old_scale + new_weight * v_cache[v_offset + d];
-        }
-        max_score = new_max;
-    }
-
-    // Final normalization
-    if sum_exp > 0.0 {
-        let inv_sum = 1.0 / sum_exp;
-        for d in 0..head_dim {
-            output[out_offset + d] *= inv_sum;
-        }
-    }
-}
-
-/// NEON-vectorized fused attention with online softmax.
-///
-/// Vectorizes both the QK^T dot product (4 accumulators for ILP) and the
-/// value rescale+accumulate loop using NEON FMA instructions.
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fused_attention_head_neon(
-    q: &[f32],
-    q_offset: usize,
-    k_cache: &[f32],
-    v_cache: &[f32],
-    output: &mut [f32],
-    out_offset: usize,
-    head_dim: usize,
-    seq_len: usize,
-    kv_stride: usize,
-    kv_head: usize,
-    scale: f32,
-) {
-    use std::arch::aarch64::*;
-
-    let dim4 = head_dim & !3;
-    let dim16 = head_dim & !15;
-
-    // Initialize output to zero
-    for d in 0..head_dim {
-        output[out_offset + d] = 0.0;
-    }
-
-    let mut max_score = f32::NEG_INFINITY;
-    let mut sum_exp = 0.0f32;
-
-    for t in 0..seq_len {
-        let k_offset = t * kv_stride + kv_head * head_dim;
-
-        // --- QK^T dot product with 4 NEON accumulators for ILP ---
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut acc2 = vdupq_n_f32(0.0);
-        let mut acc3 = vdupq_n_f32(0.0);
-
-        let mut d = 0usize;
-        while d < dim16 {
-            let q0 = vld1q_f32(q.as_ptr().add(q_offset + d));
-            let k0 = vld1q_f32(k_cache.as_ptr().add(k_offset + d));
-            acc0 = vfmaq_f32(acc0, q0, k0);
-            let q1 = vld1q_f32(q.as_ptr().add(q_offset + d + 4));
-            let k1 = vld1q_f32(k_cache.as_ptr().add(k_offset + d + 4));
-            acc1 = vfmaq_f32(acc1, q1, k1);
-            let q2 = vld1q_f32(q.as_ptr().add(q_offset + d + 8));
-            let k2 = vld1q_f32(k_cache.as_ptr().add(k_offset + d + 8));
-            acc2 = vfmaq_f32(acc2, q2, k2);
-            let q3 = vld1q_f32(q.as_ptr().add(q_offset + d + 12));
-            let k3 = vld1q_f32(k_cache.as_ptr().add(k_offset + d + 12));
-            acc3 = vfmaq_f32(acc3, q3, k3);
-            d += 16;
-        }
-        // Handle remaining 4-element chunks
-        while d < dim4 {
-            let qv = vld1q_f32(q.as_ptr().add(q_offset + d));
-            let kv = vld1q_f32(k_cache.as_ptr().add(k_offset + d));
-            acc0 = vfmaq_f32(acc0, qv, kv);
-            d += 4;
-        }
-        let sum_v = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
-        let mut dot = vaddvq_f32(sum_v);
-        // Scalar tail
-        while d < head_dim {
-            dot += q[q_offset + d] * k_cache[k_offset + d];
-            d += 1;
-        }
-        let score = dot * scale;
-
-        // --- Online softmax update ---
-        let new_max = max_score.max(score);
-        let old_scale_f = (max_score - new_max).exp();
-        let new_weight = (score - new_max).exp();
-        sum_exp = sum_exp * old_scale_f + new_weight;
-
-        // --- Rescale existing output + accumulate new value (NEON) ---
-        let v_offset = t * kv_stride + kv_head * head_dim;
-        let old_scale_v = vdupq_n_f32(old_scale_f);
-        let new_weight_v = vdupq_n_f32(new_weight);
-
-        d = 0;
-        while d < dim16 {
-            // Unroll 4x for ILP on rescale + FMA
-            let o0 = vld1q_f32(output.as_ptr().add(out_offset + d));
-            let v0 = vld1q_f32(v_cache.as_ptr().add(v_offset + d));
-            let r0 = vfmaq_f32(vmulq_f32(o0, old_scale_v), new_weight_v, v0);
-            vst1q_f32(output.as_mut_ptr().add(out_offset + d), r0);
-
-            let o1 = vld1q_f32(output.as_ptr().add(out_offset + d + 4));
-            let v1 = vld1q_f32(v_cache.as_ptr().add(v_offset + d + 4));
-            let r1 = vfmaq_f32(vmulq_f32(o1, old_scale_v), new_weight_v, v1);
-            vst1q_f32(output.as_mut_ptr().add(out_offset + d + 4), r1);
-
-            let o2 = vld1q_f32(output.as_ptr().add(out_offset + d + 8));
-            let v2 = vld1q_f32(v_cache.as_ptr().add(v_offset + d + 8));
-            let r2 = vfmaq_f32(vmulq_f32(o2, old_scale_v), new_weight_v, v2);
-            vst1q_f32(output.as_mut_ptr().add(out_offset + d + 8), r2);
-
-            let o3 = vld1q_f32(output.as_ptr().add(out_offset + d + 12));
-            let v3 = vld1q_f32(v_cache.as_ptr().add(v_offset + d + 12));
-            let r3 = vfmaq_f32(vmulq_f32(o3, old_scale_v), new_weight_v, v3);
-            vst1q_f32(output.as_mut_ptr().add(out_offset + d + 12), r3);
-
-            d += 16;
-        }
-        while d < dim4 {
-            let o = vld1q_f32(output.as_ptr().add(out_offset + d));
-            let v = vld1q_f32(v_cache.as_ptr().add(v_offset + d));
-            let r = vfmaq_f32(vmulq_f32(o, old_scale_v), new_weight_v, v);
-            vst1q_f32(output.as_mut_ptr().add(out_offset + d), r);
-            d += 4;
-        }
-        // Scalar tail
-        while d < head_dim {
-            output[out_offset + d] =
-                output[out_offset + d] * old_scale_f + new_weight * v_cache[v_offset + d];
-            d += 1;
-        }
-
-        max_score = new_max;
-    }
-
-    // Final normalization (NEON)
-    if sum_exp > 0.0 {
-        let inv_sum = 1.0 / sum_exp;
-        let inv_sum_v = vdupq_n_f32(inv_sum);
-
-        let mut d = 0usize;
-        while d < dim4 {
-            let o = vld1q_f32(output.as_ptr().add(out_offset + d));
-            vst1q_f32(
-                output.as_mut_ptr().add(out_offset + d),
-                vmulq_f32(o, inv_sum_v),
-            );
-            d += 4;
-        }
-        while d < head_dim {
-            output[out_offset + d] *= inv_sum;
-            d += 1;
-        }
-    }
-}
-
-/// Multi-pass attention for models with attention logit soft-capping (Gemma 2).
-/// Softcap applies tanh before softmax which prevents clean online softmax fusion.
-#[allow(clippy::too_many_arguments)]
-fn cpu_gqa_softcap(
-    q: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    seq_len: usize,
-    attn_softcap: f32,
-    output: &mut [f32],
-) {
-    let heads_per_kv = num_heads / num_kv_heads;
-    let kv_stride = num_kv_heads * head_dim;
-    let scale = 1.0 / (head_dim as f32).sqrt();
-
-    // Zero the output
-    for o in output.iter_mut() {
-        *o = 0.0;
-    }
-
-    // Pre-allocate scores buffer once, reused across all heads.
-    let mut scores = vec![0.0f32; seq_len];
-
-    for h in 0..num_heads {
-        let kv_head = h / heads_per_kv;
-        let q_offset = h * head_dim;
-
-        // Compute attention scores for this head
-        #[cfg(target_arch = "aarch64")]
-        {
-            attn_dot_scores_neon(
-                q,
-                k_cache,
-                &mut scores,
-                q_offset,
-                kv_head,
-                head_dim,
-                kv_stride,
-                seq_len,
-                scale,
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            for t in 0..seq_len {
-                let k_offset = t * kv_stride + kv_head * head_dim;
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q[q_offset + d] * k_cache[k_offset + d];
-                }
-                scores[t] = dot * scale;
-            }
-        }
-
-        // Apply tanh soft-cap
-        for s in &mut scores[..seq_len] {
-            *s = (*s / attn_softcap).tanh() * attn_softcap;
-        }
-
-        // Softmax
-        let max_score = scores[..seq_len]
-            .iter()
-            .cloned()
-            .fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f32;
-        for s in &mut scores[..seq_len] {
-            *s = (*s - max_score).exp();
-            sum += *s;
-        }
-        let inv_sum = 1.0 / sum;
-        for s in &mut scores[..seq_len] {
-            *s *= inv_sum;
-        }
-
-        // Weighted sum of values
-        let out_offset = h * head_dim;
-        #[allow(clippy::needless_range_loop)]
-        for t in 0..seq_len {
-            let weight = scores[t];
-            if weight < 1e-8 {
-                continue;
-            }
-            let v_offset = t * kv_stride + kv_head * head_dim;
-            for d in 0..head_dim {
-                output[out_offset + d] += weight * v_cache[v_offset + d];
-            }
-        }
-
-        // Zero scores for next head
-        for s in &mut scores[..seq_len] {
-            *s = 0.0;
-        }
-    }
+            softcap: attn_softcap,
+        },
+        output,
+    );
 }
 
 #[cfg(test)]
@@ -11908,6 +11706,8 @@ mod tests {
             attention_scale: None,
         };
 
+        // Varied weights (period 7 against dimensions of 4, 8 and 16) so
+        // different tokens get different keys and values.
         let make_weights =
             |size: usize| -> Vec<f32> { (0..size).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect() };
 
@@ -11918,52 +11718,17 @@ mod tests {
         let inter = config.intermediate_dim;
         let vocab = config.vocab_size;
 
-        let layer = LayerWeights {
-            attn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            wq: Tensor::from_vec(make_weights(nh * hd * dim), &[nh * hd * dim]).unwrap(),
-            wk: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-            wv: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-            wo: Tensor::from_vec(make_weights(dim * nh * hd), &[dim * nh * hd]).unwrap(),
-            ffn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            w_gate: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
-            w_up: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
-            w_down: Tensor::from_vec(make_weights(dim * inter), &[dim * inter]).unwrap(),
-            attn_q_norm: None,
-            attn_k_norm: None,
-            attn_q_bias: None,
-            attn_k_bias: None,
-            attn_v_bias: None,
-            post_attn_norm: None,
-            post_ffn_norm: None,
-            moe: None,
-        };
-
-        let weights = ModelWeights {
-            token_embedding: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
-            layers: vec![layer],
-            output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-            output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
-        };
-
-        let mut model = Model::new(config, weights);
-        let logits_pos0 = model.forward(0, 0).data().to_vec();
-        // Don't reset — KV cache state will differ, which is fine.
-        // The point is the logits should differ from a fresh model at pos 5.
-        let mut model2 = {
-            let config2 = model.config().clone();
-            let make_weights2 = |size: usize| -> Vec<f32> {
-                (0..size).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect()
-            };
-            let layer2 = LayerWeights {
+        let build = || {
+            let layer = LayerWeights {
                 attn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                wq: Tensor::from_vec(make_weights2(nh * hd * dim), &[nh * hd * dim]).unwrap(),
-                wk: Tensor::from_vec(make_weights2(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-                wv: Tensor::from_vec(make_weights2(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
-                wo: Tensor::from_vec(make_weights2(dim * nh * hd), &[dim * nh * hd]).unwrap(),
+                wq: Tensor::from_vec(make_weights(nh * hd * dim), &[nh * hd * dim]).unwrap(),
+                wk: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
+                wv: Tensor::from_vec(make_weights(nkvh * hd * dim), &[nkvh * hd * dim]).unwrap(),
+                wo: Tensor::from_vec(make_weights(dim * nh * hd), &[dim * nh * hd]).unwrap(),
                 ffn_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                w_gate: Tensor::from_vec(make_weights2(inter * dim), &[inter * dim]).unwrap(),
-                w_up: Tensor::from_vec(make_weights2(inter * dim), &[inter * dim]).unwrap(),
-                w_down: Tensor::from_vec(make_weights2(dim * inter), &[dim * inter]).unwrap(),
+                w_gate: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
+                w_up: Tensor::from_vec(make_weights(inter * dim), &[inter * dim]).unwrap(),
+                w_down: Tensor::from_vec(make_weights(dim * inter), &[dim * inter]).unwrap(),
                 attn_q_norm: None,
                 attn_k_norm: None,
                 attn_q_bias: None,
@@ -11973,24 +11738,42 @@ mod tests {
                 post_ffn_norm: None,
                 moe: None,
             };
-            let weights2 = ModelWeights {
-                token_embedding: Tensor::from_vec(make_weights2(vocab * dim), &[vocab * dim])
+            let weights = ModelWeights {
+                token_embedding: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim])
                     .unwrap(),
-                layers: vec![layer2],
+                layers: vec![layer],
                 output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
-                output_weight: Tensor::from_vec(make_weights2(vocab * dim), &[vocab * dim])
-                    .unwrap(),
+                output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
             };
-            Model::new(config2, weights2)
+            Model::new(config.clone(), weights)
         };
-        // Feed dummy tokens to advance to position 5
-        for i in 0..5 {
-            model2.forward(0, i);
-        }
-        let logits_pos5 = model2.forward(0, 5).data().to_vec();
-        assert_ne!(
-            logits_pos0, logits_pos5,
-            "same token at different positions should differ (RoPE)"
+
+        // The same three history tokens in two orders, then the same query
+        // token. With one layer, each cached key and value depends only on
+        // its token and position. Without positional information attention
+        // is a weighted sum over the set of cached tokens, so both orders
+        // would give the same logits (up to summation rounding); only RoPE
+        // can tell them apart. (Repeating one token, as this test once did,
+        // makes every value vector equal: attention then returns that vector
+        // at any position, with or without RoPE.)
+        let run = |history: [u32; 3]| {
+            let mut model = build();
+            for (pos, &t) in history.iter().enumerate() {
+                model.forward(t, pos);
+            }
+            model.forward(4, history.len()).data().to_vec()
+        };
+        let forward = run([1, 2, 3]);
+        let reversed = run([3, 2, 1]);
+        let diff = forward
+            .iter()
+            .zip(&reversed)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let scale = forward.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(
+            diff > 1e-3 * scale,
+            "history order should change the logits through RoPE: max diff {diff}, max |logit| {scale}"
         );
     }
 
@@ -13420,6 +13203,39 @@ mod tests {
                 q8_out[i],
                 rel
             );
+        }
+    }
+
+    #[test]
+    fn batched_q4k_gemm_matches_per_token_matvec() {
+        let (rows, cols) = (37, 512);
+        let mut state = 7u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let weights: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+        let rw = RawWeight {
+            data: quantize_f32_to_q4k(&weights, rows, cols).into(),
+            format: WeightFormat::Q4K,
+            num_rows: rows,
+            blocks_per_row: cols / Q4K_BLOCK_VALUES,
+        };
+        for batch in [4, 5, 13, 70] {
+            let input: Vec<f32> = (0..batch * cols).map(|_| next()).collect();
+            let got = CpuBackend.batched_dequant_matmul(&rw, &input, batch);
+            for t in 0..batch {
+                let preq = quantize_input_q8_0(&input[t * cols..(t + 1) * cols]);
+                let mut want = vec![0.0f32; rows];
+                matvec_q4k_q8_into(&rw.data, &preq, rows, cols, &mut want);
+                for r in 0..rows {
+                    let (a, b) = (got[t * rows + r], want[r]);
+                    assert!(
+                        (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                        "batch {batch} t {t} r {r}: {a} vs {b}"
+                    );
+                }
+            }
         }
     }
 

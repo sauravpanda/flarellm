@@ -183,6 +183,104 @@ background load. `benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json`
 is a worked example: it shows that the SmolLM2 drop from ~175 to 54 tok/s in
 `BENCHMARK_HISTORY.md` was a hardware change, not a code regression.
 
+### CPU prefill: blocked GEMM and tiled attention (2026-12-22)
+
+Prefill used to run each projection as a sequence of 2- or 4-token matvec
+tiles, so every tile streamed the whole weight matrix again (on Apple M1,
+which has no i8mm, only the 2-token tile ran: weights were read `seq_len / 2`
+times), and attention ran per token, per head, with an online-softmax rescale
+for every key. Now:
+
+- **Blocked GEMM** (`flare-core/src/gemm.rs`) for Q8_0 and Q4_K batches of
+  four or more tokens: activations are quantized to Q8_0 once, the output is
+  split into (row panel × token block) tasks on rayon, and each task keeps a
+  ~32 KiB weight panel hot while it walks up to 128 tokens, four at a time.
+  Microkernels: NEON SDOT 2×4, i8mm SMMLA 2×4, AVX2 1×4, WASM SIMD128 1×4 and
+  scalar; Q4_K reuses its existing row kernels on the same grid. Qwen3 and the
+  fused `[gate; up]` weight go through the same path.
+- **Tiled attention** (`flare-core/src/attention.rs`) for prefill, chunked
+  prefill and decode: tasks of (KV head × 16 queries) share K/V across the
+  heads of a GQA group, keys are processed in 64-key blocks (one max/rescale
+  per block, fully masked blocks skipped) with a vectorizable exp, and decode
+  over a long cache splits the keys across workers and merges the partial
+  softmaxes.
+- RMSNorm, RoPE, Qwen3 Q/K norms and SiLU over the batch run on the workers.
+
+Native `flare-bench`, Apple M1 Max, 8 threads, `-r 3`, three rounds with the
+old (`3a0c448`) and new binaries interleaved; 1-minute load average 38–172, so
+read the ratios, not the absolute values:
+
+| model | test | before (median tok/s) | after | per-round ratios | ratio |
+|---|---|---:|---:|---|---:|
+| SmolLM2-135M Q8_0 | pp128 | 763 | 1818 | 2.6, 2.6, 2.0 | **2.6×** |
+| SmolLM2-135M Q8_0 | pp512 | 426 | 2128 | 6.7, 5.8, 4.9 | **5.8×** |
+| SmolLM2-135M Q8_0 | pp2048 | 126 | 1461 | 9.1, 11.4, 12.8 | **11.4×** |
+| Qwen3-0.6B Q8_0 | pp128 | 210 | 716 | 3.7, 3.3, 3.6 | **3.6×** |
+| Qwen3-0.6B Q8_0 | pp512 | 137 | 609 | 4.5, 4.4, 4.3 | **4.4×** |
+| Qwen3-0.6B Q8_0 | pp2048 | 25 | 413 | 13.9, 16.3, 18.0 | **16.3×** |
+
+Decode is unchanged or faster against current main (which already splits
+decode attention heads across threads): three interleaved rounds, `-n
+128,512`, load 14–26, Qwen3-0.6B tg128 75.7 → 76.7 and tg512 64.2 → 68.4
+tok/s, SmolLM2-135M tg128 154.9 → 157.3 and tg512 134.2 → 136.0 tok/s. Decode
+tasks with fewer than four query rows score keys with direct dot products;
+transposing a key block only pays off when many rows share it.
+
+Against llama.cpp (build 8680, `-ngl 0`, its Accelerate BLAS path on, 8
+threads), alternating with Flare in the same window (load 57–100, two rounds):
+
+| model | test | llama.cpp tok/s | Flare tok/s |
+|---|---|---:|---:|
+| SmolLM2-135M Q8_0 | pp128 | 967–968 | 1237–1867 |
+| SmolLM2-135M Q8_0 | pp512 | 655–778 | 1660–1922 |
+| SmolLM2-135M Q8_0 | pp2048 | 230–341 | 1612–1660 |
+| Qwen3-0.6B Q8_0 | pp128 | 110–145 | 440–456 |
+| Qwen3-0.6B Q8_0 | pp512 | 171–199 | 540–578 |
+| Qwen3-0.6B Q8_0 | pp2048 | 88–93 | 340–365 |
+
+llama.cpp's spin-waiting worker threads suffer more than rayon's on an
+oversubscribed CPU, so this comparison favours Flare by an unknown margin;
+re-run `./scripts/bench_vs_llamacpp.sh` on an idle machine before quoting it.
+
+Browser, Chromium 145 (arm64), CPU/WASM (single-threaded SIMD128 build),
+`run.mjs --bench` with `BENCH_BACKENDS=cpu BENCH_REPS=2 BENCH_GEN=32`, two
+rounds with the old (`3a0c448`) and new packages interleaved (load 16–25;
+per-round numbers within 3%):
+
+| model | prompt | TTFT before → after | prefill tok/s | decode tok/s |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M Q8_0 | 128 | 957 → 685 ms (**1.40×**) | 131 → 186 | 74.5 → 91.7 |
+| SmolLM2-135M Q8_0 | 512 | 6.08 → 3.21 s (**1.89×**) | 84 → 159 | 44.5 → 72.7 |
+| SmolLM2-135M Q8_0 | 2048 | 59.7 → 21.2 s (**2.82×**) | 34 → 96 | 16.9 → 37.6 |
+
+Decode after a long prompt was slowed by CPU decode attention (one
+online-softmax rescale per key, and the score loop not vectorized); it is
+2.2× faster after a 2048-token prompt, and the drop from a 128-token prompt
+narrows from 4.4× to 2.4×. Qwen3 rows are missing from the bench: headless
+Chromium refused to store the 640 MB model in its ephemeral profile ("storage
+quota exceeded") after the first round. The Qwen3 browser reference runner
+(which loads the model directly) shows prefill of its ~19-token prompts at
+430 → 360 ms (1.19×, two rounds × three prompts, bulk and chunked alike).
+
+The WASM gain is smaller than the native one because the browser build is
+single-threaded (no `wasm_threads`): all of it comes from the kernels. The
+SIMD128 GEMM tile is 2 rows × 2 tokens, run twice per 4-token group: with
+eight accumulators V8 spills registers, and the 2 × 4 tile was ~7% slower than
+the old matvec tiles; the 2 × 2 pairs are 1.30–1.37× faster
+(`prefill_gemm_bench` under Node's WASI, `wasm32-wasip1` with `+simd128`).
+
+In-process microbenchmarks (`cargo run -p flarellm-core --release --example
+prefill_gemm_bench` and `--example attention_bench`) isolate the two pieces:
+the GEMM is 2.1–2.9× faster than the old tiles on every SmolLM2 and Qwen3
+projection shape (about 500 GMAC/s on 8 threads), before any attention change.
+
+Correctness: all workspace tests; Qwen3 real-model logits vs llama.cpp
+(`flare-loader/tests/qwen3.rs`, max selected-logit error 0.598 → 0.544);
+Chromium real-model references real-0/1/2 (max error 0.41/0.47/0.40, before
+0.68/0.48/0.42; bulk and chunked prefill); decisions eval (max logit error 0.68, bound ≥ 0.8; winners
+31/32, the same near-tie as before). The new kernels have unit tests against
+f64 references, also run on wasm32 SIMD128 (`wasm32-wasip1` under Node's WASI).
+
 ### First recorded run (provisional)
 
 **Apple M1 Max** (8 performance + 2 efficiency cores, 64 GiB), macOS, 8 threads,
@@ -227,6 +325,8 @@ minutes apart in the same process:
 - **Qwen3 CPU prefill is single-threaded.** A `sample` of the native pp512 run
   shows `Qwen3CpuBackend::batched_dequant_matmul` calling `matvec_q8_0_f32` per
   token on the main thread while every rayon worker sleeps.
+  (Fixed: Qwen3 moved to the Q8_0 kernels in #558, and its prefill now runs on
+  the blocked GEMM above.)
 - **WebGPU prefill is no faster than CPU prefill** (24.5 vs 19.2 tok/s at 512
   tokens), consistent with prefill not running on the GPU in the browser.
 - **Decode slows sharply with context**, worse on WebGPU (15.5 → 2.7 tok/s from
