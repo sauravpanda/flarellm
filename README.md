@@ -257,13 +257,16 @@ Each item states its level of verification. See the [support matrix](#support-ma
 ### Native, server and edge
 - `flare-server`: OpenAI-compatible HTTP server, including `response_format`
   JSON-schema output and `tools` / `tool_choice` with `tool_calls` responses.
-  With tools, SSE sends the content and the complete calls after generation. `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens
-  are buffered, not incremental ([#519](../../issues/519)).
+  `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens are sent as they
+  are generated. A client that disconnects, or stops reading for 30 seconds,
+  cancels its request and frees the model. With tools, SSE sends the content
+  and the complete calls after generation.
 - `flare-native`: in-process `NativeEngine` with a typed Rust API (see
   [Embedding in a Rust app](#embedding-in-a-rust-app)) and a JSON C ABI used by FlareKit.
 - `flare-edge`: synchronous `EdgeEngine` (`from_gguf_bytes`,
   `chat_completion`, `chat_completion_stream`) with JSON handlers for edge
-  runtimes. Its streaming call returns all chunks only after generation finishes.
+  runtimes. `chat_completion_stream` returns all chunks after generation;
+  `chat_completion_stream_with` passes each one to a callback as it is generated.
   No Cloudflare Workers / Spin deployment is built or tested in CI.
 - [FlareKit](apple/README.md): iOS 18+/macOS Swift package with verified model
   download, persistent cache and Qwen3 Q8_0 CPU generation. Build the
@@ -543,7 +546,7 @@ alone does not mean a feature is supported.
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
-- [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
+- [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
