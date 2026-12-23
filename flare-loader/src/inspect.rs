@@ -378,9 +378,11 @@ fn can_dequantize(format: QuantFormat) -> bool {
 /// Browser support of a format for the raw layer-matrix path.
 fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>) {
     match format {
-        QuantFormat::F32 | QuantFormat::F16 | QuantFormat::Q8_0 | QuantFormat::Q4K => {
-            (SupportLevel::Supported, None)
-        }
+        QuantFormat::F32
+        | QuantFormat::F16
+        | QuantFormat::Q8_0
+        | QuantFormat::Q4K
+        | QuantFormat::Q6K => (SupportLevel::Supported, None),
         QuantFormat::Q4_0 => (
             SupportLevel::Unsupported,
             Some(

@@ -2,7 +2,7 @@
 //! exactly like the model's Hugging Face `tokenizer.json`.
 //!
 //! Set `SMOLLM2_GGUF` and `SMOLLM2_TOKENIZER_JSON` (and/or `QWEN3_GGUF` with
-//! `QWEN3_TOKENIZER_JSON`) and run with `--ignored`.
+//! `QWEN3_TOKENIZER_JSON`, `LLAMA32_Q4KM_GGUF` with `LLAMA32_TOKENIZER_JSON`) and run with `--ignored`.
 
 use std::{fs::File, io::BufReader};
 
@@ -56,4 +56,10 @@ fn real_smollm2_gguf_matches_tokenizer_json() {
 #[ignore = "requires a local Qwen3 GGUF and tokenizer.json"]
 fn real_qwen3_gguf_matches_tokenizer_json() {
     check("QWEN3_GGUF", "QWEN3_TOKENIZER_JSON");
+}
+
+#[test]
+#[ignore = "requires a local Llama 3.2 GGUF and tokenizer.json"]
+fn real_llama32_gguf_matches_tokenizer_json() {
+    check("LLAMA32_Q4KM_GGUF", "LLAMA32_TOKENIZER_JSON");
 }

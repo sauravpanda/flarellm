@@ -80,7 +80,7 @@ available to evaluate.
   40-layer Granite. Errors compound: first-step logits were off by up to 42 and
   the greedy token was wrong. Granite now uses exact SiLU, as Qwen3 already
   did. This approximation also affects the Llama family on native ARM: the
-  SmolLM2 reference notes its tolerance. It should be fixed for all models.
+  SmolLM2 reference notes its tolerance. (Fixed for all models with #441.)
 - Chat templates must be rendered with `trim_blocks`/`lstrip_blocks`, as
   transformers does. Otherwise Granite's official template produces a leading
   newline.

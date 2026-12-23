@@ -67,6 +67,7 @@ where
         layers,
         output_norm,
         output_weight,
+        rope_factors: rope_factors(&tensors, &config)?,
     })
 }
 
@@ -365,8 +366,32 @@ fn assemble_weights(
         layers,
         output_norm,
         output_weight,
+        rope_factors: rope_factors(&tensors, &config)?,
     };
     Ok((weights, raw_layers))
+}
+
+/// Llama 3.1/3.2 context scaling: llama.cpp's converter stores the divisor of
+/// every rotary frequency in `rope_freqs.weight`, with no metadata key.
+fn rope_factors(
+    tensors: &HashMap<String, Tensor>,
+    config: &ModelConfig,
+) -> Result<Option<Vec<f32>>, GgufError> {
+    if config.architecture != Architecture::Llama {
+        return Ok(None);
+    }
+    let Some(tensor) = tensors.get("rope_freqs.weight") else {
+        return Ok(None);
+    };
+    let factors = tensor.data();
+    if factors.len() != config.head_dim / 2 || !factors.iter().all(|f| f.is_finite() && *f > 0.0) {
+        return Err(GgufError::InvalidFormat(format!(
+            "rope_freqs.weight must hold {} positive factors, found {}",
+            config.head_dim / 2,
+            factors.len()
+        )));
+    }
+    Ok(Some(factors.to_vec()))
 }
 
 /// Take ownership of the 7 per-layer raw weight tensors from the raw-weight
@@ -868,6 +893,7 @@ pub fn load_model_weights_from_safetensors<R: Read + Seek>(
             layers,
             output_norm,
             output_weight,
+            rope_factors: None,
         },
         config,
     ))

@@ -61,8 +61,8 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
   before the last user message, and `<|im_start|>assistant\n<think></think>`
   as the generation prompt. Tools, documents, `reasoning_effort` and thinking
   mode are not implemented.
-- **Native CPU:** uses exact SiLU. The native ARM fast-SiLU approximation
-  compounds over 40 layers and changed the first greedy token. Set
+- **Native CPU:** uses exact SiLU. The native ARM fast SiLU used at the time
+  compounded over 40 layers and changed the first greedy token. Set
   `max_seq_len` yourself, as with Qwen3.
 - **WebGPU:** unsupported. Resident single-submit decode does not apply the
   attention scale, so it is disabled for Granite. In the browser `init_gpu()`

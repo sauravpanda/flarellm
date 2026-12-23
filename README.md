@@ -54,12 +54,12 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
 | Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
-| Q4_K (Q4_K_M) | Experimental ¹³ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
 | F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
-| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K–Q6_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q5_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
 
 Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
-Granite follows the Llama rows above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
+Granite follows the Llama kernels above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
 The same holds for Qwen2.5 (`qwen2` GGUF): only Q8_0 is reference-tested.
 Recent small models and what each would need are surveyed in [docs/model-survey.md](docs/model-survey.md).
 
@@ -71,8 +71,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    attention, norms) with CPU, and check that GPU decode failures fall back to
    CPU (`decode_errors.rs`). `resident_decode.rs` compares five steps of
    native single-submit GPU decode (F16 weights, GQA, two layers) with CPU on
-   a synthetic model; no native GPU decode is compared with a real model or
-   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. A
+   a synthetic model. Only the Q4_K_M fixture ¹³ is compared with llama.cpp on
+   a native GPU, and no real model is. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. A
    local Metal (M1 Max) run passes every ignored test with shader-f16 and
    subgroups enabled and with each forced off (`FLARE_GPU_DISABLE_FEATURES`)
    ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
@@ -102,12 +102,18 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     end-to-end model reference test.
 12. Each format has a WGSL dequant-matvec kernel compared with CPU in the weekly
     software-Vulkan job. No full-model GPU run.
-13. A real Q4_K block is unit-tested (`q4k_real_model.rs`), and a Llama-3.2-1B Q4_K_M run
-    was recorded in April 2026 ([BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md)).
-    That run predates the Q/K layout fix (#539). No reference comparison exists.
-14. The browser loader keeps raw quantized layer weights. Only Q8_0 is
-    exercised in browser CI. SDK preflight accepts F16 and Q4_K as supported,
-    marks other formats experimental, and refuses Q4_0 before downloading,
+13. A small Q4_K_M fixture (Q4_K and Q6_K, GQA, tied output, Llama 3 RoPE
+    factors) is checked against 16 steps of pinned llama.cpp logits: natively on
+    every load path in `CI / Test` (`flare-loader/tests/q4km.rs`), in the packaged
+    browser runner, and in the software GPU job (native `q4km_fixture.rs` and
+    browser WebGPU decode). Llama-3.2-1B-Instruct Q4_K_M and Q8_0 are opt-in
+    native CPU tests (`LLAMA32_Q4KM_GGUF`, `LLAMA32_Q8_GGUF`): every greedy token
+    over four prompts matches llama.cpp. No real Q4_K_M model has been run on a
+    GPU or in a browser. See
+    [the fixture README](flare-loader/tests/fixtures/q4km/README.md).
+14. The browser loader keeps raw quantized layer weights. Only Q8_0
+    and Q4_K_M are exercised in browser CI. SDK preflight accepts F16, Q4_K and
+    Q6_K as supported, marks other formats experimental, and refuses Q4_0 before downloading,
     because its layer weights trap during CPU warmup ([#529](../../issues/529)).
     This matrix counts only tested paths, so preflight acceptance alone is not "Tested".
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
@@ -210,9 +216,10 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - Ring-buffer KV cache with Q8 and KIVI-style 2-bit options.
 - Progressive inference with a partially loaded model (native core API).
 - Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md);
-  Granite 4.2's lone GPT-2 ByteLevel pipeline is checked against Hugging Face IDs in `flare-loader/tests/granite.rs`).
+  Granite 4.2's lone GPT-2 ByteLevel pipeline is checked against Hugging Face IDs in `flare-loader/tests/granite.rs`,
+  and Llama 3's pipeline [here](flare-core/tests/fixtures/llama3/README.md)).
   Native hosts can also build it from GGUF metadata when the model declares
-  `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen). Unsupported tokenizer types fail at load.
+  `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
 - Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).

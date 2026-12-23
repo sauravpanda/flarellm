@@ -20,7 +20,7 @@
 // Causal masking: workgroup (query_pos, head_idx) attends to key/value
 //   positions 0..=query_pos only.
 //
-// Grouped-query attention: kv_head = head_idx % num_kv_heads.
+// Grouped-query attention: kv_head = head_idx / (num_heads / num_kv_heads).
 //
 // Supports optional Gemma-2-style logit soft-cap:
 //   score = tanh(raw_score / softcap) * softcap   (when softcap > 0)
@@ -73,7 +73,7 @@ fn prefill_attention(
     }
 
     // Grouped-query attention: map attention head → KV head.
-    let kv_head = head_idx % num_kv_heads;
+    let kv_head = head_idx / (num_heads / num_kv_heads);
 
     // Flat strides.
     let q_stride  = num_heads    * head_dim;

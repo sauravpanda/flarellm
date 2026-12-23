@@ -799,6 +799,7 @@ mod tests {
             layers: vec![layer],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
+            rope_factors: None,
         };
 
         Model::new(config, weights)
@@ -1567,6 +1568,7 @@ mod tests {
             layers: (0..config.num_layers).map(|_| make_layer()).collect(),
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
+            rope_factors: None,
         };
 
         Model::new(config, weights)

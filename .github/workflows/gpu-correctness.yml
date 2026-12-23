@@ -9,6 +9,7 @@ on:
       - 'flare-gpu/**'
       - 'flare-loader/src/quantize.rs'
       - 'flare-loader/src/rope_layout.rs'
+      - 'flare-loader/tests/fixtures/q4km/**'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/tests/browser/rope-reference.mjs'
   workflow_dispatch:

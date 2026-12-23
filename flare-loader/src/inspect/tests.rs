@@ -237,6 +237,12 @@ fn mixed_quantization_is_reported() {
     assert!(r.quantization.mixed);
     assert_eq!(r.quantization.dominant, "Q4_K");
     assert!(r.quantization.formats.iter().any(|f| f.format == "Q6_K"));
+    // Browser CI runs this Q4_K_M mix; other companions stay experimental.
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    let (header, size) = llama(Q4_K)
+        .tensor("blk.9.ffn_down.weight", &[256, 64], 6) // Q5_0
+        .build();
+    let r = complete(&header, Some(size), &InspectOptions::default());
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
     assert!(!r.warnings.is_empty());
 }

@@ -86,6 +86,7 @@ fn make_model() -> Model {
         layers,
         output_norm: Tensor::from_vec(vec![1.0; DIM], &[DIM]).unwrap(),
         output_weight: t(VOCAB * DIM, 101),
+        rope_factors: None,
     };
     Model::new(config, model_weights)
 }

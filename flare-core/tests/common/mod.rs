@@ -59,6 +59,7 @@ pub fn make_model() -> Model {
         layers: vec![make_layer(), make_layer()],
         output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
         output_weight: Tensor::from_vec(w(vocab * dim), &[vocab * dim]).unwrap(),
+        rope_factors: None,
     };
 
     Model::new(config, weights)

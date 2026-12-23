@@ -11,6 +11,8 @@ use serde_json::Value;
 
 const SMOLLM2_JSON: &str = include_str!("fixtures/tokenizer/smollm2-reduced.json");
 const SMOLLM2_REF: &str = include_str!("fixtures/tokenizer/reference.json");
+const LLAMA3_JSON: &str = include_str!("fixtures/llama3/tokenizer.json");
+const LLAMA3_REF: &str = include_str!("fixtures/llama3/reference.json");
 const QWEN3_JSON: &str = include_str!("fixtures/qwen3/qwen3-reduced.json");
 const QWEN3_REF: &str = include_str!("fixtures/qwen3/reference.json");
 
@@ -120,6 +122,12 @@ fn qwen2_gguf_vocab_matches_hf_qwen3_reference_ids() {
     assert_eq!(tokenizer.encode("<|im_start|>").unwrap(), [151644]);
     assert_eq!(tokenizer.encode("<think>").unwrap(), [151667]);
     assert_eq!(tokenizer.eos_token_id(), Some(151645));
+}
+
+#[test]
+fn llama_bpe_gguf_vocab_matches_hf_llama3_reference_ids() {
+    let parts = gguf_parts(LLAMA3_JSON);
+    assert_reference(&build(&parts, "llama-bpe", None, None), LLAMA3_REF);
 }
 
 #[test]
