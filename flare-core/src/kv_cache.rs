@@ -513,6 +513,13 @@ impl KvCache {
         self.length == 0
     }
 
+    /// Cached positions a decode step attends to after writing its own K/V
+    /// and before [`Self::advance`]. Once the ring is full the new entry has
+    /// replaced the oldest one, so this stays at `max_seq_len`.
+    pub fn len_with_current(&self) -> usize {
+        (self.length + 1).min(self.max_seq_len)
+    }
+
     /// Current write position in the ring buffer.
     pub fn position(&self) -> usize {
         self.position
