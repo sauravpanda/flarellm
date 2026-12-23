@@ -2260,7 +2260,7 @@ impl Model {
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
             let token_embed = self.embed_token(token_id);
             let token_embed = token_embed.as_slice();
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
 
             let t_gpu = self.decode_tick();
             let gpu_logits = self.backend.forward_single_token_gpu(
@@ -2395,7 +2395,7 @@ impl Model {
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
             let token_embed = self.embed_token(token_id);
             let token_embed = token_embed.as_slice();
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
 
             let maybe_logits = self
                 .backend
@@ -2839,7 +2839,7 @@ impl Model {
             );
 
             // Grouped-query attention
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -4566,7 +4566,7 @@ impl Model {
                 &self.forward_buffers.v_data,
             );
 
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -5182,7 +5182,7 @@ impl Model {
                 &self.forward_buffers.v_data,
             );
 
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -12466,6 +12466,36 @@ mod tests {
                 assert!((a - b).abs() < 1e-4, "chunk {chunk} decode: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn test_decode_past_full_context_attends_to_the_latest_window() {
+        // With one layer a token's K/V depend only on the token, and RoPE
+        // attention only on relative positions. Decoding past a full context
+        // must therefore match a fresh prefill of just the latest window.
+        let mut model = tiny_multi_layer_model(1);
+        let window = model.config().max_seq_len;
+        let vocab = model.config().vocab_size as u32;
+        let tokens: Vec<u32> = (0..window as u32 * 2 + 5)
+            .map(|i| (i * i + 3) % vocab)
+            .collect();
+        model.forward_prefill(&tokens[..window]);
+        for pos in window..tokens.len() {
+            let actual = model.forward(tokens[pos], pos);
+            let mut fresh = tiny_multi_layer_model(1);
+            let expected = fresh.forward_prefill(&tokens[pos + 1 - window..=pos]);
+            for (a, b) in actual.data().iter().zip(expected.data()) {
+                assert!((a - b).abs() < 1e-4, "position {pos}: {a} vs {b}");
+            }
+        }
+
+        // The fused greedy path shares the window.
+        let pos = tokens.len();
+        let mut fresh = tiny_multi_layer_model(1);
+        let mut latest = tokens[pos + 1 - window..].to_vec();
+        latest.push(2);
+        let expected = crate::sampling::sample_greedy(fresh.forward_prefill(&latest).data());
+        assert_eq!(model.forward_greedy(2, pos).0, expected);
     }
 
     #[test]
