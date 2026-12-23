@@ -5,8 +5,8 @@
 //
 // Q4_1 block layout (20 bytes = 5 u32 per block, 32 weights per block):
 //   u32[0]     : d (f16 LE, lower 16 bits) + m (f16 LE, upper 16 bits)
-//   u32[1..5]  : qs[16] — 4-bit nibbles; byte k → (weight[2k], weight[2k+1])
-//                          lo nibble = weight[2k], hi nibble = weight[2k+1]
+//   u32[1..5]  : qs[16] — 4-bit nibbles; byte k → (weight[k], weight[k+16])
+//                          lo nibble = weight[k], hi nibble = weight[k+16]
 //
 // Weight reconstruction: w[i] = d * q + m, where q ∈ [0, 15].
 //
@@ -72,13 +72,13 @@ fn dequant_matvec_q4_1(
                 let byte_val = (q_u32 >> (bi * 8u)) & 0xFFu;
                 let lo = f32(byte_val & 0x0Fu);
                 let hi = f32((byte_val >> 4u) & 0x0Fu);
-                let pos = qi * 8u + bi * 2u;
+                let pos = qi * 4u + bi;
 
                 let w_lo = d * lo + m;
                 let w_hi = d * hi + m;
 
                 acc = acc + w_lo * vec[vec_base + pos];
-                acc = acc + w_hi * vec[vec_base + pos + 1u];
+                acc = acc + w_hi * vec[vec_base + pos + 16u];
             }
         }
 

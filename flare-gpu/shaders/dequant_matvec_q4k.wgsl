@@ -6,17 +6,17 @@
 // Q4_K block layout (144 bytes = 36 u32 per block, 256 weights per block):
 //   u32[0]     : d (f16 LE, lower 16 bits) + dmin (f16 LE, upper 16 bits)
 //   u32[1..4]  : scales[12] — 8 (scale, min) pairs packed in 12 bytes
-//   u32[4..36] : qs[128] — 4-bit nibbles; low nibbles → weights 0..127,
-//                           high nibbles → weights 128..255
+//   u32[4..36] : qs[128] — 4-bit nibbles in 4 groups of 32 bytes; group g holds
+//                           weights 64g..64g+31 in its low nibbles (sub-block 2g)
+//                           and 64g+32..64g+63 in its high nibbles (sub-block 2g+1)
 //
-// Scale decoding (same as dequant_q4k.wgsl):
+// Scale decoding (ggml `get_scale_min_k4`, same as dequant_q4k.wgsl):
 //   sc[i]     = scales_raw[i]   & 0x3F
 //   mn[i]     = scales_raw[i+4] & 0x3F
-//   sc[i+4]   = (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2)
-//   mn[i+4]   = (scales_raw[i+4] >> 6) | ((scales_raw[i+8] >> 4) << 2)
+//   sc[i+4]   = (scales_raw[i+8] & 0x0F) | ((scales_raw[i] >> 6) << 4)
+//   mn[i+4]   = (scales_raw[i+8] >> 4) | ((scales_raw[i+4] >> 6) << 4)
 //
-// Weight reconstruction: w[j]     = d * sc[j/32]   * lo_nibble - dmin * mn[j/32]
-//                         w[j+128] = d * sc[j/32+4] * hi_nibble - dmin * mn[j/32+4]
+// Weight reconstruction: w[j] = d * sc[j/32] * nibble - dmin * mn[j/32]
 //
 // One workgroup per (output row, batch item). 64 threads split the blocks;
 // a tree reduction over workgroup-shared memory accumulates partial sums.
@@ -82,24 +82,25 @@ fn dequant_matvec_q4k(
             let sr_i8 = (raw[raw_base + 3u] >> (i * 8u)) & 0xFFu;
             sc[i]      = sr_i & 0x3Fu;
             mn[i]      = sr_i4 & 0x3Fu;
-            sc[i + 4u] = (sr_i >> 6u) | ((sr_i8 & 0x0Fu) << 2u);
-            mn[i + 4u] = (sr_i4 >> 6u) | ((sr_i8 >> 4u) << 2u);
+            sc[i + 4u] = (sr_i8 & 0x0Fu) | ((sr_i >> 6u) << 4u);
+            mn[i + 4u] = (sr_i8 >> 4u) | ((sr_i4 >> 6u) << 4u);
         }
 
         // Process qs[128]: each byte yields two 4-bit nibbles → two weights.
-        // low nibbles give weights 0..127, high nibbles give weights 128..255.
+        // Byte j is in group g = j / 32: weights 32g + j (low) and 32g + j + 32 (high).
         for (var j = 0u; j < 128u; j = j + 1u) {
             let q_u32    = raw[raw_base + 4u + j / 4u];
             let byte_val = (q_u32 >> ((j % 4u) * 8u)) & 0xFFu;
             let lo = f32(byte_val & 0x0Fu);
             let hi = f32((byte_val >> 4u) & 0x0Fu);
-            let sub = j / 32u;
+            let g = j / 32u;
 
-            let w_lo = d * f32(sc[sub])      * lo - dmin * f32(mn[sub]);
-            let w_hi = d * f32(sc[sub + 4u]) * hi - dmin * f32(mn[sub + 4u]);
+            let w_lo = d * f32(sc[2u * g])      * lo - dmin * f32(mn[2u * g]);
+            let w_hi = d * f32(sc[2u * g + 1u]) * hi - dmin * f32(mn[2u * g + 1u]);
 
-            acc = acc + w_lo * vec[vec_base + j];
-            acc = acc + w_hi * vec[vec_base + j + 128u];
+            let pos = 32u * g + j;
+            acc = acc + w_lo * vec[vec_base + pos];
+            acc = acc + w_hi * vec[vec_base + pos + 32u];
         }
 
         b = b + 64u;

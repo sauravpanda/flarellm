@@ -5888,7 +5888,7 @@ mod tests {
     /// Verify GPU Q4_1 dequantization against a known reference.
     ///
     /// One block: d=1.0 (f16 0x3C00), m=0.0 (f16 0x0000), all qs bytes = 0x12
-    /// → 16 pairs of (lo=2, hi=1) → output = [2, 1, 2, 1, …] (32 floats).
+    /// → lo=2, hi=1 → output = [2; 16] then [1; 16] (32 floats).
     ///
     /// Requires a GPU adapter; run with: `cargo test -p flarellm-gpu -- --ignored`
     #[test]
@@ -5910,16 +5910,16 @@ mod tests {
         assert_eq!(result.len(), 32, "expected 32 weights");
         for i in 0..16 {
             assert!(
-                (result[i * 2] - 2.0).abs() < 1e-3,
+                (result[i] - 2.0).abs() < 1e-3,
                 "q4_1 lo mismatch at [{}]: got {}, expected 2.0",
-                i * 2,
-                result[i * 2]
+                i,
+                result[i]
             );
             assert!(
-                (result[i * 2 + 1] - 1.0).abs() < 1e-3,
+                (result[i + 16] - 1.0).abs() < 1e-3,
                 "q4_1 hi mismatch at [{}]: got {}, expected 1.0",
-                i * 2 + 1,
-                result[i * 2 + 1]
+                i + 16,
+                result[i + 16]
             );
         }
     }
@@ -6075,7 +6075,7 @@ mod tests {
     /// One block: d=1.0, m=0.0, all qs bytes = 0x12 (lo=2, hi=1).
     /// Input vector: all 1.0.
     /// Expected dot product: Σ(d*q+m) × 1.0 for all 32 weights.
-    /// = Σ [2, 1, 2, 1, ... (16 pairs)] = 16×2 + 16×1 = 48.
+    /// = Σ [2; 16] + Σ [1; 16] = 16×2 + 16×1 = 48.
     ///
     /// Requires a GPU adapter; run with: `cargo test -p flarellm-gpu -- --ignored`
     #[test]
@@ -6097,7 +6097,7 @@ mod tests {
         let result = backend.dequant_matvec_q4_1(&raw, &input, 1, 1, 1);
 
         assert_eq!(result.len(), 1, "expected 1 output");
-        // weights: [2,1]*16 → dot with [1]*32 = 16*2 + 16*1 = 48
+        // weights: [2]*16 + [1]*16 → dot with [1]*32 = 16*2 + 16*1 = 48
         assert!(
             (result[0] - 48.0).abs() < 1e-2,
             "dequant_matvec_q4_1 mismatch: got {}, expected 48.0",
@@ -6275,11 +6275,10 @@ mod tests {
     /// Verify GPU Q4_K dequantization against a known reference.
     ///
     /// One block: d=1.0, dmin=0.0, all sc[*]=1, mn[*]=0, all qs bytes = 0x12
-    /// → output[0..128]=2.0, output[128..256]=1.0.
+    /// → sub-blocks of 32 weights alternate 2.0 (low nibbles) and 1.0 (high nibbles).
     ///
-    /// Scale encoding: scales_raw[0..4] = 0x41 sets sc[0..4]=1 and sc[4..8]=1
-    /// (upper 2 bits of 0x41 are 01, so (0x41>>6)=1; scales_raw[8..12]=0 so
-    /// (0 & 0x0F)<<2=0; sc[i+4] = 1|0 = 1). mn[*]=0 since scales_raw[4..8]=0.
+    /// Scale encoding: scales_raw[0..4] = 0x01 sets sc[0..4]=1 and
+    /// scales_raw[8..12] = 0x01 sets sc[4..8]=1. mn[*]=0 since the other bits are 0.
     ///
     /// Requires a GPU adapter; run with: `cargo test -p flarellm-gpu -- --ignored`
     #[test]
@@ -6290,12 +6289,10 @@ mod tests {
         raw[0] = 0x00;
         raw[1] = 0x3C;
         // dmin = 0.0 (already zero)
-        // scales_raw[0..4] = 0x41: sc[i]=1, bits[7:6]=01 → sc[i+4]=1
-        for b in raw[4..8].iter_mut() {
-            *b = 0x41;
-        }
+        // scales_raw[0..4] = 0x01: sc[0..4]=1; scales_raw[8..12] = 0x01: sc[4..8]=1
+        raw[4..8].fill(0x01);
+        raw[12..16].fill(0x01);
         // scales_raw[4..8] = 0x00: mn[*]=0 (already zero)
-        // scales_raw[8..12] = 0x00 (already zero): lower nibble=0 → sc[i+4] unchanged
         // qs[128]: lo=2, hi=1 → byte = 0x12
         for b in raw[16..144].iter_mut() {
             *b = 0x12;
@@ -6305,18 +6302,11 @@ mod tests {
         let result = backend.dequant_q4k(&raw, 1);
 
         assert_eq!(result.len(), 256, "expected 256 weights");
-        for j in 0..128 {
+        for (j, &got) in result.iter().enumerate() {
+            let expected = if (j / 32) % 2 == 0 { 2.0 } else { 1.0 };
             assert!(
-                (result[j] - 2.0).abs() < 1e-3,
-                "q4k lo mismatch at [{}]: got {}, expected 2.0",
-                j,
-                result[j]
-            );
-            assert!(
-                (result[j + 128] - 1.0).abs() < 1e-3,
-                "q4k hi mismatch at [{}]: got {}, expected 1.0",
-                j + 128,
-                result[j + 128]
+                (got - expected).abs() < 1e-3,
+                "q4k mismatch at [{j}]: got {got}, expected {expected}"
             );
         }
     }
@@ -6337,11 +6327,10 @@ mod tests {
         raw[0] = 0x00;
         raw[1] = 0x3C;
         // dmin = 0.0 (already zero)
-        // scales_raw[0..4] = 0x41: sc[i]=1, bits[7:6]=01 → sc[i+4]=1
-        for b in raw[4..8].iter_mut() {
-            *b = 0x41;
-        }
-        // scales_raw[4..8] and [8..12] = 0x00 (mn[*]=0, already zero)
+        // scales_raw[0..4] = 0x01: sc[0..4]=1; scales_raw[8..12] = 0x01: sc[4..8]=1
+        raw[4..8].fill(0x01);
+        raw[12..16].fill(0x01);
+        // scales_raw[4..8] = 0x00: mn[*]=0 (already zero)
         // qs[128]: lo=2, hi=1 → byte = 0x12
         for b in raw[16..144].iter_mut() {
             *b = 0x12;
@@ -6372,9 +6361,8 @@ mod tests {
         let mut block = [0u8; 144];
         block[0] = 0x00;
         block[1] = 0x3C; // d = 1.0
-        for b in block[4..8].iter_mut() {
-            *b = 0x41; // sc[*]=1
-        }
+        block[4..8].fill(0x01); // sc[0..4]=1
+        block[12..16].fill(0x01); // sc[4..8]=1
         for b in block[16..144].iter_mut() {
             *b = 0x12; // qs: lo=2, hi=1
         }

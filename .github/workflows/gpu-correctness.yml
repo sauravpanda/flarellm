@@ -1,10 +1,13 @@
 name: GPU correctness (software Vulkan)
 
 on:
-  # Validate changes to this workflow before it reaches the default branch.
+  # Pull requests that change the GPU code, its CPU references or this workflow.
   pull_request:
     paths:
       - '.github/workflows/gpu-correctness.yml'
+      - '.github/scripts/run_gpu_tests.py'
+      - 'flare-gpu/**'
+      - 'flare-loader/src/quantize.rs'
       - 'flare-loader/src/rope_layout.rs'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/tests/browser/rope-reference.mjs'

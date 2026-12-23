@@ -5,8 +5,8 @@
 //
 // IQ4_NL block layout (18 bytes per block, 32 weights per block):
 //   bytes 0-1:  scale (f16 LE)
-//   bytes 2-17: qs[16] — 4-bit nibbles; byte k → (weight[2k], weight[2k+1])
-//                         lo nibble = weight[2k], hi nibble = weight[2k+1]
+//   bytes 2-17: qs[16] — 4-bit nibbles; byte k → (weight[k], weight[k+16])
+//                         lo nibble = weight[k], hi nibble = weight[k+16]
 //
 // Weight reconstruction: w[i] = scale * kvalues_iq4nl[nibble]
 // where kvalues_iq4nl is the 16-entry signed lookup table from llama.cpp.
@@ -90,8 +90,8 @@ fn dequant_matvec_iq4nl(
             let hi_nibble = (byte_val >> 4u) & 0x0Fu;
             let w_lo = scale * f32(KVALUES_IQ4NL[lo_nibble]);
             let w_hi = scale * f32(KVALUES_IQ4NL[hi_nibble]);
-            acc = acc + w_lo * vec[vec_base + k * 2u];
-            acc = acc + w_hi * vec[vec_base + k * 2u + 1u];
+            acc = acc + w_lo * vec[vec_base + k];
+            acc = acc + w_hi * vec[vec_base + k + 16u];
         }
 
         b = b + 64u;

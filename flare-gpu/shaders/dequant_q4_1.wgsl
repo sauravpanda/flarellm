@@ -3,7 +3,7 @@
 // Layout (20 bytes / 5 u32 per block, 32 weights per block):
 //   bytes 0-1  : d  (f16 LE scale)
 //   bytes 2-3  : m  (f16 LE additive bias)
-//   bytes 4-19 : qs[16] (4-bit nibbles, low nibble = even weight, high = odd)
+//   bytes 4-19 : qs[16] (4-bit nibbles; byte k: low nibble = weight k, high = weight k+16)
 //
 // Reconstruction: output[i] = d * q + m, q in [0, 15].
 //
@@ -43,9 +43,9 @@ fn dequant_q4_1(
             let byte_val = (q_u32 >> (bi * 8u)) & 0xFFu;
             let lo = byte_val & 0x0Fu;
             let hi = (byte_val >> 4u) & 0x0Fu;
-            let pos = qi * 8u + bi * 2u;
+            let pos = qi * 4u + bi;
             output[out_base + pos] = d * f32(lo) + m;
-            output[out_base + pos + 1u] = d * f32(hi) + m;
+            output[out_base + pos + 16u] = d * f32(hi) + m;
         }
     }
 }
