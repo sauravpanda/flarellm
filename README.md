@@ -413,13 +413,15 @@ cargo run --release -p flarellm-server --example e2e_bench -- --speculative # n-
 published) is the simplest way to run inference in-process, for example from a
 Tauri app. It takes typed requests, returns typed steps with usage and timing,
 and supports cancellation between tokens. **Preview scope:** CPU only, dense
-Qwen3 models up to 0.6B with Q8_0/F32 tensors, and a context of at most 512
-tokens. For other models, use the low-level API below.
+Qwen3 models up to 1.7B with Q8_0, Q4_0, Q4_K_M or F32 tensors, and a context of
+512 tokens by default and 4,096 at most. `count_tokens()` tells what fits; a full
+4,096-token context needs about 1.3 GB besides the weights. For other models, use
+the low-level API below.
 
 ```rust
 use flare_native::{GenerationRequest, LoadOptions, NativeEngine, Step};
 
-let options = LoadOptions { context: 512, threads: std::num::NonZeroUsize::new(4) };
+let options = LoadOptions { context: 2048, threads: std::num::NonZeroUsize::new(4) };
 let mut engine = NativeEngine::load("model.gguf", "tokenizer.json", options)?;
 
 engine.begin(GenerationRequest::prompt("Hello", 64))?;

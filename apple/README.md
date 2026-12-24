@@ -13,8 +13,11 @@ an owned, serial C bridge. It does not run a server or embed a browser.
 - Dense Qwen3 up to 0.6B, Q8_0/F32 GGUF plus the original `tokenizer.json`.
   The public model manifest pins revisions, SHA-256 hashes, and exact lengths.
 - Greedy raw-prompt generation or the existing Qwen3 non-thinking text chat
-  template. Context is explicitly bounded to 32–512 total tokens; reserve output
-  space. Overflow is an error, never silent truncation.
+  template. Context is 32–4096 total tokens, 512 by default; reserve output
+  space. Overflow is an error, never silent truncation. `countTokens` says how
+  much of the context a prompt or chat uses. A full 4096-token context took
+  1.3 GB on a Mac besides the mapped weights, against 0.3 GB at 512. It has not
+  been measured on an iPhone, so test on the device before raising it.
 - Streaming UTF-8 text, EOS/length completion, cancellation between native steps,
   and reusable loaded weights. Each new request resets KV state; conversation
   history is supplied by the caller. Sampling, tool schemas, and prefix reuse are
@@ -66,8 +69,8 @@ Callbacks execute synchronously on the model's dedicated queue. Keep them short;
 they provide backpressure and must not synchronously wait for another call on the
 same model. The wrapper does not create an unbounded AsyncStream. Concurrent
 requests or close-during-generation return `busy`. `Task.cancel()` stops at the
-next boundary before/after the full prompt prefill or between decoded tokens;
-it cannot interrupt prefill or a kernel already executing. Loading can be cancelled before/after the
+next boundary between decoded tokens or prefill steps of up to 256 prompt tokens;
+it cannot interrupt a kernel already executing. Loading can be cancelled before/after the
 native load, not halfway through weight allocation. Interrupted generation resets
 KV state before another request runs. Explicit `close()` releases native resources;
 the ownership wrapper also releases them when its last reference disappears.

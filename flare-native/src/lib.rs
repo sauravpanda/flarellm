@@ -24,7 +24,7 @@
 //! use std::sync::{Arc, Mutex};
 //!
 //! # fn main() -> Result<(), flare_native::EngineError> {
-//! let options = LoadOptions { context: 512, threads: std::num::NonZeroUsize::new(2) };
+//! let options = LoadOptions { context: 2048, threads: std::num::NonZeroUsize::new(2) };
 //! let engine = NativeEngine::load("model.gguf", "tokenizer.json", options)?;
 //! let engine = Arc::new(Mutex::new(engine));
 //!
@@ -60,9 +60,31 @@
 //! Cancellation is cooperative at token granularity: each [`next`](NativeEngine::next)
 //! call decodes exactly one token and returns, so a caller can stop between
 //! tokens and call [`reset`](NativeEngine::reset). [`generate`](NativeEngine::generate)
-//! does this with an [`AtomicBool`]. [`prefill`](NativeEngine::prefill)
-//! processes the whole prompt in one batch and cannot be interrupted; its cost
-//! is bounded by the context length (at most 512 tokens).
+//! does this with an [`AtomicBool`]. A long prompt can take seconds to process:
+//! [`prefill`](NativeEngine::prefill) runs all of it, while
+//! [`prefill_step`](NativeEngine::prefill_step) runs at most [`PREFILL_STEP`]
+//! tokens per call, so a caller can stop in between. `generate` uses the latter.
+//!
+//! # Context length and memory
+//!
+//! Weights are memory-mapped; the KV cache is the main cost that grows with the
+//! conversation. It takes [`kv_bytes_per_token`](NativeEngine::kv_bytes_per_token)
+//! per context token, which most operating systems commit only as tokens are
+//! processed, and keep until the engine is dropped. Processing a long prompt
+//! needs working memory on top. For a context filled to the end:
+//!
+//! | context | KV cache, Qwen3-0.6B and 1.7B | measured footprint, 0.6B Q8_0 |
+//! |---:|---:|---:|
+//! | 512 | 112 MiB | 313 MiB |
+//! | 2,048 | 448 MiB | 705 MiB |
+//! | 4,096 | 896 MiB | 1,316 MiB |
+//!
+//! The footprint (macOS, M1 Max, `peak_rss` example) excludes the memory-mapped
+//! weights, which the system can drop.
+//!
+//! Pick a context the device can afford, especially on phones. Use
+//! [`count_tokens`](NativeEngine::count_tokens) to check what fits before
+//! [`begin`](NativeEngine::begin).
 //!
 //! # Panics
 //!
@@ -96,15 +118,20 @@ pub use ffi::*;
 
 /// Smallest accepted context length, in tokens.
 pub const MIN_CONTEXT: usize = 32;
-/// Largest accepted context length, in tokens.
-pub const MAX_CONTEXT: usize = 512;
+/// Largest accepted context length, in tokens. See the
+/// [crate docs](crate#context-length-and-memory) for what it costs.
+pub const MAX_CONTEXT: usize = 4096;
+/// Context length used by [`LoadOptions::default`].
+pub const DEFAULT_CONTEXT: usize = 512;
+/// Most prompt tokens one [`NativeEngine::prefill_step`] call processes.
+pub const PREFILL_STEP: usize = 256;
 
 /// Errors from the engine. `Display` strings are the messages the C ABI
 /// reports, so they are stable.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EngineError {
-    #[error("context must be between 32 and 512 tokens")]
+    #[error("context must be between 32 and 4096 tokens")]
     InvalidContext,
     #[error("thread count must be at least 1")]
     InvalidThreads,
@@ -156,7 +183,7 @@ pub type Result<T, E = EngineError> = std::result::Result<T, E>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadOptions {
     /// Context length in tokens: prompt plus generated tokens must fit.
-    /// Must be within [`MIN_CONTEXT`]`..=`[`MAX_CONTEXT`]. Default 512.
+    /// Must be within [`MIN_CONTEXT`]`..=`[`MAX_CONTEXT`]. Default [`DEFAULT_CONTEXT`].
     pub context: usize,
     /// Worker threads for matrix work. `None` (the default) keeps the
     /// process-wide rayon pool, which Flare caps at
@@ -173,7 +200,7 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         Self {
-            context: MAX_CONTEXT,
+            context: DEFAULT_CONTEXT,
             threads: None,
         }
     }
@@ -448,6 +475,24 @@ impl NativeEngine {
         self.core.model.config().max_seq_len
     }
 
+    /// KV-cache memory per context token, in bytes. Multiply by
+    /// [`context`](Self::context) for the most the cache can use.
+    pub fn kv_bytes_per_token(&self) -> usize {
+        let config = self.core.model.config();
+        2 * config.num_layers * config.num_kv_heads * config.head_dim * size_of::<f32>()
+    }
+
+    /// Count the prompt tokens [`begin`](Self::begin) would use for `input`,
+    /// including the chat template for [`Input::Messages`]. Works at any time,
+    /// also during a request, and changes nothing. A request fits when this
+    /// plus its `max_tokens` is at most [`context`](Self::context).
+    ///
+    /// The count may exceed the context, so a caller can drop old messages
+    /// until the rest fit.
+    pub fn count_tokens(&mut self, input: &Input) -> Result<usize> {
+        self.guarded(|core| core.encode(input).map(|ids| ids.len()))
+    }
+
     /// True while a request has begun and not yet finished.
     pub fn is_generating(&self) -> bool {
         self.core.run.as_ref().is_some_and(|r| !r.done)
@@ -460,10 +505,24 @@ impl NativeEngine {
         self.guarded(|core| core.begin(request))
     }
 
-    /// Process the whole prompt in one batch. After it returns `ready`,
-    /// call [`next`](Self::next). Not interruptible.
+    /// Process the whole prompt. After it returns `ready`, call
+    /// [`next`](Self::next). Not interruptible; see
+    /// [`prefill_step`](Self::prefill_step).
     pub fn prefill(&mut self) -> Result<PrefillProgress> {
-        self.guarded(Core::prefill)
+        self.guarded(|core| loop {
+            let progress = core.prefill_step()?;
+            if progress.ready {
+                return Ok(progress);
+            }
+        })
+    }
+
+    /// Process at most [`PREFILL_STEP`] more prompt tokens. Call until it
+    /// returns `ready`; between calls the caller may report progress, or stop
+    /// with [`reset`](Self::reset). The result is the same as
+    /// [`prefill`](Self::prefill).
+    pub fn prefill_step(&mut self) -> Result<PrefillProgress> {
+        self.guarded(Core::prefill_step)
     }
 
     /// Generate one greedy token. Stop calling after [`Step::Done`]; a further
@@ -486,7 +545,7 @@ impl NativeEngine {
     ///
     /// `on_text` receives each nonempty text chunk; return
     /// [`ControlFlow::Break`] to stop (for example, when the receiver hung up).
-    /// `cancel` is checked before prefill and before every token. Stopping
+    /// `cancel` is checked before every prefill step and every token. Stopping
     /// either way returns [`FinishReason::Cancelled`]. The engine is reset
     /// after cancellation or an error, so it is ready for the next request.
     pub fn generate(
@@ -509,10 +568,14 @@ impl NativeEngine {
                     Run::usage,
                 ),
             };
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(cancelled(&self.core));
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(cancelled(&self.core));
+                }
+                if self.prefill_step()?.ready {
+                    break;
+                }
             }
-            while !self.prefill()?.ready {}
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(cancelled(&self.core));
@@ -649,21 +712,23 @@ impl Core {
         })
     }
 
+    /// Render and tokenize a request's input, as [`Self::begin`] submits it.
+    fn encode(&self, input: &Input) -> Result<Vec<u32>> {
+        let encoded = match input {
+            Input::Prompt(prompt) => self.tokenizer.encode(prompt),
+            Input::Messages(messages) if !messages.is_empty() => {
+                self.tokenizer.encode(&ChatTemplate::Qwen3.apply(messages))
+            }
+            Input::Messages(_) => return Err(EngineError::EmptyInput),
+        };
+        encoded.map_err(|e| EngineError::Tokenizer(e.to_string()))
+    }
+
     fn begin(&mut self, request: GenerationRequest) -> Result<BeginInfo> {
         if self.run.as_ref().is_some_and(|r| !r.done) {
             return Err(EngineError::Busy);
         }
-        let text = match request.input {
-            Input::Prompt(prompt) => prompt,
-            Input::Messages(messages) if !messages.is_empty() => {
-                ChatTemplate::Qwen3.apply(&messages)
-            }
-            Input::Messages(_) => return Err(EngineError::EmptyInput),
-        };
-        let prompt = self
-            .tokenizer
-            .encode(&text)
-            .map_err(|e| EngineError::Tokenizer(e.to_string()))?;
+        let prompt = self.encode(&request.input)?;
         let context = self.model.config().max_seq_len;
         if prompt.is_empty()
             || request.max_tokens == 0
@@ -698,21 +763,25 @@ impl Core {
         })
     }
 
-    fn prefill(&mut self) -> Result<PrefillProgress> {
+    fn prefill_step(&mut self) -> Result<PrefillProgress> {
         let run = self.run.as_mut().ok_or(EngineError::NotStarted)?;
         if run.done {
             return Err(EngineError::Finished);
         }
         if run.cursor < run.prompt.len() {
-            // The core batch API assumes a fresh prompt, not an existing KV
-            // prefix. Submit it once in full to preserve attention/RoPE state.
-            let end = run.prompt.len();
-            let logits = self.model.forward_prefill(&run.prompt);
+            // `begin` cleared the KV cache, so each chunk continues the last.
+            // Chunks also bound the per-layer scratch, which would otherwise
+            // hold a second copy of the KV cache for a long prompt.
+            let end = run.prompt.len().min(run.cursor + PREFILL_STEP);
+            let logits = self
+                .model
+                .forward_prefill_chunk(&run.prompt[run.cursor..end])
+                .map_err(|e| EngineError::Model(e.to_string()))?;
+            if !logits.data().iter().all(|x| x.is_finite()) {
+                return Err(EngineError::NonFinite("nonfinite prefill logits"));
+            }
             run.cursor = end;
             if end == run.prompt.len() {
-                if !logits.data().iter().all(|x| x.is_finite()) {
-                    return Err(EngineError::NonFinite("nonfinite prefill logits"));
-                }
                 run.pending = Some(logits.data().to_vec());
             }
         }

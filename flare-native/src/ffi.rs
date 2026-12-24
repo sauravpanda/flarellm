@@ -26,17 +26,31 @@ pub(crate) struct Request {
     pub(crate) max_tokens: usize,
 }
 
+/// JSON request body accepted by `flare_native_count_tokens`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CountRequest {
+    prompt: Option<String>,
+    messages: Option<Vec<ChatMessage>>,
+}
+
+fn input(
+    prompt: Option<String>,
+    messages: Option<Vec<ChatMessage>>,
+) -> std::result::Result<Input, EngineError> {
+    match (prompt, messages) {
+        (Some(prompt), None) => Ok(Input::Prompt(prompt)),
+        (None, Some(messages)) if !messages.is_empty() => Ok(Input::Messages(messages)),
+        _ => Err(EngineError::EmptyInput),
+    }
+}
+
 impl TryFrom<Request> for GenerationRequest {
     type Error = EngineError;
 
     fn try_from(request: Request) -> std::result::Result<Self, EngineError> {
-        let input = match (request.prompt, request.messages) {
-            (Some(prompt), None) => Input::Prompt(prompt),
-            (None, Some(messages)) if !messages.is_empty() => Input::Messages(messages),
-            _ => return Err(EngineError::EmptyInput),
-        };
         Ok(Self {
-            input,
+            input: input(request.prompt, request.messages)?,
             max_tokens: request.max_tokens,
         })
     }
@@ -173,7 +187,37 @@ pub unsafe extern "C" fn flare_native_begin(
     }
 }
 
-/// Process the entire prompt in one batch. Returns ready=true after prefill.
+/// Count the prompt tokens a request would use, chat template included. Takes
+/// `{"prompt":...}` or `{"messages":[...]}` and returns `{"promptTokens":n}`.
+/// Allowed during a request, which it does not affect.
+/// # Safety
+/// Engine must be live/exclusively accessed; request must be terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn flare_native_count_tokens(
+    engine: *mut NativeEngine,
+    request: *const c_char,
+) -> *mut c_char {
+    // SAFETY: forwarded ABI contract; panics are contained by call.
+    unsafe {
+        call(engine, |e| {
+            let request: CountRequest =
+                serde_json::from_str(string(request)?).map_err(|e| e.to_string())?;
+            let input = text(input(request.prompt, request.messages))?;
+            text(e.count_tokens(&input).map(|n| json!({"promptTokens":n})))
+        })
+    }
+}
+
+/// Process at most 256 more prompt tokens. Call until it returns ready=true;
+/// stop early with `flare_native_reset`.
+/// # Safety
+/// Engine must be live and exclusively accessed for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn flare_native_prefill_step(engine: *mut NativeEngine) -> *mut c_char {
+    unsafe { call(engine, |e| text(e.prefill_step().map(prefill_json))) }
+}
+
+/// Process the entire prompt. Returns ready=true after prefill.
 /// # Safety
 /// Engine must be live and exclusively accessed for the duration of the call.
 #[no_mangle]
