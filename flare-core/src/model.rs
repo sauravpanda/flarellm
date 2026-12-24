@@ -5748,7 +5748,7 @@ pub fn matvec(mat: &[f32], vec: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     {
         matvec_simd(mat, vec, rows, cols)
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // SAFETY: feature detection above ensures AVX2 + FMA are available
@@ -5808,7 +5808,7 @@ fn parallel_chunk_rows(total_work: usize, rows: usize) -> Option<usize> {
 ///
 /// # Safety
 /// Caller must ensure AVX2 + FMA are available (via `is_x86_feature_detected!`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_avx2(mat: &[f32], vec: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let total_work = rows * cols;
@@ -5843,7 +5843,7 @@ unsafe fn matvec_avx2(mat: &[f32], vec: &[f32], rows: usize, cols: usize) -> Vec
 ///
 /// # Safety
 /// `row` and `vec` must both have length `cols`. AVX2 + FMA must be available.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_avx2_row(row: &[f32], vec: &[f32], cols: usize) -> f32 {
     use std::arch::x86_64::*;
@@ -8528,7 +8528,7 @@ pub fn matvec_into(mat: &[f32], vec: &[f32], rows: usize, cols: usize, output: &
     {
         matvec_simd_into(mat, vec, rows, cols, output);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // SAFETY: feature detection above ensures AVX2 + FMA are available
@@ -8551,10 +8551,7 @@ pub fn matvec_into(mat: &[f32], vec: &[f32], rows: usize, cols: usize, output: &
 }
 
 /// Scalar matvec into pre-allocated output.
-#[cfg(any(
-    target_arch = "x86_64",
-    not(any(target_os = "macos", target_arch = "aarch64"))
-))]
+#[cfg(not(any(target_os = "macos", target_arch = "aarch64")))]
 fn matvec_scalar_into(mat: &[f32], vec: &[f32], _rows: usize, cols: usize, output: &mut [f32]) {
     for (i, out) in output.iter_mut().enumerate() {
         let row = &mat[i * cols..(i + 1) * cols];
@@ -8806,7 +8803,7 @@ fn matvec_simd_into(mat: &[f32], vec: &[f32], rows: usize, cols: usize, output: 
 ///
 /// # Safety
 /// Caller must ensure AVX2 + FMA are available.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matvec_avx2_into(
     mat: &[f32],
