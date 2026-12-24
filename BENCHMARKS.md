@@ -183,6 +183,39 @@ background load. `benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json`
 is a worked example: it shows that the SmolLM2 drop from ~175 to 54 tok/s in
 `BENCHMARK_HISTORY.md` was a hardware change, not a code regression.
 
+### Q4_K_M prefill: k-quant GEMM (2026-12-24, provisional)
+
+Prefill of Q4_K and Q6_K weights now unpacks each ~32 KiB panel of weight rows
+once per task, into int8 blocks shaped like Q8_0, and reuses it for up to 128
+tokens (`flare-core/src/gemm/kquant.rs`). Q4_K then runs on the Q8_0
+microkernels plus a small correction for the block mins; Q6_K has its own SDOT
+2×4 kernel on ARM and a portable one elsewhere. Before, Q4_K was unpacked again
+for every four tokens and Q6_K ran one token at a time.
+
+Same files and machine as the next section, 8 threads,
+`flare-bench -p 8,128,512 -n 32 -t 8 -r 2`, three rounds with the binaries
+before (`5ab7b48`) and after interleaved. **Provisional:** the machine was
+shared (1-minute load average 7–9; all samples in
+`benchmarks/native/2026-12-24-apple-m1-max-q4km-prefill.json`), so read the
+ratios rather than the absolute numbers. Median tok/s of the three round
+medians, with their range:
+
+| test | Q4_K_M before | Q4_K_M after | ratio | Q8_0 before | Q8_0 after |
+|---|---:|---:|---:|---:|---:|
+| prefill 8 tokens | 94 (78–102) | 175 (171–184) | 1.9× | 224 (202–229) | 226 (166–230) |
+| prefill 128 tokens | 116 (109–119) | 427 (402–431) | 3.7× | 494 (431–505) | 540 (510–557) |
+| prefill 512 tokens | 124 (118–126) | 456 (422–465) | 3.7× | 502 (493–563) | 509 (483–536) |
+| decode 32 tokens | 53.8 (53.3–54.0) | 55.2 (52.0–55.3) | 1.0× | 57.7 (56.6–58.6) | 55.0 (47.6–56.8) |
+
+The decode kernels and the Q8_0 arithmetic did not change; differences in those
+rows are noise. In one profiled 128-token prefill per build, Q4_K_M before →
+after: gate/up 479 → 124 ms, down 339 → 70 ms, Q/K/V 155 → 40 ms, attention
+output 73 → 19 ms. What remains against Q8_0 is unpacking, the min correction,
+Q6_K's two scales per 32 weights, and Q/K/V and gate/up not being fused into
+one product. Not measured here: CPUs with i8mm (M2 and later), x86 and WASM.
+The opt-in llama.cpp comparison still matches every greedy token; the worst
+logit error is 0.59 (Q4_K_M) and 0.44 (Q8_0).
+
 ### Llama-3.2-1B-Instruct: Q4_K_M vs Q8_0 (2026-12-23, provisional)
 
 Pinned files from `./scripts/download_q4k_model.sh` (`q4_k_m`: 808 MB,
@@ -206,7 +239,8 @@ The first Q4_K_M round coincided with a load spike (55), which explains its
 the memory-mapped figure is for `load_model_weights_zero_copy`, 64 decoded
 tokens.
 
-**Q4_K_M decodes as fast as Q8_0 but prefills about four times slower.** Matrix
+**Q4_K_M decodes as fast as Q8_0 but prefilled about four times slower** (since
+fixed, see the section above). Matrix
 products take 1.08 s of a 1.12 s profiled 128-token prefill. Per operation,
 Q8_0 → Q4_K_M: gate/up (all Q4_K) 102 → 507 ms, down (half Q6_K) 71 → 345 ms,
 Q/K/V 26 → 155 ms, attention output 20 → 73 ms. Q4_K already goes through the
@@ -248,7 +282,8 @@ for every key. Now:
   split into (row panel × token block) tasks on rayon, and each task keeps a
   ~32 KiB weight panel hot while it walks up to 128 tokens, four at a time.
   Microkernels: NEON SDOT 2×4, i8mm SMMLA 2×4, AVX2 1×4, WASM SIMD128 1×4 and
-  scalar; Q4_K reuses its existing row kernels on the same grid. Qwen3 and the
+  scalar; Q4_K reused its existing row kernels on the same grid (replaced on
+  2026-12-24, see the k-quant GEMM section above). Qwen3 and the
   fused `[gate; up]` weight go through the same path.
 - **Tiled attention** (`flare-core/src/attention.rs`) for prefill, chunked
   prefill and decode: tasks of (KV head × 16 queries) share K/V across the

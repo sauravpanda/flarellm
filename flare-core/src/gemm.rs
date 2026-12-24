@@ -1,4 +1,5 @@
-//! Cache-blocked Q8_0 GEMM for batched prefill.
+//! Cache-blocked quantized GEMM for batched prefill: Q8_0 here, Q4_K and Q6_K
+//! in [`kquant`].
 //!
 //! Prefill multiplies one weight matrix by every prompt token. Running it as
 //! a sequence of 2- or 4-token matvecs re-streams the whole weight matrix
@@ -21,6 +22,11 @@
 //! block, the same arithmetic as the single-token Q8_0 kernels.
 
 use crate::model::{f16_to_f32_inline, quantize_input_q8_0_into, QuantizedInput};
+#[cfg(target_arch = "aarch64")]
+use crate::model::{ggml_vdotq_s32, with_sdot};
+
+mod kquant;
+pub use kquant::{gemm_q4k, gemm_q6k};
 
 const QK: usize = 32;
 const BLOCK_BYTES: usize = 34;
@@ -143,16 +149,6 @@ impl PackedActivations {
     fn cols(&self) -> usize {
         self.blocks * QK
     }
-
-    /// Token `g * 4 + i`'s quants and Q8_0 block scales (zeros for padding).
-    pub fn token(&self, g: usize, i: usize) -> (&[i8], &[f32]) {
-        token(self, g, i)
-    }
-
-    /// Number of four-token groups (the batch rounded up, divided by 4).
-    pub fn groups(&self) -> usize {
-        self.groups
-    }
 }
 
 /// Raw output pointer shared by the GEMM tasks. Each task writes only the
@@ -201,46 +197,6 @@ fn gemm_q8_0_with(
     let out = OutPtr(output.as_mut_ptr());
     run_grid(rows, acts, panel, |r, g| {
         run_task(kernel, weight, rows, acts, out, r, g, panel)
-    });
-}
-
-/// Generic blocked driver for formats with a one-row × four-token kernel:
-/// `output[t * rows + r] = kernel(r, t / 4)[t % 4]`. Row panels of about
-/// `PANEL_BYTES` of weights (`row_bytes` per row) are walked against every
-/// token of a task, as in [`gemm_q8_0`].
-pub fn gemm_rows<F>(
-    rows: usize,
-    row_bytes: usize,
-    acts: &PackedActivations,
-    output: &mut [f32],
-    kernel: F,
-) where
-    F: Fn(usize, usize) -> [f32; TG] + Sync,
-{
-    if output.len() < acts.batch * rows || acts.batch == 0 {
-        debug_assert!(false, "gemm_rows: inconsistent shapes");
-        return;
-    }
-    let panel = (PANEL_BYTES / row_bytes.max(1)).clamp(1, 64);
-    let out = OutPtr(output.as_mut_ptr());
-    let batch = acts.batch;
-    run_grid(rows, acts, panel, |rr, gr| {
-        let mut p0 = rr.start;
-        while p0 < rr.end {
-            let p1 = (p0 + panel).min(rr.end);
-            for g in gr.clone() {
-                let valid = (batch - g * TG).min(TG);
-                for r in p0..p1 {
-                    let vals = kernel(r, g);
-                    for (t, &v) in vals.iter().enumerate().take(valid) {
-                        // SAFETY: as in `run_task`: in bounds (checked above)
-                        // and this task alone owns these rows × tokens.
-                        unsafe { out.write((g * TG + t) * rows + r, v) };
-                    }
-                }
-            }
-            p0 = p1;
-        }
     });
 }
 
@@ -439,6 +395,9 @@ fn scales4(acts: &PackedActivations, g: usize) -> &[f32] {
     &acts.scales4[g * acts.blocks * TG..(g + 1) * acts.blocks * TG]
 }
 
+#[cfg(target_arch = "aarch64")]
+use neon::{sdot_1x4, sdot_2x4};
+
 #[inline(always)]
 fn tile_2x4(
     kernel: Kernel,
@@ -451,8 +410,9 @@ fn tile_2x4(
 ) -> [[f32; TG]; 2] {
     match kernel {
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is baseline on aarch64; slices cover `blocks` blocks.
-        Kernel::Sdot => unsafe { neon::sdot_2x4(w0, w1, ws0, ws1, acts, g) },
+        // SAFETY: NEON is baseline on aarch64 and `with_sdot!` checks for SDOT;
+        // slices cover `blocks` blocks.
+        Kernel::Sdot => unsafe { with_sdot!(sdot_2x4(w0, w1, ws0, ws1, acts, g)) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: `Kernel::Smmla` is only chosen when FEAT_I8MM is detected.
         Kernel::Smmla => unsafe { neon::smmla_2x4(w0, w1, ws0, ws1, acts, g) },
@@ -471,8 +431,8 @@ fn tile_2x4(
 fn tile_1x4(kernel: Kernel, w: &[u8], ws: &[f32], acts: &PackedActivations, g: usize) -> [f32; TG] {
     match kernel {
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: NEON is baseline on aarch64; slices cover `blocks` blocks.
-        Kernel::Sdot | Kernel::Smmla => unsafe { neon::sdot_1x4(w, ws, acts, g) },
+        // SAFETY: as in `tile_2x4`.
+        Kernel::Sdot | Kernel::Smmla => unsafe { with_sdot!(sdot_1x4(w, ws, acts, g)) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `Kernel::Avx2` is only chosen when AVX2 and FMA are detected.
         Kernel::Avx2 => unsafe { avx2::dot_1x4(w, ws, acts, g) },
@@ -505,34 +465,11 @@ mod neon {
     use super::*;
     use std::arch::aarch64::*;
 
-    /// SDOT (`vdotq_s32`): 4 lanes of 4-byte int8 dot products.
-    #[inline(always)]
-    unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-        #[cfg(target_feature = "dotprod")]
-        {
-            let mut r = acc;
-            core::arch::asm!(
-                "sdot {r:v}.4s, {a:v}.16b, {b:v}.16b",
-                r = inout(vreg) r,
-                a = in(vreg) a,
-                b = in(vreg) b,
-                options(pure, nomem, nostack, preserves_flags),
-            );
-            r
-        }
-        #[cfg(not(target_feature = "dotprod"))]
-        {
-            let p0 = vmull_s8(vget_low_s8(a), vget_low_s8(b));
-            let p1 = vmull_s8(vget_high_s8(a), vget_high_s8(b));
-            vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)))
-        }
-    }
-
     /// Full 32-element block dot: lanes hold partial sums.
     #[inline(always)]
-    unsafe fn block_dot(wl: int8x16_t, wh: int8x16_t, t: *const i8) -> int32x4_t {
-        sdot(
-            sdot(vdupq_n_s32(0), wl, vld1q_s8(t)),
+    unsafe fn block_dot<const SDOT: bool>(wl: int8x16_t, wh: int8x16_t, t: *const i8) -> int32x4_t {
+        ggml_vdotq_s32::<SDOT>(
+            ggml_vdotq_s32::<SDOT>(vdupq_n_s32(0), wl, vld1q_s8(t)),
             wh,
             vld1q_s8(t.add(16)),
         )
@@ -545,10 +482,10 @@ mod neon {
     }
 
     /// # Safety
-    /// NEON (baseline). `w*` cover `acts.blocks` Q8_0 blocks, `ws*` as many
-    /// scales; `g < acts.groups`.
+    /// NEON (baseline), and SDOT when `SDOT` is true. `w*` cover `acts.blocks`
+    /// Q8_0 blocks, `ws*` as many scales; `g < acts.groups`.
     #[inline(always)]
-    pub(super) unsafe fn sdot_2x4(
+    pub(super) unsafe fn sdot_2x4<const SDOT: bool>(
         w0: &[u8],
         w1: &[u8],
         ws0: &[f32],
@@ -572,16 +509,16 @@ mod neon {
             let w1h = vld1q_s8(p1.add(o + 16) as *const i8);
             let k = b * QK;
             let r0 = hsum4(
-                block_dot(w0l, w0h, q0.add(k)),
-                block_dot(w0l, w0h, q1.add(k)),
-                block_dot(w0l, w0h, q2.add(k)),
-                block_dot(w0l, w0h, q3.add(k)),
+                block_dot::<SDOT>(w0l, w0h, q0.add(k)),
+                block_dot::<SDOT>(w0l, w0h, q1.add(k)),
+                block_dot::<SDOT>(w0l, w0h, q2.add(k)),
+                block_dot::<SDOT>(w0l, w0h, q3.add(k)),
             );
             let r1 = hsum4(
-                block_dot(w1l, w1h, q0.add(k)),
-                block_dot(w1l, w1h, q1.add(k)),
-                block_dot(w1l, w1h, q2.add(k)),
-                block_dot(w1l, w1h, q3.add(k)),
+                block_dot::<SDOT>(w1l, w1h, q0.add(k)),
+                block_dot::<SDOT>(w1l, w1h, q1.add(k)),
+                block_dot::<SDOT>(w1l, w1h, q2.add(k)),
+                block_dot::<SDOT>(w1l, w1h, q3.add(k)),
             );
             let ts = vld1q_f32(s4.add(b * TG));
             acc0 = vfmaq_f32(
@@ -604,7 +541,7 @@ mod neon {
     /// # Safety
     /// As [`sdot_2x4`].
     #[inline(always)]
-    pub(super) unsafe fn sdot_1x4(
+    pub(super) unsafe fn sdot_1x4<const SDOT: bool>(
         w: &[u8],
         ws: &[f32],
         acts: &PackedActivations,
@@ -622,10 +559,10 @@ mod neon {
             let wh = vld1q_s8(p.add(o + 16) as *const i8);
             let k = b * QK;
             let r = hsum4(
-                block_dot(wl, wh, q.add(k)),
-                block_dot(wl, wh, q.add(cols + k)),
-                block_dot(wl, wh, q.add(2 * cols + k)),
-                block_dot(wl, wh, q.add(3 * cols + k)),
+                block_dot::<SDOT>(wl, wh, q.add(k)),
+                block_dot::<SDOT>(wl, wh, q.add(cols + k)),
+                block_dot::<SDOT>(wl, wh, q.add(2 * cols + k)),
+                block_dot::<SDOT>(wl, wh, q.add(3 * cols + k)),
             );
             let ts = vld1q_f32(s4.add(b * TG));
             acc = vfmaq_f32(acc, vcvtq_f32_s32(r), vmulq_n_f32(ts, *ws.get_unchecked(b)));

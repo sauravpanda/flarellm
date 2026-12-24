@@ -331,7 +331,7 @@ fn dot_q4_1_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
 
 /// Scalar Q6_K × Q8_0 dot product for one row of `blocks` super-blocks.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))] // tests; non-NEON targets
-fn dot_q6k_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+pub(crate) fn dot_q6k_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
     let mut sum = 0.0f32;
     for b in 0..blocks {
         let blk = &row[b * Q6K_BLOCK_BYTES..(b + 1) * Q6K_BLOCK_BYTES];
