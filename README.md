@@ -270,7 +270,9 @@ Each item states its level of verification. See the [support matrix](#support-ma
   JSON-schema output and `tools` / `tool_choice` with `tool_calls` responses.
   `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens are sent as they
   are generated. A client that disconnects, or stops reading for 30 seconds,
-  cancels its request and frees the model. With tools, SSE sends the content
+  cancels its request and frees the model. `--reuse-context` keeps the last
+  conversation's context so that follow-up messages start faster; it is off by
+  default and meant for a single user. With tools, SSE sends the content
   and the complete calls after generation.
 - `flare-native`: in-process `NativeEngine` with a typed Rust API (see
   [Embedding in a Rust app](#embedding-in-a-rust-app)) and a JSON C ABI used by FlareKit.

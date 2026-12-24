@@ -145,7 +145,7 @@ async function benchOne(model, backend, opts, log) {
     out.cachedLoad = await flare.loadModel(model.url);
     out.deviceInfo = flare.deviceInfo;
     const warm = await promptOfTokens(flare, Math.min(128, ...promptLengths));
-    for (let i = 0; i < warmup; i++) await flare.generate({ prompt: warm.text, maxTokens: Math.min(16, genTokens), temperature: 0 });
+    for (let i = 0; i < warmup; i++) await flare.generate({ prompt: warm.text, maxTokens: Math.min(16, genTokens), temperature: 0, reuseContext: false });
     out.tests = [];
     for (const target of promptLengths) {
       const test = `pp${target}+tg${genTokens}`;
@@ -161,7 +161,7 @@ async function benchOne(model, backend, opts, log) {
       const runs = [];
       for (let r = 0; r < reps; r++) {
         const arrivals = [];
-        const result = await flare.generate({ prompt: prompt.text, maxTokens: genTokens, temperature: 0,
+        const result = await flare.generate({ prompt: prompt.text, maxTokens: genTokens, temperature: 0, reuseContext: false,
           onToken: () => arrivals.push(performance.now()) });
         const itl = arrivals.slice(1).map((t, i) => t - arrivals[i]);
         runs.push({ ...result.timings, stopReason: result.stopReason, itlMs: itl });

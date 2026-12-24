@@ -280,7 +280,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         }
         const toolMode = usesTools(args);
         if (toolMode && args.jsonSchema !== undefined) throw new FlareError('INVALID_OPTIONS', 'jsonSchema cannot be combined with tools');
-        engine.reset();
+        // Keep the processed context, unless the caller wants a full prefill.
+        const reuse = args.reuseContext !== false;
+        if (reuse) engine.reset_stream(); else engine.reset();
         engine.set_rng_seed(args.seed ?? 0x12345678);
         if (toolMode) {
           const request = toolRequest(args);
@@ -302,7 +304,10 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         }
         // Chunked prefill: each step targets PREFILL_SLICE_MS, then yields so
         // a cancel message is handled without terminating the worker.
-        engine.begin_stream_chunked(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
+        let reusedTokens = 0;
+        if (reuse) reusedTokens = engine.begin_stream_reusing(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
+        else engine.begin_stream_chunked(tokens, maxTokens, temperature, topP, topK, repeatPenalty, minP);
+        const prefillTokens = tokens.length - reusedTokens;
         let chunk = 16;
         for (;;) {
           const stepStart = now();
@@ -336,7 +341,8 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         const rate = (count: number, ms: number) => count > 0 && ms > 0 ? count * 1000 / ms : null;
         value = { text, tokenIds, stopReason: engine.stream_stop_reason, timings: {
           ttftMs: firstAt !== undefined ? firstAt - started : null,
-          prefillMs, prefillTokens: tokens.length, prefillTokensPerSecond: rate(tokens.length, prefillMs),
+          promptTokens: tokens.length, reusedTokens,
+          prefillMs, prefillTokens, prefillTokensPerSecond: rate(prefillTokens, prefillMs),
           // The first token comes from the prefill logits; later ones cost a decode step each.
           decodeMs, decodeTokens: tokenIds.length, decodeTokensPerSecond: rate(tokenIds.length - 1, decodeMs),
           totalMs: now() - started } };
@@ -371,8 +377,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
       engine = undefined; tokenizer = undefined;
     }
     if (cancelled) {
-      // Cooperative cancel: drop the partial stream, keep the model loaded.
-      try { engine?.reset(); } catch { /* The page falls back to terminating the worker. */ }
+      // Cooperative cancel: drop the partial stream, keep the model loaded and
+      // the prompt processed so far, which a retry can reuse.
+      try { engine?.reset_stream(); } catch { /* The page falls back to terminating the worker. */ }
       post({ id, type: 'error', code: 'ABORTED', message: 'Operation cancelled', recoverable: true });
     } else {
       // Inspection is a new API and reports specific codes; other operations keep

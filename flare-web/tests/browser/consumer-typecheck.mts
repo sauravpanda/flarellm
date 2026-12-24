@@ -46,7 +46,8 @@ async function sdkPolishTypes() {
   const window: number = loaded.contextLength;
   const context: number | undefined = flare.contextLength;
   const count: number = await flare.countTokens('hello') + await flare.countTokens({ messages: [{ role: 'user', content: 'hi' }] });
-  const { timings } = await flare.generate({ prompt: 'x' });
+  const { timings } = await flare.generate({ prompt: 'x', reuseContext: false });
+  const saved: number = timings.promptTokens - timings.prefillTokens - timings.reusedTokens; void saved;
   const rate: number | null = timings.decodeTokensPerSecond;
   const ttft: number | null = timings.ttftMs;
   await flare.cancel();
