@@ -43,7 +43,7 @@ pub enum GgufError {
     UnsupportedArchitecture(String),
     #[error("missing metadata key: {0}")]
     MissingMetadata(String),
-    #[error("unsupported quantization format: {0:?}")]
+    #[error("unsupported quantization format: {0}")]
     UnsupportedQuant(QuantFormat),
     #[error("invalid GGUF format: {0}")]
     InvalidFormat(String),
@@ -122,6 +122,15 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// Refuse a tensor of unknown type. Its size is unknown too, so call this
+    /// before reading the data: otherwise a wrong size hides the real error.
+    pub(crate) fn check_supported(&self) -> Result<(), GgufError> {
+        match self.dtype {
+            QuantFormat::Unknown(_) => Err(GgufError::UnsupportedQuant(self.dtype)),
+            _ => Ok(()),
+        }
+    }
+
     /// Total number of elements in this tensor.
     pub fn numel(&self) -> u64 {
         self.dimensions.iter().product::<u64>().max(1)
@@ -555,6 +564,7 @@ impl GgufFile {
         tensor_info: &TensorInfo,
         keep_raw: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let absolute_offset = self.tensor_data_offset + tensor_info.offset;
         reader.seek(SeekFrom::Start(absolute_offset))?;
 
@@ -676,6 +686,7 @@ impl GgufFile {
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let byte_size = tensor_info.byte_size() as usize;
         if raw_bytes.len() != byte_size {
             return Err(GgufError::InvalidFormat(format!(
@@ -736,6 +747,7 @@ impl GgufFile {
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let absolute_offset = self.tensor_data_offset + tensor_info.offset;
         reader.seek(SeekFrom::Start(absolute_offset))?;
 
@@ -1696,6 +1708,35 @@ mod tests {
         assert_eq!(result.len(), 32);
         for (i, &v) in result.iter().enumerate() {
             assert!(v.abs() < 1e-6, "q4_0 zero: result[{i}] = {v}");
+        }
+    }
+
+    #[test]
+    fn removed_and_unsupported_types_are_refused_by_every_reader() {
+        // I32 (once read as IQ3_S), Q4_0_4_8 (once read as BF16), TQ1_0, unassigned.
+        for (id, name) in [(26, "I32"), (32, "removed"), (34, "TQ1_0"), (77, "77")] {
+            let mut buf = Vec::new();
+            write_gguf_header(&mut buf, 1, 0);
+            write_tensor_info(&mut buf, "t", &[256, 1], id, 0);
+            // Fewer bytes than any size guess for an unknown type would need.
+            buf.resize(buf.len().next_multiple_of(32) + 54, 0);
+            let mut cursor = Cursor::new(buf);
+            let file = GgufFile::parse_header(&mut cursor).unwrap();
+            let info = &file.tensors[0];
+            let errors = [
+                file.read_tensor_data(&mut cursor, info).err().unwrap(),
+                file.read_tensor_data_with_raw_opt(&mut cursor, info, true, true)
+                    .err()
+                    .unwrap(),
+                GgufFile::decode_tensor_from_bytes(info, &[0; 54], true, true)
+                    .err()
+                    .unwrap(),
+            ];
+            for e in errors {
+                assert!(matches!(e, GgufError::UnsupportedQuant(_)), "{id}: {e}");
+                assert!(e.to_string().contains(name), "{id}: {e}");
+            }
+            assert!(file.read_raw_weight(&mut cursor, "t").unwrap().is_none());
         }
     }
 

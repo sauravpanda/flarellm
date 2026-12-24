@@ -29,11 +29,16 @@ pub enum QuantFormat {
 }
 
 impl QuantFormat {
+    /// Map a GGUF tensor type ID (ggml's `enum ggml_type`) to a format.
+    ///
+    /// IDs that ggml removed, or that Flare cannot decode, become
+    /// [`QuantFormat::Unknown`], which the loaders refuse. Do not confuse these
+    /// with `general.file_type` values (`llama_ftype`), which number the same
+    /// formats differently.
     pub fn from_gguf_type(type_id: u32) -> Self {
         match type_id {
             0 => QuantFormat::F32,
             1 => QuantFormat::F16,
-            32 => QuantFormat::BF16,
             2 => QuantFormat::Q4_0,
             3 => QuantFormat::Q4_1,
             6 => QuantFormat::Q5_0,
@@ -48,12 +53,13 @@ impl QuantFormat {
             16 => QuantFormat::IQ2XXS,
             17 => QuantFormat::IQ2XS,
             18 => QuantFormat::IQ3XXS,
-            20 => QuantFormat::IQ4NL,
             19 => QuantFormat::IQ1S,
-            21 => QuantFormat::IQ2S,
-            22 => QuantFormat::IQ4XS,
-            26 => QuantFormat::IQ3S,
-            // Reserve type_id 100 for ternary (not yet standardized in GGUF)
+            20 => QuantFormat::IQ4NL,
+            21 => QuantFormat::IQ3S,
+            22 => QuantFormat::IQ2S,
+            23 => QuantFormat::IQ4XS,
+            30 => QuantFormat::BF16,
+            // Flare's own ternary format, not a ggml type. ggml's IDs stop far below 100.
             100 => QuantFormat::Ternary,
             other => QuantFormat::Unknown(other),
         }
@@ -144,6 +150,42 @@ impl QuantFormat {
         }
         let num_blocks = elements.div_ceil(bs);
         num_blocks * bb
+    }
+}
+
+impl std::fmt::Display for QuantFormat {
+    /// `Unknown` types are spelled out with ggml's name, for error messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let QuantFormat::Unknown(id) = self else {
+            return write!(f, "{self:?}");
+        };
+        write!(f, "GGUF tensor type {id}")?;
+        let name = match id {
+            4 => "Q4_2",
+            5 => "Q4_3",
+            15 => "Q8_K",
+            24 => "I8",
+            25 => "I16",
+            26 => "I32",
+            27 => "I64",
+            28 => "F64",
+            29 => "IQ1_M",
+            31 => "Q4_0_4_4",
+            32 => "Q4_0_4_8",
+            33 => "Q4_0_8_8",
+            34 => "TQ1_0",
+            35 => "TQ2_0",
+            36 => "IQ4_NL_4_4",
+            37 => "IQ4_NL_4_8",
+            38 => "IQ4_NL_8_8",
+            39 => "MXFP4",
+            40 => "NVFP4",
+            _ => return Ok(()),
+        };
+        match id {
+            4 | 5 | 31..=33 | 36..=38 => write!(f, " ({name}, removed from ggml)"),
+            _ => write!(f, " ({name})"),
+        }
     }
 }
 
@@ -988,11 +1030,59 @@ mod tests {
     }
 
     #[test]
-    fn test_quant_format_from_gguf() {
-        assert_eq!(QuantFormat::from_gguf_type(0), QuantFormat::F32);
-        assert_eq!(QuantFormat::from_gguf_type(2), QuantFormat::Q4_0);
-        assert_eq!(QuantFormat::from_gguf_type(8), QuantFormat::Q8_0);
-        assert_eq!(QuantFormat::from_gguf_type(999), QuantFormat::Unknown(999));
+    fn gguf_type_ids_match_ggml() {
+        // ggml's `enum ggml_type` (ggml.h, 0.9.11) with ggml_blck_size and
+        // ggml_type_size, for every type Flare decodes.
+        let supported = [
+            (0, QuantFormat::F32, 1, 4),
+            (1, QuantFormat::F16, 1, 2),
+            (2, QuantFormat::Q4_0, 32, 18),
+            (3, QuantFormat::Q4_1, 32, 20),
+            (6, QuantFormat::Q5_0, 32, 22),
+            (7, QuantFormat::Q5_1, 32, 24),
+            (8, QuantFormat::Q8_0, 32, 34),
+            (9, QuantFormat::Q8_1, 32, 36),
+            (10, QuantFormat::Q2K, 256, 84),
+            (11, QuantFormat::Q3K, 256, 110),
+            (12, QuantFormat::Q4K, 256, 144),
+            (13, QuantFormat::Q5K, 256, 176),
+            (14, QuantFormat::Q6K, 256, 210),
+            (16, QuantFormat::IQ2XXS, 256, 66),
+            (17, QuantFormat::IQ2XS, 256, 74),
+            (18, QuantFormat::IQ3XXS, 256, 98),
+            (19, QuantFormat::IQ1S, 256, 50),
+            (20, QuantFormat::IQ4NL, 32, 18),
+            (21, QuantFormat::IQ3S, 256, 110),
+            (22, QuantFormat::IQ2S, 256, 82),
+            (23, QuantFormat::IQ4XS, 256, 136),
+            (30, QuantFormat::BF16, 1, 2),
+            // Flare's own, not in ggml.
+            (100, QuantFormat::Ternary, 4, 1),
+        ];
+        for (id, format, block_size, block_bytes) in supported {
+            assert_eq!(QuantFormat::from_gguf_type(id), format, "type {id}");
+            assert_eq!(format.block_size(), block_size, "{format} block size");
+            assert_eq!(format.block_bytes(), block_bytes, "{format} block bytes");
+        }
+        // Everything else, whether removed from ggml, unsupported here or
+        // unassigned, must not decode as some other format.
+        for id in (0..=255).chain([999, u32::MAX]) {
+            if !supported.iter().any(|&(known, ..)| known == id) {
+                assert_eq!(QuantFormat::from_gguf_type(id), QuantFormat::Unknown(id));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_types_are_named_in_messages() {
+        let name = |id| QuantFormat::from_gguf_type(id).to_string();
+        assert_eq!(name(12), "Q4K");
+        assert_eq!(name(26), "GGUF tensor type 26 (I32)");
+        assert_eq!(
+            name(32),
+            "GGUF tensor type 32 (Q4_0_4_8, removed from ggml)"
+        );
+        assert_eq!(name(999), "GGUF tensor type 999");
     }
 
     #[test]

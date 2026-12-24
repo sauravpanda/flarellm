@@ -1,6 +1,6 @@
 // Fused IQ2_S dequantize + batched matrix-vector multiply on GPU.
 //
-// IQ2_S block layout (82 bytes per block, 256 weights — GGUF type 21):
+// IQ2_S block layout (82 bytes per block, 256 weights — GGUF type 22):
 //   bytes 0-1:    d        — f16 LE super-block scale
 //   bytes 2-33:   qs_lo[32] — low 8 bits of 10-bit grid index (8 groups × 4 per group)
 //   bytes 34-65:  signs[32] — sign masks (8 groups × 4 bytes, 8 sign bits per byte)

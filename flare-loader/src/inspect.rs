@@ -390,9 +390,9 @@ fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>)
                     .into(),
             ),
         ),
-        QuantFormat::Unknown(id) => (
+        QuantFormat::Unknown(_) => (
             SupportLevel::Unsupported,
-            Some(format!("unknown tensor type {id}")),
+            Some(format!("unsupported {format}")),
         ),
         other => (
             SupportLevel::Experimental,
@@ -412,6 +412,10 @@ fn is_matmul(name: &str) -> bool {
 }
 
 fn tensor_bytes(t: &TensorInfo) -> Option<u64> {
+    // Size unknown: a guess could make an unsupported file look truncated.
+    if matches!(t.dtype, QuantFormat::Unknown(_)) {
+        return Some(0);
+    }
     let elements = t
         .dimensions
         .iter()
@@ -573,8 +577,8 @@ fn build_report(
                 cpu.downgrade(level, reason.clone());
                 webgpu.downgrade(level, reason);
             }
-        } else if let QuantFormat::Unknown(id) = format {
-            let reason = format!("unknown tensor type {id}");
+        } else if let QuantFormat::Unknown(_) = format {
+            let reason = format!("unsupported {format}");
             cpu.downgrade(SupportLevel::Unsupported, reason.clone());
             webgpu.downgrade(SupportLevel::Unsupported, reason);
         }

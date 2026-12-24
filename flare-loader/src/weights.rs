@@ -218,6 +218,7 @@ pub fn load_model_weights_zero_copy(
     let mut tensors = HashMap::with_capacity(gguf.tensors.len());
     let mut raw_map = HashMap::new();
     for info in &gguf.tensors {
+        info.check_supported()?;
         let range = gguf
             .tensor_data_offset
             .checked_add(info.offset)

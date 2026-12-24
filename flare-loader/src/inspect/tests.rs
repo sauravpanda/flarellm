@@ -229,6 +229,30 @@ fn browser_q4_0_is_unsupported_but_native_is_not() {
 }
 
 #[test]
+fn removed_type_is_unsupported_not_truncated() {
+    let (header, size) = llama(32).build(); // Q4_0_4_8
+    for target in [Target::Browser, Target::Native] {
+        let options = InspectOptions {
+            target,
+            ..Default::default()
+        };
+        let r = complete(&header, Some(size), &options);
+        assert!(!r.loadable);
+        let reasons = r.compatibility.cpu.reasons.join("; ");
+        assert!(reasons.contains("removed from ggml"), "{reasons}");
+        assert!(!reasons.contains("truncated"), "{reasons}");
+    }
+    // The memory-mapped loader names the type too.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(&header)).unwrap();
+    let mut file = header;
+    file.resize(size as usize, 0);
+    let error = crate::weights::load_model_weights_zero_copy(&gguf, std::sync::Arc::new(file))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("removed from ggml"), "{error}");
+}
+
+#[test]
 fn mixed_quantization_is_reported() {
     let (header, size) = llama(Q4_K)
         .tensor("blk.9.ffn_down.weight", &[256, 64], 14) // Q6_K
