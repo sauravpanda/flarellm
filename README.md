@@ -167,7 +167,7 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 | Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8_0 output head + Q8 kernels at every size: 29–36 → 50–52 tok/s sustained (512 tok), 32–34 → 60–63 tok/s decode (256 tok) | `e2e_bench`, interleaved runs |
 | Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8×Q8 kernels + Q8_0 output head: 6.8–7.6 → 16.5 tok/s sustained (512 tok), 7.3–7.8 → 22.8–23.7 tok/s decode (64 tok) | `e2e_bench`, interleaved runs |
 | WASM CPU (SDK) | SmolLM2-135M Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after Q8_0 output head: decode median 13.8 → 22.3 tok/s over 4 interleaved rounds | [text assistant](examples/text-assistant/) `scripts/measure.mjs` |
-| Native CPU | Llama-3.2-1B-Instruct Q4_K_M (Q8_0) | Apple M1 Max, NEON, shared host, provisional (2026-12-23) | 53 (52) tok/s decode, 120 (496) tok/s prefill of 512 tokens | [BENCHMARKS.md](BENCHMARKS.md) |
+| Native CPU | Llama-3.2-1B-Instruct Q4_K_M (Q8_0) | Apple M1 Max, NEON, shared host, provisional (2026-12-24) | 55 (55) tok/s decode, 456 (509) tok/s prefill of 512 tokens | [BENCHMARKS.md](BENCHMARKS.md) |
 | WASM CPU | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after: 0.7–1.1 → 4.5–7.9 decode steps/s; 19-token prefill 14–23 s → 1.5–4.6 s; typed decision warm median 32.5 s → 6.5 s | browser reference runner, [QWEN3.md](QWEN3.md) |
 | Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after blocked GEMM + tiled attention: pp128 763 → 1818, pp512 426 → 2128, pp2048 126 → 1461 tok/s (2.6× / 5.8× / 11.4×) | `flare-bench`, 3 interleaved rounds, [BENCHMARKS.md](BENCHMARKS.md#cpu-prefill-blocked-gemm-and-tiled-attention-2026-12-22) |
 | Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after: pp128 210 → 716, pp512 137 → 609, pp2048 25 → 413 tok/s (3.6× / 4.4× / 16.3×) | `flare-bench`, 3 interleaved rounds |
@@ -545,6 +545,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Correctness fixes: final prompt token (#533), GGUF Q/K RoPE layout (#539), SmolLM2 tokenizer boundaries (#538), WebGPU attention limits (#536), generated JS syntax (#534)
 - [x] Qwen3-0.6B Q8_0 on native and WASM CPU (#540)
 - [x] Qwen3 up to 1.7B with Q4_0 and Q4_K_M weights on native CPU. An opt-in test compares its text with llama.cpp (#568)
+- [x] Llama-family Q4_K_M on native CPU, matching llama.cpp, with prefill at 80–90% of the Q8_0 speed on an M1 Max ([#441](../../issues/441), #577, #582)
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
@@ -568,7 +569,6 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
-- [ ] Fast Q4_K_M prefill. Llama Q4_K_M matches llama.cpp on native CPU, but prefill runs at about a quarter of the Q8_0 speed ([#441](../../issues/441))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [ ] Publish the SDK in an npm release ([#447](../../issues/447))
