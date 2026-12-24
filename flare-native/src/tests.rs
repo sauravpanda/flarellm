@@ -194,6 +194,17 @@ fn ffi_round_trip_keeps_json_shapes() {
             "generation is already active; reset it before starting another"
         );
         assert_eq!(
+            take(flare_native_count_tokens(
+                engine,
+                c"{\"prompt\":\"ace\"}".as_ptr()
+            ))["value"],
+            json!({"promptTokens":3})
+        );
+        assert_eq!(
+            take(flare_native_prefill_step(engine))["value"],
+            json!({"ready":true,"processedTokens":3})
+        );
+        assert_eq!(
             take(flare_native_prefill(engine))["value"],
             json!({"ready":true,"processedTokens":3})
         );
@@ -228,4 +239,133 @@ fn panics_poison_the_engine() {
     let result: Result<()> = engine.guarded(|_| panic!("boom"));
     assert!(matches!(result, Err(EngineError::Panicked)));
     assert!(matches!(engine.reset(), Err(EngineError::Poisoned)));
+}
+
+fn engine_with_context(context: usize) -> NativeEngine {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../apple/Tests/FlareKitTests/Fixtures");
+    NativeEngine::load(
+        root.join("tiny.gguf"),
+        root.join("tokenizer.json"),
+        LoadOptions::with_context(context),
+    )
+    .unwrap()
+}
+
+#[test]
+fn prefill_steps_match_one_batch_beyond_512_tokens() {
+    let prompt = "ace".repeat(300);
+    let mut engine = engine_with_context(1024);
+    let ids = engine.core.tokenizer.encode(&prompt).unwrap();
+    let whole = engine.core.model.forward_prefill(&ids);
+
+    engine
+        .begin(GenerationRequest::prompt(prompt.clone(), 8))
+        .unwrap();
+    let mut processed = Vec::new();
+    loop {
+        let progress = engine.prefill_step().unwrap();
+        processed.push(progress.processed_tokens);
+        if progress.ready {
+            break;
+        }
+        assert!(matches!(engine.next(), Err(EngineError::NotReady)));
+    }
+    assert_eq!(processed, [256, 512, 768, 900]);
+    let stepped = engine.core.run.as_ref().unwrap().pending.clone().unwrap();
+    for (a, b) in stepped.iter().zip(whole.data()) {
+        assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+    }
+    let mut stepped_ids = Vec::new();
+    for _ in 0..8 {
+        stepped_ids.push(engine.next().unwrap().token_id());
+    }
+    engine.reset().unwrap();
+
+    engine.begin(GenerationRequest::prompt(prompt, 8)).unwrap();
+    assert_eq!(engine.prefill().unwrap().processed_tokens, 900);
+    let one_call: Vec<_> = (0..8).map(|_| engine.next().unwrap().token_id()).collect();
+    assert_eq!(stepped_ids, one_call);
+}
+
+#[test]
+fn context_bounds_are_enforced_and_the_full_context_is_usable() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../apple/Tests/FlareKitTests/Fixtures");
+    for context in [MIN_CONTEXT - 1, MAX_CONTEXT + 1] {
+        assert!(matches!(
+            NativeEngine::load(
+                root.join("tiny.gguf"),
+                root.join("tokenizer.json"),
+                LoadOptions::with_context(context),
+            ),
+            Err(EngineError::InvalidContext)
+        ));
+    }
+    assert_eq!(
+        EngineError::InvalidContext.to_string(),
+        format!("context must be between {MIN_CONTEXT} and {MAX_CONTEXT} tokens")
+    );
+    assert_eq!(LoadOptions::default().context, 512);
+
+    let mut engine = engine_with_context(MAX_CONTEXT);
+    let prompt = "a".repeat(MAX_CONTEXT - 4);
+    assert!(matches!(
+        engine.begin(GenerationRequest::prompt(prompt.clone(), 5)),
+        Err(EngineError::ContextOverflow)
+    ));
+    engine.begin(GenerationRequest::prompt(prompt, 4)).unwrap();
+    engine.prefill().unwrap();
+    for generated in 1..=4 {
+        assert_eq!(engine.next().unwrap().usage().generated_tokens, generated);
+    }
+}
+
+#[test]
+fn count_tokens_matches_begin_and_leaves_a_request_alone() {
+    let mut engine = engine_with_context(256);
+    let chat = Input::Messages(vec![ChatMessage {
+        role: Role::User,
+        content: "ace".into(),
+    }]);
+    for input in [Input::Prompt("ace".into()), chat] {
+        let counted = engine.count_tokens(&input).unwrap();
+        let info = engine
+            .begin(GenerationRequest {
+                input: input.clone(),
+                max_tokens: 2,
+            })
+            .unwrap();
+        assert_eq!(info.prompt_tokens, counted);
+        engine.prefill().unwrap();
+        assert_eq!(engine.count_tokens(&input).unwrap(), counted);
+        assert_eq!(engine.next().unwrap().usage().generated_tokens, 1);
+        engine.reset().unwrap();
+    }
+    // Longer than the context: counted, not rejected.
+    let long = Input::Prompt("a".repeat(300));
+    assert_eq!(engine.count_tokens(&long).unwrap(), 300);
+    assert!(matches!(
+        engine.count_tokens(&Input::Messages(Vec::new())),
+        Err(EngineError::EmptyInput)
+    ));
+}
+
+#[test]
+fn an_abandoned_prefill_does_not_leak_into_the_next_request() {
+    let mut engine = engine_with_context(1024);
+    engine
+        .begin(GenerationRequest::prompt("ace".repeat(300), 8))
+        .unwrap();
+    assert!(!engine.prefill_step().unwrap().ready);
+    engine.reset().unwrap();
+    // The abandoned prefix must not leak into the next request.
+    engine.begin(GenerationRequest::prompt("ace", 4)).unwrap();
+    engine.prefill().unwrap();
+    let after: Vec<_> = (0..4).map(|_| engine.next().unwrap().token_id()).collect();
+    let mut fresh = engine_with_context(1024);
+    fresh.begin(GenerationRequest::prompt("ace", 4)).unwrap();
+    fresh.prefill().unwrap();
+    let expected: Vec<_> = (0..4).map(|_| fresh.next().unwrap().token_id()).collect();
+    assert_eq!(after, expected);
 }

@@ -9,7 +9,7 @@
 //! QWEN3_Q4_GGUF=/path/Qwen3-1.7B-Q4_K_M.gguf QWEN3_TOKENIZER=/path/tokenizer.json \
 //!     cargo test --release -p flarellm-native --test q4 -- --ignored --nocapture
 //! ```
-use flare_native::{GenerationRequest, LoadOptions, NativeEngine, Step};
+use flare_native::{GenerationRequest, Input, LoadOptions, NativeEngine, Step, MAX_CONTEXT};
 use std::{num::NonZeroUsize, path::PathBuf};
 
 #[path = "../../flare-loader/tests/support/q4_qwen3.rs"]
@@ -131,4 +131,42 @@ fn real_model_greedy_text_matches_llama_cpp() {
         agreed >= MIN_WORDS,
         "only {agreed} words match llama.cpp:\n  flare: {text:?}\n  llama: {expected:?}"
     );
+}
+
+/// A prompt of 3,736 tokens whose answer is only stated at the start, so
+/// a wrong position or a lost KV entry changes the continuation.
+fn long_prompt() -> String {
+    let mut text = String::from("The access word is marigold. Remember it.\n");
+    for i in 1..=215 {
+        text.push_str(&format!("Entry {i}: room {i} holds {} apples.\n", i * 7));
+    }
+    text + "End of the list. The access word given at the start is"
+}
+
+/// llama.cpp continuations of [`long_prompt`], same build and command as
+/// [`LLAMA_CPP_GREEDY`], keyed by file size.
+const LLAMA_CPP_GREEDY_LONG: &[(u64, &str)] = &[
+    (639_446_688, " marigold. The access word is marigold. Remember it.\nNow, the problem is to find the number"),
+    (1_107_409_472, " marigold. Now, I need to find the room number where the number of apples is divisible by 7."),
+];
+
+#[test]
+#[ignore = "requires a real Qwen3 GGUF; set QWEN3_Q4_GGUF and QWEN3_TOKENIZER"]
+fn real_model_matches_llama_cpp_near_the_4096_token_limit() {
+    let model = std::env::var("QWEN3_Q4_GGUF").expect("QWEN3_Q4_GGUF");
+    let tokenizer = std::env::var("QWEN3_TOKENIZER").expect("QWEN3_TOKENIZER");
+    let size = std::fs::metadata(&model).unwrap().len();
+    let mut engine =
+        NativeEngine::load(&model, &tokenizer, LoadOptions::with_context(MAX_CONTEXT)).unwrap();
+    let tokens = engine.count_tokens(&Input::Prompt(long_prompt())).unwrap();
+    let started = std::time::Instant::now();
+    let (_, text) = generate(&mut engine, &long_prompt(), 24);
+    eprintln!("{tokens} prompt tokens, {:?}: {text:?}", started.elapsed());
+    let expected = LLAMA_CPP_GREEDY_LONG
+        .iter()
+        .find(|(bytes, _)| *bytes == size)
+        .unwrap_or_else(|| panic!("no llama.cpp reference for a {size}-byte file"))
+        .1;
+    assert_eq!(tokens, 3_736);
+    assert_eq!(text, expected);
 }

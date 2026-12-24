@@ -60,6 +60,22 @@ final class RuntimeTests: XCTestCase {
         try await model.close()
     }
 
+    func testCountTokensMatchesTheRequestAndLongPromptsWork() async throws {
+        let model = try await FlareModel.load(fixture, context: 2048)
+        let prompt = String(repeating: "ace", count: 300) // several prefill steps
+        let counted = try await model.countTokens(prompt: prompt)
+        XCTAssertEqual(counted, 900)
+        let result = try await model.generate(prompt: prompt, maxTokens: 4)
+        XCTAssertEqual(result.promptTokens, counted)
+        let messages = [ChatMessage(role: .user, content: "ace")]
+        let templated = try await model.countTokens(messages: messages)
+        XCTAssertGreaterThan(templated, 3)
+        do { _ = try await model.countTokens(messages: []); XCTFail() } catch {}
+        try await model.close()
+        do { _ = try await model.countTokens(prompt: "ace"); XCTFail() }
+        catch { XCTAssertEqual(error as? FlareError, .closed) }
+    }
+
     func testInvalidContextAndOverflowAreErrors() async throws {
         do { _ = try await FlareModel.load(fixture, context: 10000); XCTFail() } catch {}
         let model = try await FlareModel.load(fixture, context: 32)
