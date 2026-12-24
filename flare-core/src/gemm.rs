@@ -1,5 +1,5 @@
 //! Cache-blocked quantized GEMM for batched prefill: Q8_0 here, Q4_K and Q6_K
-//! in [`kquant`].
+//! in `gemm/kquant.rs`.
 //!
 //! Prefill multiplies one weight matrix by every prompt token. Running it as
 //! a sequence of 2- or 4-token matvecs re-streams the whole weight matrix

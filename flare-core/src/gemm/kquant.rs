@@ -11,6 +11,9 @@
 //! * Q6_K: 16 weights share a scale, so it has its own 2 × 4 kernel with two
 //!   scales per 32-wide block.
 
+// Clippy 1.100 suggests `as_chunks`, which needs Rust 1.88; the MSRV is 1.85.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+
 use super::*;
 use crate::model::{unpack_q4k_scales, Q4K_BLOCK_BYTES, Q6K_BLOCK_BYTES};
 
