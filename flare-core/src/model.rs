@@ -1825,10 +1825,16 @@ impl Model {
         // fused copies, which would duplicate most of the model in memory;
         // decode then multiplies each projection separately on the shared
         // quantized input (see `q8_qkv_into`), which is slower per token.
-        if !raw.is_empty()
-            && raw[0].wq.format == WeightFormat::Q8_0
-            && !raw[0].wq.data.is_borrowed()
-        {
+        //
+        // Every part must be Q8_0: a file can mix formats, and the fused weight
+        // has only one.
+        self.fused_weights = None;
+        let all_q8_0 = raw.iter().all(|rw| {
+            [&rw.wq, &rw.wk, &rw.wv, &rw.w_gate, &rw.w_up]
+                .iter()
+                .all(|w| w.format == WeightFormat::Q8_0)
+        });
+        if !raw.is_empty() && all_q8_0 && !raw[0].wq.data.is_borrowed() {
             let fused: Vec<FusedLayerWeights> = raw
                 .iter()
                 .map(|rw| {

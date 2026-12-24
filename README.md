@@ -111,7 +111,10 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     over four prompts matches llama.cpp. No real Q4_K_M model has been run on a
     GPU or in a browser. See
     [the fixture README](flare-loader/tests/fixtures/q4km/README.md).
-14. The browser loader keeps raw quantized layer weights. Only Q8_0
+14. The browser loader keeps layer weights packed when the CPU has a kernel for
+    them, converts other quantized formats to Q8_0, and runs F16/BF16 layers as
+    f32 (4 bytes per weight). `flare-loader/tests/layer_formats.rs` checks Q5_0
+    and F16 on every load path against f32, natively. Only Q8_0
     and Q4_K_M are exercised in browser CI. SDK preflight accepts F16, Q4_K and
     Q6_K as supported, marks other formats experimental, and refuses Q4_0 before downloading,
     because its layer weights trap during CPU warmup ([#529](../../issues/529)).

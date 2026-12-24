@@ -263,12 +263,31 @@ fn mixed_quantization_is_reported() {
     assert!(r.quantization.formats.iter().any(|f| f.format == "Q6_K"));
     // Browser CI runs this Q4_K_M mix; other companions stay experimental.
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
-    let (header, size) = llama(Q4_K)
+    let (header, size) = llama(Q8_0)
         .tensor("blk.9.ffn_down.weight", &[256, 64], 6) // Q5_0
         .build();
     let r = complete(&header, Some(size), &InspectOptions::default());
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
-    assert!(!r.warnings.is_empty());
+    assert!(r.warnings.iter().any(|w| w.contains("converted to Q8_0")));
+}
+
+#[test]
+fn browser_estimates_f16_layers_as_f32_and_refuses_undecodable_formats() {
+    let report = |kind| {
+        let (header, size) = llama(kind).build();
+        complete(&header, Some(size), &InspectOptions::default())
+    };
+    let (f32, f16, q8) = (report(F32), report(1), report(Q8_0));
+    assert_eq!(f16.compatibility.cpu.status, SupportLevel::Supported);
+    assert!(f16.warnings.iter().any(|w| w.contains("as f32")));
+    let weights = |r: &ModelReport| r.memory.as_ref().unwrap().weights_bytes;
+    assert_eq!(weights(&f16), weights(&f32));
+    assert!(weights(&q8) < weights(&f16));
+    // Q5_1 has no decoder, so refuse it before the download.
+    assert_eq!(
+        report(7).compatibility.cpu.status,
+        SupportLevel::Unsupported
+    );
 }
 
 #[test]
