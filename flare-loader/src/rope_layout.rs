@@ -3,9 +3,15 @@
 //! to the split-half rotary convention used by every Flare compute backend.
 use std::collections::HashMap;
 
-use flare_core::{model::RawWeight, tensor::Tensor};
+use flare_core::{
+    model::{RawWeight, WeightFormat},
+    tensor::Tensor,
+};
 
-use crate::gguf::{GgufError, GgufFile, TensorInfo};
+use crate::{
+    gguf::{GgufError, GgufFile, TensorInfo},
+    quantize::QuantFormat,
+};
 
 /// Architectures whose pinned llama.cpp converter applies `LlamaModel.permute`
 /// to Q/K rows (NORM, adjacent-pair RoPE). Granite inherits it.
@@ -73,11 +79,18 @@ fn normalize_raw(
     let (rows, cols, dim) = layout(gguf, name, heads)?;
     let info: &TensorInfo = gguf.find_tensor(name).ok_or_else(|| invalid(name))?;
     let block = raw.format.weights_per_block();
+    // The loader converts formats without a CPU kernel to Q8_0.
+    let converted = raw.format == WeightFormat::Q8_0 && !crate::gguf::has_cpu_kernel(info.dtype);
+    let bytes = if converted {
+        QuantFormat::Q8_0.bytes_for_elements(info.numel())
+    } else {
+        info.byte_size()
+    };
     if cols % block != 0
         || raw.num_rows != rows
         || raw.blocks_per_row != cols / block
-        || crate::gguf::quant_to_weight_format(info.dtype) != Some(raw.format)
-        || raw.data.len() as u64 != info.byte_size()
+        || !(converted || crate::gguf::quant_to_weight_format(info.dtype) == Some(raw.format))
+        || raw.data.len() as u64 != bytes
     {
         return Err(invalid(name));
     }

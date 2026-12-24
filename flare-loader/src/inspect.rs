@@ -394,6 +394,13 @@ fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>)
             SupportLevel::Unsupported,
             Some(format!("unsupported {format}")),
         ),
+        other if !can_dequantize(other) => (
+            SupportLevel::Unsupported,
+            Some(format!(
+                "{} layer weights cannot be decoded in the browser; use a Q8_0 or Q4_K_M file",
+                format_name(other)
+            )),
+        ),
         other => (
             SupportLevel::Experimental,
             Some(format!(
@@ -583,10 +590,37 @@ fn build_report(
             webgpu.downgrade(SupportLevel::Unsupported, reason);
         }
     }
-    if quantization.mixed && browser {
-        warnings.push(
-            "mixed layer formats: if any format lacks a raw kernel the browser loader re-reads every matrix as f32, multiplying memory use".into(),
-        );
+    // What the browser loader keeps in memory (see `weights::matmul_skip_set`).
+    let mut resident_raw_bytes = raw_bytes;
+    if browser {
+        let matmul = || gguf.tensors.iter().filter(|t| is_matmul(&t.name));
+        if matmul().any(|t| !crate::gguf::can_pack_for_cpu(t)) {
+            resident_raw_bytes = 0;
+            f32_bytes = f32_bytes.saturating_add(matmul_elements.saturating_mul(4));
+            warnings.push(
+                "layer matrices in F32, F16 or BF16 make the browser run every layer matrix as f32 (4 bytes per weight); a Q8_0 or Q4_K_M file uses far less memory".into(),
+            );
+        } else {
+            let mut converted: Vec<String> = Vec::new();
+            resident_raw_bytes = matmul()
+                .map(|t| {
+                    if crate::gguf::has_cpu_kernel(t.dtype) {
+                        return tensor_bytes(t).unwrap_or(0);
+                    }
+                    let name = format_name(t.dtype);
+                    if !converted.contains(&name) {
+                        converted.push(name);
+                    }
+                    (tensor_elements(t) / 32).saturating_mul(34)
+                })
+                .fold(0, u64::saturating_add);
+            if !converted.is_empty() {
+                warnings.push(format!(
+                    "{} layer matrices are converted to Q8_0 (about 1 byte per weight) while loading",
+                    converted.join(", ")
+                ));
+            }
+        }
     }
 
     // Architecture and engine config.
@@ -725,7 +759,7 @@ fn build_report(
         });
         let input = PeakMemoryInput {
             file_bytes,
-            resident_raw_bytes: raw_bytes,
+            resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
             shape: ModelShape {
                 num_layers: dims.layers,
