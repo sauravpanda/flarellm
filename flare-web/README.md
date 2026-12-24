@@ -158,7 +158,7 @@ a helpful error if it is missing. Original SmolLM2 JSON supports the ordered
 `Digits(individual_digits=true)` → `ByteLevel(add_prefix_space=false,
 use_regex=true)` pipeline, validated against Hugging Face tokenizers 0.22.2.
 Qwen3 supports its exact NFC and Split→ByteLevel pipeline; see the
-[Qwen3 quick start and limits](../QWEN3.md). Other explicit pre-tokenizer pipelines fail at load; missing/null pipelines
+[Qwen3 quick start and limits](../QWEN3.md). Llama 3's Split→ByteLevel pipeline is supported too. Other explicit pre-tokenizer pipelines fail at load; missing/null pipelines
 retain legacy whole-chunk BPE. Encoding does not insert BOS/EOS automatically.
 See [tokenizer support and fixture provenance](../flare-core/tests/fixtures/tokenizer/README.md).
 The embedded GGUF tokenizer is unchanged. Known engine/model issues (#526 Q/K layout, #527 GPU attention,

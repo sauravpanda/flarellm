@@ -141,6 +141,9 @@ const BATCHED_MATVEC_SUBGROUP_SHADER: &str =
     include_str!("../shaders/batched_matvec_subgroup.wgsl");
 const BATCHED_RMSNORM_SHADER: &str = include_str!("../shaders/batched_rmsnorm.wgsl");
 const BATCHED_ROPE_SHADER: &str = include_str!("../shaders/batched_rope.wgsl");
+const SCALED_ROPE_SHADER: &str = include_str!("../shaders/scaled_rope.wgsl");
+/// Size of the divisor table in `scaled_rope.wgsl` (head dimensions up to 256).
+const MAX_ROPE_FACTORS: usize = 128;
 const ADD_RESIDUAL_SHADER: &str = include_str!("../shaders/add_residual.wgsl");
 const FUSED_SILU_MUL_DEQUANT_MATVEC_Q8_0_SHADER: &str =
     include_str!("../shaders/fused_silu_mul_dequant_matvec_q8_0.wgsl");
@@ -307,6 +310,8 @@ pub struct WebGpuBackend {
     gpu_forward_buffers: Mutex<Option<GpuForwardBuffers>>,
     /// Per-dispatch uniform params for the single-submit forward pass.
     uniform_arena: Mutex<UniformArena>,
+    /// Divisors of the rotary frequencies for resident decode; empty when unscaled.
+    rope_factors: Mutex<Vec<f32>>,
     /// Whether the GPU adapter supports the `subgroups` feature for
     /// warp-level SIMT reductions (subgroupAdd, subgroupMax, etc.).
     has_subgroups: bool,
@@ -425,6 +430,7 @@ impl WebGpuBackend {
             gpu_weights: Mutex::new(None),
             gpu_forward_buffers: Mutex::new(None),
             uniform_arena,
+            rope_factors: Mutex::new(Vec::new()),
             has_subgroups,
             features,
         })
@@ -3565,21 +3571,39 @@ impl WebGpuBackend {
         pos: usize,
         theta: f32,
     ) {
-        let params: [u32; 5] = [
-            num_heads as u32,
-            head_dim as u32,
-            1u32,
-            pos as u32,
-            theta.to_bits(),
-        ];
+        let factors = self
+            .rope_factors
+            .lock()
+            .expect("rope factor mutex poisoned");
+        let (name, shader, params) = if factors.is_empty() {
+            let params = vec![
+                num_heads as u32,
+                head_dim as u32,
+                1u32,
+                pos as u32,
+                theta.to_bits(),
+            ];
+            ("batched_rope", BATCHED_ROPE_SHADER, params)
+        } else {
+            let mut params = vec![
+                num_heads as u32,
+                head_dim as u32,
+                pos as u32,
+                theta.to_bits(),
+            ];
+            params.extend(factors.iter().map(|f| f.to_bits()));
+            params.resize(4 + MAX_ROPE_FACTORS, 1f32.to_bits());
+            ("scaled_rope", SCALED_ROPE_SHADER, params)
+        };
+        drop(factors);
         let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::single_input_layout();
         self.cache.with_pipeline(
             &self.device,
-            "batched_rope",
-            BATCHED_ROPE_SHADER,
-            "batched_rope",
+            name,
+            shader,
+            name,
             &layout_entries,
             |cached| {
                 let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5504,6 +5528,17 @@ impl ComputeBackend for WebGpuBackend {
     }
 
     fn supports_gpu_forward(&self) -> bool {
+        true
+    }
+
+    fn set_rope_factors(&self, factors: &[f32]) -> bool {
+        if factors.len() > MAX_ROPE_FACTORS {
+            return false;
+        }
+        *self
+            .rope_factors
+            .lock()
+            .expect("rope factor mutex poisoned") = factors.to_vec();
         true
     }
 

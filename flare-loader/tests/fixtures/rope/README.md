@@ -69,8 +69,8 @@ identified in #526; its output is the synthetic Aster/Mira Vale test prompt.
 The real-model tolerance is `0.8 + 0.02 * abs(reference)`, with exact tokens.
 This is a coarse numerical smoke check, not a high-precision logits claim.
 WASM CPU matched all ten decisions with maximum full-vocabulary absolute error
-0.7181. Native ARM generation remains affected by its pre-existing NEON SiLU
-approximation; the loader repair does not fix or certify that path.
+0.7181. When this was recorded, native ARM generation was still affected by an
+inaccurate NEON SiLU; #441 replaced it.
 
 ## Loader invariant
 

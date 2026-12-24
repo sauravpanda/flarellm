@@ -111,7 +111,7 @@ fn scale_in_place(o: &mut [f32], s: f32) {
 /// the loops over it vectorize: Cephes `expf` range reduction and degree-5
 /// polynomial, about 1 ulp from libm on the range softmax uses.
 #[inline(always)]
-fn exp_nonpos(x: f32) -> f32 {
+pub(crate) fn exp_nonpos(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const C1: f32 = 0.693_359_4;
     const C2: f32 = -2.121_944_4e-4;

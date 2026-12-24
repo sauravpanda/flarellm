@@ -2,10 +2,10 @@
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
-self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false } }) => {
+self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false } }) => {
   // These models refuse WebGPU (Qwen3 Q/K norm, Granite attention scale, Qwen2 biases).
   const refused = qwen || granite || qwen2;
-  const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, paths: [], devices: [], errors: [] };
+  const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, q4km, paths: [], devices: [], errors: [] };
   let engine;
   try {
     if (gpu) {
@@ -20,7 +20,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       };
     }
     const wasm = await init();
-    const fixture = qwen ? '/qwen3-reference' : granite ? '/granite-reference' : qwen2 ? '/qwen2-reference' : '/rope-reference';
+    const fixture = qwen ? '/qwen3-reference' : granite ? '/granite-reference' : qwen2 ? '/qwen2-reference' : q4km ? '/q4km-reference' : '/rope-reference';
     const reference = await (await fetch(real ? '/real-reference.json' : `${fixture}/reference.json`)).json();
     const url = real ? '/real.gguf' : `${fixture}/gqa.gguf`;
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -31,7 +31,9 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       assert(JSON.stringify(Array.from(tokenizer.encode(reference.prompt))) === JSON.stringify(reference.promptIds), 'Original tokenizer prompt IDs');
       tokenizer.free();
     }
-    const paths = real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : ['bulk', 'chunked', 'f32', 'attached'];
+    // Each GPU engine compiles its shaders again, which takes many seconds on a
+    // software adapter. The CPU jobs cover the other Q4_K_M load paths.
+    const paths = gpu && q4km ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : ['bulk', 'chunked', 'f32', 'attached'];
     for (const path of paths) {
       const loadStart = performance.now();
       if (path === 'bulk') engine = FlareEngine.load(bytes);
@@ -54,16 +56,20 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         const enabled = await engine.init_gpu();
         assert(refused ? !enabled : enabled, refused ? 'Qwen3, Granite and Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
+      // Q4_K_M: the dequantized path has its own, tighter llama.cpp F32 run.
+      const exact = q4km && path === 'f32';
+      const expectedSteps = exact ? reference.f32Steps : reference.steps;
+      const tolerance = exact ? reference.f32Tolerance : reference.tolerance;
       if (qwen) assert(engine.max_seq_len <= 512, 'Qwen3 browser context cap');
       const start = performance.now();
       const loadMs = performance.now() - loadStart;
       engine.reset();
-      await engine.begin_stream_with_params_async(new Uint32Array(reference.promptIds), reference.steps.length, 0, 1, 0, 1, 0);
+      await engine.begin_stream_with_params_async(new Uint32Array(reference.promptIds), expectedSteps.length, 0, 1, 0, 1, 0);
       const steps = [];
       const prefillMs = performance.now() - start;
       const decodeStart = performance.now();
-      for (let s = 0; s < reference.steps.length; s++) {
-        const expected = reference.steps[s];
+      for (let s = 0; s < expectedSteps.length; s++) {
+        const expected = expectedSteps[s];
         const token = await engine.next_token_async();
         // The public stream consumes EOS without emitting it; still compare its logits.
         assert(token === expected.token || (token === undefined && expected.token === reference.eosTokenId), `${path} step ${s} token ${token} != ${expected.token}`);
@@ -73,7 +79,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         for (let i = 0; i < expected.logits.length; i++) {
           const index = expected.logitIndices?.[i] ?? i;
           const delta = Math.abs(logits[index] - expected.logits[i]);
-          const bound = reference.tolerance.absolute + reference.tolerance.relative * Math.abs(expected.logits[i]);
+          const bound = tolerance.absolute + tolerance.relative * Math.abs(expected.logits[i]);
           assert(Number.isFinite(logits[index]) && delta <= bound, `${path} step ${s} logit ${i}: ${logits[index]} vs ${expected.logits[i]} (bound ${bound})`);
           maxAbsoluteError = Math.max(maxAbsoluteError, delta);
         }
@@ -91,6 +97,19 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       finally { requestedGpu.dispose(); }
       assert(rejected, `Explicit SDK ${name} GPU request must reject with a CPU diagnostic`);
       result.sdkGpuRejection = 'passed';
+    }
+    if (q4km && !gpu) {
+      // The public worker-backed SDK: preflight, load and generation. The
+      // synthetic CI tokenizer encodes "Hel" as the reference prompt IDs.
+      const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
+      try {
+        const inspection = await flare.inspectModel(`${fixture}/gqa.gguf`);
+        assert(!JSON.stringify(inspection).includes('not covered by browser tests'), `Q4_K_M preflight ${JSON.stringify(inspection)}`);
+        await flare.loadModel(`${fixture}/gqa.gguf`);
+        const generated = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
+        assert(JSON.stringify(generated.tokenIds) === JSON.stringify(reference.steps.slice(0, 6).map(s => s.token)), `SDK Q4_K_M tokens ${generated.tokenIds}`);
+        result.sdkGeneration = generated.tokenIds;
+      } finally { flare.dispose(); }
     }
     if (real && qwen) {
       // Exercise the public worker-backed SDK with the original tokenizer and

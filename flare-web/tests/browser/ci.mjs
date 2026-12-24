@@ -17,13 +17,13 @@ const workerRun = mode => new Promise((resolve, reject) => {
   worker.onerror = event => { finish(); reject(new Error(event.message)); };
   worker.postMessage({ mode, synthetic: true });
 });
-const ropeRun = (gpu, forceF32 = false, qwen = false, granite = false, qwen2 = false) => new Promise((resolve, reject) => {
+const ropeRun = (gpu, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false) => new Promise((resolve, reject) => {
   const worker = new Worker('./rope-reference.mjs', { type: 'module' });
   const timer = setTimeout(() => { worker.terminate(); reject(new Error('Reference timed out')); }, 120000);
   const finish = () => { clearTimeout(timer); worker.terminate(); };
   worker.onmessage = ({ data }) => { finish(); data.passed ? resolve(data) : reject(new Error(JSON.stringify(data))); };
   worker.onerror = e => { finish(); reject(new Error(e.message)); };
-  worker.postMessage({ gpu, forceF32, qwen, granite, qwen2 });
+  worker.postMessage({ gpu, forceF32, qwen, granite, qwen2, q4km });
 });
 const opfsProbe = () => new Promise(resolve => {
   const worker = new Worker('./opfs-probe.mjs', { type: 'module' });
@@ -50,6 +50,7 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Qwen3 logits, tied output, dimensions and load paths', await ropeRun(gpu, false, true));
     record('independent Granite logits, attention scale and load paths', await ropeRun(gpu, false, false, true));
     record('independent Qwen2 logits, Q/K/V biases, tied output and load paths', await ropeRun(gpu, false, false, false, true));
+    record('independent Q4_K_M (Q4_K + Q6_K) logits, RoPE factors, load paths and SDK generation', await ropeRun(gpu, false, false, false, false, true));
     record('independent Qwen3 tokenizer IDs', await tokenizerParity('/qwen3-tokenizer/qwen3-reduced.json', true));
     const parity = await tokenizerParity();
     if (originalTokenizer) record('full original-tokenizer IDs', await tokenizerParity('/original-tokenizer.json'));
