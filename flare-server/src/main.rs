@@ -55,6 +55,12 @@ struct Args {
     /// Port to listen on
     #[arg(long, default_value = "8080")]
     port: u16,
+
+    /// Keep the last conversation's context between requests and process only
+    /// what a new prompt adds. For a single user: response times then reveal
+    /// whether a prompt starts like the previous one, whoever sent it.
+    #[arg(long)]
+    reuse_context: bool,
 }
 
 /// Holds loaded tokenizer state (either BPE or GGUF vocab).
@@ -78,6 +84,8 @@ struct AppState {
     /// How long a streaming client may stop reading before its request is
     /// cancelled and the model released.
     stall_timeout: Duration,
+    /// Reuse the context of the previous request (`--reuse-context`).
+    reuse_context: bool,
 }
 
 /// Build the application router. Extracted for testability.
@@ -130,6 +138,7 @@ async fn main() {
         chat_template,
         json_vocab: Default::default(),
         stall_timeout: STREAM_STALL_TIMEOUT,
+        reuse_context: args.reuse_context,
     });
 
     let addr = format!("{}:{}", args.host, port);
@@ -570,6 +579,8 @@ struct Job {
 struct Completion {
     prompt_tokens: usize,
     completion_tokens: usize,
+    /// Prompt tokens kept from the previous request; `None` unless enabled.
+    cached_tokens: Option<usize>,
     finish: &'static str,
     /// Content and calls of a tool request, which are parsed from the whole
     /// reply. `None` for plain requests, whose text went to `on_text`.
@@ -659,14 +670,24 @@ impl Job {
         let constrained = constraint.is_some();
         let tool_request = self.plan.tools.is_some();
 
-        model.reset();
+        let reuse = self.state.reuse_context;
+        if !reuse {
+            model.reset();
+        }
         let mut gen = Generator::new(model, params);
         gen.set_json_constraint(constraint);
-        match gen.prefill_chunked(&prompt_tokens, PREFILL_CHUNK_TOKENS, || !cancelled()) {
-            Ok(true) => {}
-            Ok(false) => return Err(InferenceError::Cancelled),
+        let keep_going = || !cancelled();
+        let reused = if reuse {
+            gen.prefill_reusing(&prompt_tokens, PREFILL_CHUNK_TOKENS, keep_going)
+        } else {
+            gen.prefill_chunked(&prompt_tokens, PREFILL_CHUNK_TOKENS, keep_going)
+                .map(|finished| finished.then_some(0))
+        };
+        let cached_tokens = match reused {
+            Ok(Some(reused)) => reuse.then_some(reused),
+            Ok(None) => return Err(InferenceError::Cancelled),
             Err(e) => return Err(InferenceError::Model(e.to_string())),
-        }
+        };
 
         let mut stopped = false;
         let mut text_stream = TextStream::default();
@@ -706,6 +727,7 @@ impl Job {
         Ok(Completion {
             prompt_tokens: prompt_tokens.len(),
             completion_tokens: generated.len(),
+            cached_tokens,
             finish,
             tool_reply,
         })
@@ -832,7 +854,8 @@ async fn non_stream_response(job: Job, mut model: OwnedMutexGuard<Model>) -> Res
                         done.completion_tokens,
                     )
                     .with_tool_calls(&calls)
-                    .with_finish_reason(done.finish),
+                    .with_finish_reason(done.finish)
+                    .with_cached_tokens(done.cached_tokens),
                 )
                 .into_response()
             }
@@ -987,12 +1010,21 @@ mod tests {
             chat_template: None,
             json_vocab: Default::default(),
             stall_timeout: STREAM_STALL_TIMEOUT,
+            reuse_context: false,
         })
     }
 
     /// The untrained 128-token fixture model with one ASCII character per
     /// token. `eos_id: None` makes generation run for exactly `max_tokens`.
     fn loaded_state(eos_id: Option<u32>, stall_timeout: Duration) -> Arc<AppState> {
+        loaded_state_with(eos_id, stall_timeout, false)
+    }
+
+    fn loaded_state_with(
+        eos_id: Option<u32>,
+        stall_timeout: Duration,
+        reuse_context: bool,
+    ) -> Arc<AppState> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../flare-loader/tests/fixtures/rope/gqa.gguf"
@@ -1021,7 +1053,57 @@ mod tests {
             chat_template: Some(ChatTemplate::ChatML),
             json_vocab: Default::default(),
             stall_timeout,
+            reuse_context,
         })
+    }
+
+    async fn chat_json(state: &Arc<AppState>, messages: serde_json::Value) -> serde_json::Value {
+        let body = serde_json::json!({
+            "messages": messages, "max_tokens": 8, "temperature": 0.0,
+        });
+        let request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_context_reuse_is_opt_in_and_keeps_the_answers() {
+        let plain = loaded_state(None, STREAM_STALL_TIMEOUT);
+        let reusing = loaded_state_with(None, STREAM_STALL_TIMEOUT, true);
+        let cached = |reply: &serde_json::Value| {
+            reply["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()
+        };
+        let text = |reply: &serde_json::Value| reply["choices"][0]["message"]["content"].clone();
+
+        let first = serde_json::json!([{"role": "user", "content": "Hello there"}]);
+        let reply = chat_json(&reusing, first.clone()).await;
+        assert_eq!(cached(&reply), Some(0));
+        let expected = chat_json(&plain, first.clone()).await;
+        assert_eq!(text(&reply), text(&expected));
+        // Without the flag nothing is kept and the response has no new field.
+        assert!(expected["usage"].get("prompt_tokens_details").is_none());
+
+        // The next turn processes only what follows the first prompt and reply.
+        let next = serde_json::json!([
+            {"role": "user", "content": "Hello there"},
+            {"role": "assistant", "content": text(&reply)},
+            {"role": "user", "content": "More"},
+        ]);
+        let first_len = reply["usage"]["prompt_tokens"].as_u64().unwrap();
+        let reply = chat_json(&reusing, next.clone()).await;
+        assert!(cached(&reply).unwrap() >= first_len);
+        assert_eq!(text(&reply), text(&chat_json(&plain, next).await));
+
+        // Another conversation shares only the template's opening.
+        let other = serde_json::json!([{"role": "user", "content": "Bye"}]);
+        let reply = chat_json(&reusing, other.clone()).await;
+        assert!(cached(&reply).unwrap() < first_len);
+        assert_eq!(text(&reply), text(&chat_json(&plain, other).await));
     }
 
     /// More tokens than any test could generate before it finishes.

@@ -95,10 +95,28 @@ second tokenizer on the main thread:
 
 Every `GenerationResult` has `timings` (milliseconds, measured in the worker):
 `loadMs` (a load this call had to do first, otherwise 0), `ttftMs` (request start
-to first token: tokenization, prefill and first sample), `prefillMs`,
-`prefillTokens`, `prefillTokensPerSecond`, `decodeMs` (first to last token),
+to first token: tokenization, prefill and first sample), `promptTokens`,
+`reusedTokens`, `prefillMs`, `prefillTokens` (prompt tokens processed by this
+request), `prefillTokensPerSecond`, `decodeMs` (first to last token),
 `decodeTokens`, `decodeTokensPerSecond` (tokens after the first per second of
 `decodeMs`) and `totalMs`.
+
+## Follow-up messages
+
+An instance remembers the tokens it has processed. When the next prompt starts
+the same way, as each turn of a chat does, only the rest is processed:
+`timings.reusedTokens` says how much was saved. Pass the full `messages` array
+every time; the match is made on the final tokens, so edited history, another
+system prompt or other tools simply reuse less. Some templates (Qwen3) rewrite
+the last reply when it becomes history, so that reply is processed again.
+
+One conversation is kept per instance, in memory only. It is dropped by
+`reset()`, by loading a model and when a reply fills the whole context.
+`reuseContext: false` turns reuse off for one request. Reuse does the same
+arithmetic as a full prefill, but rounding depends on how many tokens are
+processed together, and int8 weights amplify it: on Qwen3-0.6B Q8_0 the logits
+moved by up to 0.2. Greedy output can therefore differ where two tokens score
+almost the same.
 
 ## Offline start
 

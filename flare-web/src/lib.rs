@@ -1244,11 +1244,19 @@ impl FlareEngine {
     #[wasm_bindgen]
     pub fn reset(&mut self) {
         self.model.reset();
+        self.kv_pos = 0;
+        self.reset_stream();
+    }
+
+    /// Like [`Self::reset`], but keep the processed context for
+    /// [`Self::begin_stream_reusing`]. Everything else about the previous
+    /// request (stop sequences, seed, constraint, output state) is cleared.
+    #[wasm_bindgen]
+    pub fn reset_stream(&mut self) {
         self.stream_pending_logits = None;
         self.stream_prefill = None;
         self.stream_done = true;
         self.stream_remaining = 0;
-        self.kv_pos = 0;
         self.stream_recent_tokens.clear();
         self.stop_sequences.clear();
         self.stream_text_accum.clear();
@@ -2350,6 +2358,45 @@ impl FlareEngine {
             max_tokens,
             elapsed_ms: 0.0,
         });
+    }
+
+    /// Like [`Self::begin_stream_chunked`] for the next turn of a conversation:
+    /// the part of the prompt that the KV cache already holds is not processed
+    /// again. Pass the whole prompt, and call [`Self::reset_stream`] instead of
+    /// `reset()` before it.
+    ///
+    /// Returns the number of reused prompt tokens. It is 0 after `reset()` or
+    /// when the context cannot be reused; edited history reuses only the part
+    /// before the edit. At least one token is always processed.
+    ///
+    /// Rounding depends on how many tokens are processed together, so a
+    /// near-tie may resolve differently than after a full prefill.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen]
+    pub fn begin_stream_reusing(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        repeat_penalty: f32,
+        min_p: f32,
+    ) -> u32 {
+        self.begin_stream_chunked(
+            prompt_tokens,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            repeat_penalty,
+            min_p,
+        );
+        let Some(pending) = &mut self.stream_prefill else {
+            return 0;
+        };
+        pending.offset = self.model.retain_kv_prefix(&pending.tokens);
+        pending.offset as u32
     }
 
     /// Prefill up to `max_chunk_tokens` more prompt tokens of a stream started

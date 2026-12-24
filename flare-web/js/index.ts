@@ -67,6 +67,12 @@ export interface GenerateOptions {
   minP?: number;
   repeatPenalty?: number;
   seed?: number;
+  /** Do not process again the part of the prompt that this instance already
+   * processed for the previous request, such as the earlier turns of a chat
+   * (default true). The instance keeps one conversation; `reset()` drops it.
+   * Rounding differs slightly from a full prefill, so greedy output can change
+   * where two tokens score almost the same. `false` processes everything. */
+  reuseContext?: boolean;
   /** Constrain the output to one JSON value matching this schema (a
    * documented subset: object, array, string, number, integer, boolean,
    * null, enum/const, properties, required, items, min/maxItems,
@@ -124,7 +130,12 @@ export interface GenerationTimings {
   loadMs: number;
   /** Worker request start → first token: tokenization, prefill and the first sample. */
   ttftMs: number | null;
+  /** Prompt length, including the chat template and BOS. */
+  promptTokens: number;
+  /** Prompt tokens kept from the previous request (see `reuseContext`). */
+  reusedTokens: number;
   prefillMs: number;
+  /** Prompt tokens processed by this request: `promptTokens - reusedTokens`. */
   prefillTokens: number;
   prefillTokensPerSecond: number | null;
   /** First → last generated token. */

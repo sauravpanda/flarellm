@@ -105,10 +105,18 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     await rejects(flare.generate({ ...options, onToken: () => { if (++count === 1) flare.cancel(); } }), 'ABORTED');
     report.metrics.cancelSettleMs = performance.now() - cancelStart;
     assert(flare.modelLoaded, 'Cooperative cancel unloaded the model');
-    equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Generation after cancellation');
+    const reused = await flare.generate(options);
+    equal(reused.tokenIds, fixture.tokenIds, 'Generation after cancellation');
+    assert(reused.timings.reusedTokens > 0 && reused.timings.reusedTokens + reused.timings.prefillTokens === reused.timings.promptTokens,
+      `Context reuse ${JSON.stringify(reused.timings)}`);
+    const fresh = await flare.generate({ ...options, reuseContext: false });
+    equal(fresh.tokenIds, fixture.tokenIds, 'Generation without reuse');
+    equal(fresh.timings.reusedTokens, 0, 'Reuse turned off');
     equal(modelEvents(), before, 'Generation after cancellation reloaded the model');
     await flare.reset();
-    equal((await flare.generate(options)).tokenIds, fixture.tokenIds, 'Generation after reset');
+    const afterReset = await flare.generate(options);
+    equal(afterReset.tokenIds, fixture.tokenIds, 'Generation after reset');
+    equal(afterReset.timings.reusedTokens, 0, 'reset() drops the context');
     const pending = flare.generate(options);
     await rejects(flare.generate(options), 'BUSY');
     await flare.cancel();

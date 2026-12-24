@@ -143,6 +143,15 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    /// Present when the server reuses context (`--reuse-context`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromptTokensDetails {
+    /// Prompt tokens kept from the previous request.
+    pub cached_tokens: usize,
 }
 
 /// SSE streaming chunk.
@@ -197,6 +206,7 @@ impl ChatCompletionResponse {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
+                prompt_tokens_details: None,
             },
         }
     }
@@ -219,6 +229,13 @@ impl ChatCompletionResponse {
                     .collect(),
             );
         }
+        self
+    }
+
+    /// Report the prompt tokens reused from the previous request, if enabled.
+    pub fn with_cached_tokens(mut self, cached_tokens: Option<usize>) -> Self {
+        self.usage.prompt_tokens_details =
+            cached_tokens.map(|cached_tokens| PromptTokensDetails { cached_tokens });
         self
     }
 

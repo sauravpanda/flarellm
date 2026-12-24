@@ -12,16 +12,18 @@ const report = (overrides = {}) => ({ status: 'complete', report: { name: 'fake'
   compatibility: { cpu: { status: 'supported', reasons: [] }, webgpu: { status: 'supported', reasons: [] } }, ...overrides } });
 function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   const messages = [], calls = [];
-  let freed = 0, reset = 0, cursor = 0, prefilled = 0;
+  let freed = 0, reset = 0, streamResets = 0, cursor = 0, prefilled = 0;
   const prefillLength = overrides.prefillLength ?? 1;
   const engine = {
     free() { freed++; }, reset() { reset++; cursor = 0; },
+    reset_stream() { streamResets++; cursor = 0; },
     metadata_json: '{}', max_seq_len: 100, vocab_size: 10,
     init_gpu: async () => true, apply_chat_messages: json => JSON.parse(json).map(m => m.content).join(' '),
     apply_chat_template: (user, system) => `${system} ${user}`,
     encode_text: text => { calls.push(['encode', text]); return new Uint32Array([3]); },
     set_rng_seed: seed => calls.push(['seed', seed]),
     begin_stream_chunked: (...args) => { calls.push(['prefill', ...args]); prefilled = 0; },
+    begin_stream_reusing: (...args) => { calls.push(['prefill', ...args]); prefilled = 0; return overrides.reused ?? 0; },
     prefill_step: chunk => { calls.push(['step', chunk]); prefilled += chunk; return prefilled >= prefillLength; },
     next_token_async: async () => cursor++,
     get stream_done() { return cursor === 3; },
@@ -44,7 +46,7 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
   };
   vm.runInNewContext(source, context);
   let id = 0;
-  return { messages, calls, engine, context, self, freed: () => freed, reset: () => reset, id: () => id,
+  return { messages, calls, engine, context, self, freed: () => freed, reset: () => reset, streamResets: () => streamResets, id: () => id,
     send: (type, args = {}) => self.onmessage({ data: { id: ++id, type, args } }) };
 }
 test('worker streams async engine output and forwards all sampling parameters', async () => {
@@ -53,7 +55,7 @@ test('worker streams async engine output and forwards all sampling parameters', 
   assert.deepEqual(w.messages.filter(m => m.type === 'token').map(m => m.text), ['a','b','c']);
   assert.deepEqual(w.calls.find(c => c[0] === 'prefill').slice(2), [3,.7,.8,4,1.2,.1]);
   assert.equal(w.messages.at(-1).value.text, 'abc');
-  assert.equal(w.reset(), 1);
+  assert.deepEqual([w.reset(), w.streamResets()], [0, 1]);
 });
 test('original tokenizer bytes stream a complete Unicode character', async () => {
   const w = worker(); await w.send('init'); await w.send('load', { modelUrl: '/model', tokenizerUrl: '/tok' });
@@ -69,7 +71,7 @@ test('worker rejects overlapping requests while an async decode step holds an en
   while (!release) await new Promise(resolve => setImmediate(resolve));
   await w.send('reset');
   assert.equal(w.messages.at(-1).code, 'BUSY');
-  assert.equal(w.reset(), 1);
+  assert.deepEqual([w.reset(), w.streamResets()], [0, 1]);
   w.send('cancel', {}); // targets another id: ignored
   release(undefined); await generation;
   assert.equal(w.messages.at(-1).type, 'result');
@@ -115,6 +117,20 @@ test('count, timings and load result', async () => {
   for (const key of ['ttftMs', 'prefillMs', 'decodeMs', 'totalMs']) assert.equal(typeof timings[key], 'number', key);
   await w.send('generate', { prompt: 'x', maxTokens: 99 });
   assert.deepEqual([w.messages.at(-1).reason, w.messages.at(-1).recoverable], ['CONTEXT_OVERFLOW', true]);
+});
+test('requests keep the processed context unless reuse is turned off', async () => {
+  const w = worker({ encode_text: () => new Uint32Array([3, 4, 5, 6]), reused: 3 });
+  await w.send('init'); await w.send('load', { modelUrl: '/model' });
+  await w.send('generate', { prompt: 'x', maxTokens: 3 });
+  let { timings } = w.messages.at(-1).value;
+  assert.deepEqual([timings.promptTokens, timings.reusedTokens, timings.prefillTokens], [4, 3, 1]);
+  assert.deepEqual([w.reset(), w.streamResets()], [0, 1], 'the context survives between requests');
+  await w.send('generate', { prompt: 'x', maxTokens: 3, reuseContext: false });
+  ({ timings } = w.messages.at(-1).value);
+  assert.deepEqual([timings.promptTokens, timings.reusedTokens, timings.prefillTokens], [4, 0, 4]);
+  assert.deepEqual([w.reset(), w.streamResets()], [1, 1]);
+  await w.send('reset');
+  assert.equal(w.reset(), 2, 'reset() drops the context');
 });
 test('tokenizer and WASM come from the asset cache with progress sources; offline never fetches', async () => {
   const store = new models.MemoryModelStore();
