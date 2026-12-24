@@ -14,7 +14,10 @@ use crate::tensor::Tensor;
 pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
 mod packed;
+#[cfg(test)]
+pub(crate) use packed::dot_q6k_q8_0_scalar;
 use packed::matvec_packed_q8_stacked_into;
+pub(crate) use packed::Q6K_BLOCK_BYTES;
 pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
 
 /// A failed GPU step must not be sampled or advance the conversation.
@@ -858,22 +861,14 @@ impl ComputeBackend for CpuBackend {
                 output
             }
             WeightFormat::Q8_0 => batched_q8_0_matvec_tiles(weight, input, batch),
-            WeightFormat::Q4K if batch >= crate::gemm::MIN_BATCH => {
+            WeightFormat::Q4K | WeightFormat::Q6K if batch >= crate::gemm::MIN_BATCH => {
                 let mut output = vec![0.0f32; batch * out_rows];
                 let acts = crate::gemm::PackedActivations::new(input, batch, in_cols);
-                let row_bytes = blocks_per_row * Q4K_BLOCK_BYTES;
-                let data = &weight.data;
-                if data.len() < out_rows * row_bytes {
-                    return output;
-                }
-                crate::gemm::gemm_rows(out_rows, row_bytes, &acts, &mut output, |r, g| {
-                    q4k_q8_row_x4(
-                        &data[r * row_bytes..(r + 1) * row_bytes],
-                        &acts,
-                        g,
-                        blocks_per_row,
-                    )
-                });
+                let gemm = match weight.format {
+                    WeightFormat::Q4K => crate::gemm::gemm_q4k,
+                    _ => crate::gemm::gemm_q6k,
+                };
+                gemm(&weight.data, out_rows, &acts, &mut output);
                 output
             }
             WeightFormat::Q4K => {
@@ -1012,43 +1007,6 @@ impl ComputeBackend for CpuBackend {
                 panic!("CpuBackend::batched_dequant_matmul: unsupported weight format {other:?}")
             }
         }
-    }
-}
-
-/// One Q4_K weight row against four packed Q8_0 tokens: the 4-token NEON
-/// kernel on aarch64, else the single-token SIMD128 / scalar kernel per token.
-#[inline]
-fn q4k_q8_row_x4(
-    row: &[u8],
-    acts: &crate::gemm::PackedActivations,
-    g: usize,
-    blocks_per_row: usize,
-) -> [f32; 4] {
-    let toks: [(&[i8], &[f32]); 4] = std::array::from_fn(|i| acts.token(g, i));
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is baseline on aarch64; `row` holds `blocks_per_row`
-        // super-blocks and each token `blocks_per_row * 8` Q8_0 blocks.
-        unsafe {
-            dot_q4k_q8_0_4tok_neon(
-                row,
-                [toks[0].1, toks[1].1, toks[2].1, toks[3].1],
-                [toks[0].0, toks[1].0, toks[2].0, toks[3].0],
-                blocks_per_row,
-            )
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        // SAFETY: compiled with simd128; shapes as above.
-        toks.map(|(q, s)| unsafe { dot_q4k_q8_0_wasm_simd(row, s, q, blocks_per_row) })
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        toks.map(|(q, s)| dot_q4k_q8_0_scalar(row, s, q, blocks_per_row))
     }
 }
 
@@ -6795,7 +6753,7 @@ unsafe fn matvec_q8_0_f32_neon_row(bytes: &[u8], input: &[f32], blocks: usize) -
 /// atomic load, so kernels make it once per row.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn has_sdot() -> bool {
+pub(crate) fn has_sdot() -> bool {
     cfg!(target_feature = "dotprod") || std::arch::is_aarch64_feature_detected!("dotprod")
 }
 
@@ -6812,7 +6770,7 @@ macro_rules! with_sdot {
     };
 }
 #[cfg(target_arch = "aarch64")]
-use with_sdot;
+pub(crate) use with_sdot;
 
 /// Four signed-int8 dot products, each accumulating four pairs into one lane.
 ///
@@ -6821,7 +6779,7 @@ use with_sdot;
 /// [`has_sdot`] when `SDOT` is true.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn ggml_vdotq_s32<const SDOT: bool>(
+pub(crate) unsafe fn ggml_vdotq_s32<const SDOT: bool>(
     acc: std::arch::aarch64::int32x4_t,
     a: std::arch::aarch64::int8x16_t,
     b: std::arch::aarch64::int8x16_t,
@@ -9972,11 +9930,11 @@ fn output_argmax_f32(
 // (`dequantize_row_q4_K` in llama.cpp).
 
 const Q4K_BLOCK_VALUES: usize = 256;
-const Q4K_BLOCK_BYTES: usize = 144;
+pub(crate) const Q4K_BLOCK_BYTES: usize = 144;
 
 /// Unpack the 8 sub-block scale/min pairs from the 12-byte packed array.
 #[inline(always)]
-fn unpack_q4k_scales(scales_raw: &[u8]) -> ([u8; 8], [u8; 8]) {
+pub(crate) fn unpack_q4k_scales(scales_raw: &[u8]) -> ([u8; 8], [u8; 8]) {
     let mut sc = [0u8; 8];
     let mut mn = [0u8; 8];
     // ggml `get_scale_min_k4`: sub-blocks 0..3 use the low 6 bits of bytes
@@ -10249,7 +10207,7 @@ pub fn matvec_q4k_into(
 /// Scalar reference implementation of Q4_K × Q8_0 dot product for one row.
 #[inline]
 #[allow(dead_code)]
-fn dot_q4k_q8_0_scalar(
+pub(crate) fn dot_q4k_q8_0_scalar(
     row_bytes: &[u8],
     input_q8_scales: &[f32],
     input_q8_quants: &[i8],
