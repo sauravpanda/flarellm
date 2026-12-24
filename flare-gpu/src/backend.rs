@@ -141,6 +141,9 @@ const BATCHED_MATVEC_SUBGROUP_SHADER: &str =
     include_str!("../shaders/batched_matvec_subgroup.wgsl");
 const BATCHED_RMSNORM_SHADER: &str = include_str!("../shaders/batched_rmsnorm.wgsl");
 const BATCHED_ROPE_SHADER: &str = include_str!("../shaders/batched_rope.wgsl");
+const SCALED_ROPE_SHADER: &str = include_str!("../shaders/scaled_rope.wgsl");
+/// Size of the divisor table in `scaled_rope.wgsl` (head dimensions up to 256).
+const MAX_ROPE_FACTORS: usize = 128;
 const ADD_RESIDUAL_SHADER: &str = include_str!("../shaders/add_residual.wgsl");
 const FUSED_SILU_MUL_DEQUANT_MATVEC_Q8_0_SHADER: &str =
     include_str!("../shaders/fused_silu_mul_dequant_matvec_q8_0.wgsl");
@@ -307,6 +310,8 @@ pub struct WebGpuBackend {
     gpu_forward_buffers: Mutex<Option<GpuForwardBuffers>>,
     /// Per-dispatch uniform params for the single-submit forward pass.
     uniform_arena: Mutex<UniformArena>,
+    /// Divisors of the rotary frequencies for resident decode; empty when unscaled.
+    rope_factors: Mutex<Vec<f32>>,
     /// Whether the GPU adapter supports the `subgroups` feature for
     /// warp-level SIMT reductions (subgroupAdd, subgroupMax, etc.).
     has_subgroups: bool,
@@ -425,6 +430,7 @@ impl WebGpuBackend {
             gpu_weights: Mutex::new(None),
             gpu_forward_buffers: Mutex::new(None),
             uniform_arena,
+            rope_factors: Mutex::new(Vec::new()),
             has_subgroups,
             features,
         })
@@ -1212,7 +1218,7 @@ impl WebGpuBackend {
 
     /// Fused IQ4_XS dequantize + batched matrix-vector multiply.
     ///
-    /// IQ4_XS (GGUF type 22) is a 4.25-bit quantization format using the 16-entry
+    /// IQ4_XS (GGUF type 23) is a 4.25-bit quantization format using the 16-entry
     /// KVALUES_IQ4NL lookup table with sub-group scales.  Each super-block is 136 bytes
     /// (2 bytes f16 scale + 2 bytes scales_h + 4 bytes scales_l + 128 bytes qs)
     /// covering 256 weights.
@@ -1272,7 +1278,7 @@ impl WebGpuBackend {
 
     /// Fused IQ3_S dequantize + batched matrix-vector multiply.
     ///
-    /// IQ3_S (GGUF type 26) is a 3.44-bit quantization format using a 512-entry
+    /// IQ3_S (GGUF type 21) is a 3.44-bit quantization format using a 512-entry
     /// grid lookup table.  Each super-block is 110 bytes (2 d + 64 qs + 8 qh + 32 signs
     /// + 4 scales) covering 256 weights.
     ///
@@ -1536,9 +1542,8 @@ impl WebGpuBackend {
 
     /// Fused IQ2_S dequantize + batched matrix-vector multiply.
     ///
-    /// IQ2_S (GGUF type 21) is a 2.5625-bit quantization format using a 1024-entry
-    /// u64 grid lookup table. Each super-block is 82 bytes (padded to 84 for GPU)
-    /// covering 256 weights.
+    /// IQ2_S (GGUF type 22) is a 2.5625-bit quantization format using a 1024-entry
+    /// u64 grid lookup table. Each super-block is 82 bytes covering 256 weights.
     ///
     /// - `raw_bytes`: packed GGUF tensor data — `num_rows × num_blocks_per_row × 82` bytes
     /// - `input`: f32 input matrix of length `batch × num_blocks_per_row × 256`
@@ -1553,7 +1558,7 @@ impl WebGpuBackend {
     ) -> Vec<f32> {
         let output_size = num_rows as u64 * batch as u64 * 4;
 
-        // 82 bytes is not u32-aligned — pad to next multiple of 4 (84 bytes).
+        // 82 bytes is not u32-aligned — pad to next multiple of 4.
         #[allow(clippy::manual_is_multiple_of)]
         let raw_buf = if raw_bytes.len() % 4 == 0 {
             self.pool.get_storage(&self.device, &self.queue, raw_bytes)
@@ -1602,7 +1607,7 @@ impl WebGpuBackend {
 
     /// Fused IQ1_S dequantize + batched matrix-vector multiply.
     ///
-    /// Reads packed IQ1_S weight data (50 bytes/block, padded to 52), dequantizes
+    /// Reads packed IQ1_S weight data (50 bytes/block), dequantizes
     /// using the 2048-entry signed-byte grid with 11-bit indices, and accumulates
     /// the dot product with `input` in the same kernel.
     ///
@@ -1619,7 +1624,7 @@ impl WebGpuBackend {
     ) -> Vec<f32> {
         let output_size = num_rows as u64 * batch as u64 * 4;
 
-        // 50 bytes is not u32-aligned — pad to next multiple of 4 (52 bytes).
+        // 50 bytes is not u32-aligned — pad to next multiple of 4.
         #[allow(clippy::manual_is_multiple_of)]
         let raw_buf = if raw_bytes.len() % 4 == 0 {
             self.pool.get_storage(&self.device, &self.queue, raw_bytes)
@@ -3566,21 +3571,39 @@ impl WebGpuBackend {
         pos: usize,
         theta: f32,
     ) {
-        let params: [u32; 5] = [
-            num_heads as u32,
-            head_dim as u32,
-            1u32,
-            pos as u32,
-            theta.to_bits(),
-        ];
+        let factors = self
+            .rope_factors
+            .lock()
+            .expect("rope factor mutex poisoned");
+        let (name, shader, params) = if factors.is_empty() {
+            let params = vec![
+                num_heads as u32,
+                head_dim as u32,
+                1u32,
+                pos as u32,
+                theta.to_bits(),
+            ];
+            ("batched_rope", BATCHED_ROPE_SHADER, params)
+        } else {
+            let mut params = vec![
+                num_heads as u32,
+                head_dim as u32,
+                pos as u32,
+                theta.to_bits(),
+            ];
+            params.extend(factors.iter().map(|f| f.to_bits()));
+            params.resize(4 + MAX_ROPE_FACTORS, 1f32.to_bits());
+            ("scaled_rope", SCALED_ROPE_SHADER, params)
+        };
+        drop(factors);
         let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
 
         let layout_entries = Self::single_input_layout();
         self.cache.with_pipeline(
             &self.device,
-            "batched_rope",
-            BATCHED_ROPE_SHADER,
-            "batched_rope",
+            name,
+            shader,
+            name,
             &layout_entries,
             |cached| {
                 let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5508,6 +5531,17 @@ impl ComputeBackend for WebGpuBackend {
         true
     }
 
+    fn set_rope_factors(&self, factors: &[f32]) -> bool {
+        if factors.len() > MAX_ROPE_FACTORS {
+            return false;
+        }
+        *self
+            .rope_factors
+            .lock()
+            .expect("rope factor mutex poisoned") = factors.to_vec();
+        true
+    }
+
     #[allow(clippy::type_complexity)]
     fn upload_weights_to_gpu(
         &self,
@@ -5937,11 +5971,11 @@ mod tests {
     fn test_dequant_matvec_q2k_matches_cpu() {
         let mut raw = vec![0u8; 84];
         // qs[64]: 0x55 = 01010101b → each 2-bit group = 01 = 1
-        for b in raw[0..64].iter_mut() {
+        for b in raw[16..80].iter_mut() {
             *b = 0x55;
         }
         // scales[16]: scale_nibble=1, min_nibble=0 → byte = 0x01
-        for b in raw[64..80].iter_mut() {
+        for b in raw[0..16].iter_mut() {
             *b = 0x01;
         }
         // d = 1.0 as f16 LE: 0x3C00 → bytes [0x00, 0x3C]
@@ -5976,11 +6010,11 @@ mod tests {
     fn test_dequant_matvec_q2k_with_min() {
         let mut raw = vec![0u8; 84];
         // qs[64]: 0xAA = 10101010b → each 2-bit group = 2
-        for b in raw[0..64].iter_mut() {
+        for b in raw[16..80].iter_mut() {
             *b = 0xAA;
         }
         // scales[16]: scale_nibble=2, min_nibble=1 → byte = 0x12
-        for b in raw[64..80].iter_mut() {
+        for b in raw[0..16].iter_mut() {
             *b = 0x12;
         }
         // d = 1.0 as f16 LE
@@ -6398,11 +6432,9 @@ mod tests {
         raw[0] = 0x00;
         raw[1] = 0x3C;
         // dmin = 0.0 (already zero)
-        // scales_raw[0..4] = 0x41: sc[i]=1 (bits[5:0]=1), bits[7:6]=01 → sc[i+4]=1
-        for b in raw[4..8].iter_mut() {
-            *b = 0x41;
-        }
-        // scales_raw[4..12] = 0x00: mn[*]=0 (already zero)
+        // sc[0..4] = scales_raw[0..4] and sc[4..8] = scales_raw[8..12] = 1; mn[*] = 0
+        raw[4..8].fill(0x01);
+        raw[12..16].fill(0x01);
         // qh[0..32] = 0x00: no high bits → lo/hi nibbles are the full 4-bit value
         // ql[128] at bytes 48-175: lo=2, hi=1 → byte = 0x12
         for b in raw[48..176].iter_mut() {
@@ -6621,7 +6653,7 @@ mod tests {
 
     /// Verify fused Q5_K dequant-matvec against the CPU reference.
     ///
-    /// Block setup: d=1.0, dmin=0.0, sc[*]=1 (scales_raw[0..4]=0x41), mn[*]=0,
+    /// Block setup: d=1.0, dmin=0.0, sc[*]=1, mn[*]=0,
     /// qh=0 (no high bit), ql all 0x12 (lo nibble=2, hi nibble=1).
     /// Input vector = all 1.0.
     /// Expected: dot = 128 × 2.0 + 128 × 1.0 = 384.0 (same as Q4_K with identical values).
@@ -6634,10 +6666,9 @@ mod tests {
         // d = 1.0 as f16 LE
         raw[0] = 0x00;
         raw[1] = 0x3C;
-        // scales_raw[0..4] = 0x41: sc[i]=1, bits[7:6]=01 → sc[i+4]=1
-        for b in raw[4..8].iter_mut() {
-            *b = 0x41;
-        }
+        // sc[0..4] = scales_raw[0..4] and sc[4..8] = scales_raw[8..12] = 1
+        raw[4..8].fill(0x01);
+        raw[12..16].fill(0x01);
         // qh[0..32] = 0x00: qh_bit=0 for all weights
         // ql[128] at bytes 48-175: lo nibble=2, hi nibble=1 → byte = 0x12
         for b in raw[48..176].iter_mut() {
@@ -6669,9 +6700,8 @@ mod tests {
         let mut block = [0u8; 176];
         block[0] = 0x00;
         block[1] = 0x3C; // d = 1.0
-        for b in block[4..8].iter_mut() {
-            *b = 0x41; // sc[*]=1
-        }
+        block[4..8].fill(0x01); // sc[0..4]=1
+        block[12..16].fill(0x01); // sc[4..8]=1
         for b in block[48..176].iter_mut() {
             *b = 0x12; // ql: lo=2, hi=1; qh=0
         }
@@ -6788,17 +6818,6 @@ mod tests {
         // d = 1.0 as f16 LE: bytes 108-109 = [0x00, 0x3C]
         raw[108] = 0x00;
         raw[109] = 0x3C;
-        // scales bytes 96..108: encode scale=1 for all 8 sub-blocks.
-        // scale[k] = (b[k] & 0x0F) | (((b[8+k] >> 4) & 3) << 4) - 32
-        // We want scale=1, so raw_val = 33 = 0x21.
-        // b[k] = 0x21 (low nibble = 1, high nibble = 2), b[8+k] = 0x00 → upper bits = 0
-        // → scale = (1 | 0) - 32 = -31... that doesn't work easily.
-        // Simplest: b[k] = 0x21 for k in 0..8, b[8+k] (for k in 0..4) must give
-        // upper 2 bits = 0 so (b[8+k] >> 4) & 3 = 0 and (b[8+k] >> 6) & 3 = 0.
-        // So scale[k] = (0x21 & 0x0F) = 1 for k=0..3 and (0x21 & 0x0F) = 1 for k=4..7.
-        // Then scale_decoded = 1 - 32 = -31. Let's just use scale=0 → raw_val=32.
-        // b[k] = 0x20 (low nibble = 0) → scale = 0 - 32 = -32. Still messy.
-        // Use CPU dequant_q3k_block to get expected value, keep raw zero (scale=0 → 0 output).
         // With d=1, scales=0 (raw=0 → decoded = -32), hmask=0 (sub=4), qs=0 (low2=0 → q=-4):
         // w = 1 * (-32) * (-4) = 128.
         let mut dequant_out = [0.0f32; 256];
@@ -7111,7 +7130,7 @@ mod tests {
 
     /// Verify Q3_K GPU dequant matches CPU reference with d=1.0 and non-trivial weights.
     ///
-    /// Block setup: d=1.0, all scales=1 (using kmask encoding), hmask=0xFF (all high bits set,
+    /// Block setup: d=1.0, scales -31 and -30, hmask=0xFF (all high bits set,
     /// so no subtraction), qs all 0x55 (low2=1 for all shift positions).
     ///
     /// Requires a GPU adapter; run with: `cargo test -p flarellm-gpu -- --ignored`
@@ -7134,16 +7153,9 @@ mod tests {
         for b in raw[32..96].iter_mut() {
             *b = 0x55;
         }
-        // scales_raw[12] at bytes 96..108:
-        //   set b[0..8]=0x21 so (0x21 & 0x0F)=1, b[8..12]=0x00 → scales[0..4]=1-32=-31
-        //   For a simple non-zero test, use values that produce known output.
-        //   Instead: set all scales_raw to encode scales[i]=1:
-        //     scales[i] = (b[i] & 0x0F) | extra_bits - 32 = 1
-        //     → raw_val = 33 = 0x21 for b[0..4], b[8..12] bits[7:4]=0
-        for b in raw[96..104].iter_mut() {
-            *b = 0x21; // b[0..7]: low nibble=1 → after extra bits=0: scales[0..7]=1-32=-31
-        }
-        // b[8..12] = 0x00 → extra bits for scales[0..7] = 0
+        // scales_raw at bytes 96..108: low nibbles 1 and 2, high bits 0
+        // → scales[0..8] = 1-32 = -31, scales[8..16] = 2-32 = -30
+        raw[96..104].fill(0x21);
 
         // CPU reference
         let mut cpu_out = [0.0f32; 256];

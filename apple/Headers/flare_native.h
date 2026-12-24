@@ -11,6 +11,11 @@ typedef struct NativeEngine NativeEngine;
 NativeEngine *flare_native_open(const char *model, const char *tokenizer,
                                uint32_t context, char **status);
 char *flare_native_begin(NativeEngine *engine, const char *request_json);
+/* Prompt tokens a {"prompt"} or {"messages"} request would use. */
+char *flare_native_count_tokens(NativeEngine *engine, const char *request_json);
+/* At most 256 prompt tokens per call; repeat until "ready" is true. */
+char *flare_native_prefill_step(NativeEngine *engine);
+/* The whole prompt in one call. */
 char *flare_native_prefill(NativeEngine *engine);
 char *flare_native_next(NativeEngine *engine);
 char *flare_native_reset(NativeEngine *engine);

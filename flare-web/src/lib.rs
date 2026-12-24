@@ -596,7 +596,7 @@ impl FlareLoader {
         }
         let skip = self.skip_names.contains(&info.name);
         let (tensor, maybe_raw) =
-            GgufFile::decode_tensor_from_bytes(info, tensor_bytes, true, skip)
+            GgufFile::decode_tensor_from_bytes(info, tensor_bytes, skip, skip)
                 .map_err(|e| JsError::new(&format!("Tensor decode error ({}): {e}", info.name)))?;
         if let Some(raw) = maybe_raw {
             self.raw_map.insert(info.name.clone(), raw);
@@ -609,9 +609,8 @@ impl FlareLoader {
     /// Finalise the load: assemble `ModelWeights`, build the `Model`, run
     /// warmup, and return a ready-to-use `FlareEngine`.  Consumes the loader.
     ///
-    /// If any layer's matmul tensors couldn't be retained as raw (mixed-quant
-    /// model), this returns an error — the caller should fall back to the
-    /// sync `FlareEngine.load` which can do a second f32 dequant pass.
+    /// Models with F32, F16 or BF16 layer matrices run on f32 weights; all
+    /// others keep them packed.
     #[wasm_bindgen]
     pub fn finalize(self) -> Result<FlareEngine, JsError> {
         let FlareLoader {
@@ -633,13 +632,6 @@ impl FlareLoader {
 
         let (weights, raw_layers) = assemble_model_weights_from_maps(&gguf, tensor_map, raw_map)
             .map_err(|e| JsError::new(&format!("Weight assembly error: {e}")))?;
-
-        if raw_layers.is_none() {
-            return Err(JsError::new(
-                "chunked load: mixed-quant model has unsupported tensor format. \
-                 Fall back to FlareEngine.load(bytes) which can re-read with full f32 dequant.",
-            ));
-        }
 
         let mut model = Model::new(config.clone(), weights);
         // Quantized logits head (tied embeddings included); F32/F16 heads stay.
@@ -839,28 +831,11 @@ impl FlareEngine {
         // lets memory-constrained Chrome renderer tabs finish load instead of
         // hitting per-renderer memory limits mid-parse.
         //
-        // If the model has an unsupported quant format on any layer, the raw
-        // extraction returns `None`; we then fall back to the full f32 path
-        // by doing a second pass.  The fallback doesn't save memory but keeps
-        // mixed-quant models working.
+        // Quantized formats without a CPU kernel are converted to Q8_0. With
+        // F32, F16 or BF16 layer matrices the loader returns f32 weights and
+        // no raw layers.
         let (weights, raw_layers) = load_model_weights_with_raw_opt(&gguf, &mut reader, true)
             .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
-
-        let (weights, raw_layers) = match raw_layers {
-            Some(rl) => (weights, Some(rl)),
-            None => {
-                // Mixed-format model — f32 matmul tensors are empty placeholders
-                // from the skip-f32 pass.  Redo the load with f32 populated so
-                // the unsupported layers fall back to the f32 forward path.
-                web_sys::console::log_1(
-                    &"flare: mixed-quant model; re-reading with full f32 dequant".into(),
-                );
-                let mut reader = Cursor::new(gguf_bytes);
-                let (w, rl) = load_model_weights_with_raw_opt(&gguf, &mut reader, false)
-                    .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
-                (w, rl)
-            }
-        };
 
         let mut model = Model::new(config.clone(), weights);
         // Packed `output.weight` when dispatchable, else a Q8_0 copy of a
@@ -1209,11 +1184,19 @@ impl FlareEngine {
             return false;
         }
         let num_layers = target.num_layers;
+        // Without f32 copies (see `load`), every matrix must stay in a format
+        // the CPU can run: prefill always does, also with a GPU attached.
+        let packed = matmul_skip_set(&gguf).is_ok_and(|skip| !skip.is_empty());
         let mut raw_layers = Vec::with_capacity(num_layers);
         let mut all_ok = true;
 
         for layer_idx in 0..num_layers {
-            match flare_loader::weights::load_raw_layer_weights(&gguf, &mut reader, layer_idx) {
+            let layer = if packed {
+                flare_loader::weights::load_packed_layer_weights(&gguf, &mut reader, layer_idx)
+            } else {
+                flare_loader::weights::load_raw_layer_weights(&gguf, &mut reader, layer_idx)
+            };
+            match layer {
                 Ok(Some(rw)) => raw_layers.push(rw),
                 _ => {
                     all_ok = false;

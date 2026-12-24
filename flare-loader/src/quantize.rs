@@ -29,11 +29,16 @@ pub enum QuantFormat {
 }
 
 impl QuantFormat {
+    /// Map a GGUF tensor type ID (ggml's `enum ggml_type`) to a format.
+    ///
+    /// IDs that ggml removed, or that Flare cannot decode, become
+    /// [`QuantFormat::Unknown`], which the loaders refuse. Do not confuse these
+    /// with `general.file_type` values (`llama_ftype`), which number the same
+    /// formats differently.
     pub fn from_gguf_type(type_id: u32) -> Self {
         match type_id {
             0 => QuantFormat::F32,
             1 => QuantFormat::F16,
-            32 => QuantFormat::BF16,
             2 => QuantFormat::Q4_0,
             3 => QuantFormat::Q4_1,
             6 => QuantFormat::Q5_0,
@@ -48,12 +53,13 @@ impl QuantFormat {
             16 => QuantFormat::IQ2XXS,
             17 => QuantFormat::IQ2XS,
             18 => QuantFormat::IQ3XXS,
-            20 => QuantFormat::IQ4NL,
             19 => QuantFormat::IQ1S,
-            21 => QuantFormat::IQ2S,
-            22 => QuantFormat::IQ4XS,
-            26 => QuantFormat::IQ3S,
-            // Reserve type_id 100 for ternary (not yet standardized in GGUF)
+            20 => QuantFormat::IQ4NL,
+            21 => QuantFormat::IQ3S,
+            22 => QuantFormat::IQ2S,
+            23 => QuantFormat::IQ4XS,
+            30 => QuantFormat::BF16,
+            // Flare's own ternary format, not a ggml type. ggml's IDs stop far below 100.
             100 => QuantFormat::Ternary,
             other => QuantFormat::Unknown(other),
         }
@@ -144,6 +150,42 @@ impl QuantFormat {
         }
         let num_blocks = elements.div_ceil(bs);
         num_blocks * bb
+    }
+}
+
+impl std::fmt::Display for QuantFormat {
+    /// `Unknown` types are spelled out with ggml's name, for error messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let QuantFormat::Unknown(id) = self else {
+            return write!(f, "{self:?}");
+        };
+        write!(f, "GGUF tensor type {id}")?;
+        let name = match id {
+            4 => "Q4_2",
+            5 => "Q4_3",
+            15 => "Q8_K",
+            24 => "I8",
+            25 => "I16",
+            26 => "I32",
+            27 => "I64",
+            28 => "F64",
+            29 => "IQ1_M",
+            31 => "Q4_0_4_4",
+            32 => "Q4_0_4_8",
+            33 => "Q4_0_8_8",
+            34 => "TQ1_0",
+            35 => "TQ2_0",
+            36 => "IQ4_NL_4_4",
+            37 => "IQ4_NL_4_8",
+            38 => "IQ4_NL_8_8",
+            39 => "MXFP4",
+            40 => "NVFP4",
+            _ => return Ok(()),
+        };
+        match id {
+            4 | 5 | 31..=33 | 36..=38 => write!(f, " ({name}, removed from ggml)"),
+            _ => write!(f, " ({name})"),
+        }
     }
 }
 
@@ -281,13 +323,15 @@ pub fn dequant_q8_1_block(block: &[u8], output: &mut [f32; 32]) {
 ///
 /// - `hmask[32]`: high bit (bit 2) for each weight — 8 packed per byte
 /// - `qs[64]`:    low 2 bits — 4 packed per byte with the interleaved scheme below
-/// - `scales[12]`: 8 sub-block scales (6-bit, offset -32) packed via llama.cpp transform
+/// - `scales[12]`: 16 sub-block scales (6-bit, offset -32), one per 16 weights: the low
+///   4 bits of scales 0-7 / 8-15 are the low / high nibbles of bytes 0-7, and the high
+///   2 bits of scale `i` are bits `2*(i/4)..` of byte `8 + i%4`
 /// - `d[2]`:      f16 overall delta
 ///
 /// Weight layout (matches llama.cpp `dequantize_row_q3_K`):
 ///
 /// The 256 weights are split into two groups of 128 (outer loop, `oi = 0,1`).
-/// Within each group, four sub-blocks of 32 (`si = 0..3`) process `qs[oi*32..(oi+1)*32]`
+/// Within each group, four runs of 32 (`si = 0..3`) process `qs[oi*32..(oi+1)*32]`
 /// with bit shift `si*2`. The hmask bitmask cycles: `m = 1 << (oi*4 + si)`.
 ///
 /// High-bit rule: `q -= if (hmask[l] & m) == 0 { 4 } else { 0 }` → range [-4, 3].
@@ -301,23 +345,15 @@ pub fn dequant_q3k_block(block: &[u8], output: &mut [f32; 256]) {
 
     let hmask = &block[0..32]; // high bit: 8 per byte
     let qs = &block[32..96]; // low 2 bits: 4 per byte (64 bytes total)
-    let scales_raw = &block[96..108]; // 12 bytes → 8 scales
+    let scales_raw = &block[96..108]; // 12 bytes → 16 scales
     let d = f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
 
-    // Decode 8 scales from 12 bytes using the llama.cpp kmask transform.
-    // b[0..11] = scales_raw bytes.
-    // scales[i] (0..7) are 6-bit values, then subtract 32 for centering.
-    let b = scales_raw;
-    let scales: [i32; 8] = [
-        ((b[0] & 0x0F) | (((b[8] >> 4) & 3) << 4)) as i32 - 32,
-        ((b[1] & 0x0F) | (((b[9] >> 4) & 3) << 4)) as i32 - 32,
-        ((b[2] & 0x0F) | (((b[10] >> 4) & 3) << 4)) as i32 - 32,
-        ((b[3] & 0x0F) | (((b[11] >> 4) & 3) << 4)) as i32 - 32,
-        ((b[4] & 0x0F) | (((b[8] >> 6) & 3) << 4)) as i32 - 32,
-        ((b[5] & 0x0F) | (((b[9] >> 6) & 3) << 4)) as i32 - 32,
-        ((b[6] & 0x0F) | (((b[10] >> 6) & 3) << 4)) as i32 - 32,
-        ((b[7] & 0x0F) | (((b[11] >> 6) & 3) << 4)) as i32 - 32,
-    ];
+    let scale = |i: usize| -> f32 {
+        let nibbles = scales_raw[i % 8];
+        let low = if i < 8 { nibbles & 0x0F } else { nibbles >> 4 };
+        let high = (scales_raw[8 + i % 4] >> (2 * (i / 4))) & 3;
+        ((low | (high << 4)) as i32 - 32) as f32
+    };
 
     let mut m: u8 = 1; // sliding hmask bit selector
     for oi in 0..2usize {
@@ -325,13 +361,13 @@ pub fn dequant_q3k_block(block: &[u8], output: &mut [f32; 256]) {
         let qs_group = &qs[oi * 32..(oi + 1) * 32];
         for si in 0..4usize {
             let shift = si * 2;
-            let scale_idx = oi * 4 + si;
-            let d_scale = d * scales[scale_idx] as f32;
+            let scale_idx = oi * 8 + si * 2;
+            let d_scales = [d * scale(scale_idx), d * scale(scale_idx + 1)];
             for l in 0..32usize {
                 let low2 = (qs_group[l] >> shift) & 3;
                 let sub = if (hmask[l] & m) != 0 { 0i32 } else { 4 };
                 let q = low2 as i32 - sub;
-                output[oi * 128 + si * 32 + l] = d_scale * q as f32;
+                output[oi * 128 + si * 32 + l] = d_scales[l / 16] * q as f32;
             }
             m <<= 1;
         }
@@ -384,6 +420,19 @@ pub fn dequant_q6k_block(block: &[u8], output: &mut [f32; 256]) {
     }
 }
 
+/// Decode the (scale, min) pair of sub-block `j` (0..8) from the 12 packed bytes
+/// of a Q4_K or Q5_K block (ggml `get_scale_min_k4`).
+fn scale_min_k4(packed: &[u8], j: usize) -> (f32, f32) {
+    if j < 4 {
+        ((packed[j] & 0x3F) as f32, (packed[j + 4] & 0x3F) as f32)
+    } else {
+        (
+            ((packed[j + 4] & 0x0F) | ((packed[j - 4] >> 6) << 4)) as f32,
+            ((packed[j + 4] >> 4) | ((packed[j] >> 6) << 4)) as f32,
+        )
+    }
+}
+
 /// Dequantize a Q4_K block: 256 weights.
 /// Layout: d (f16) + dmin (f16) + `scales[12]` + `qs[128]`
 pub fn dequant_q4k_block(block: &[u8], output: &mut [f32; 256]) {
@@ -400,27 +449,12 @@ pub fn dequant_q4k_block(block: &[u8], output: &mut [f32; 256]) {
     let scales_raw = &block[4..16];
     let qs = &block[16..144];
 
-    // Decode the 8 scale/min pairs from 12 bytes (ggml `get_scale_min_k4`).
-    let scale_min = |j: usize| -> (f32, f32) {
-        if j < 4 {
-            (
-                (scales_raw[j] & 0x3F) as f32,
-                (scales_raw[j + 4] & 0x3F) as f32,
-            )
-        } else {
-            (
-                ((scales_raw[j + 4] & 0x0F) | ((scales_raw[j - 4] >> 6) << 4)) as f32,
-                ((scales_raw[j + 4] >> 4) | ((scales_raw[j] >> 6) << 4)) as f32,
-            )
-        }
-    };
-
     // ggml `dequantize_row_q4_K`: 4 groups of 32 bytes; group g holds
     // weights 64g..64g+32 in its low nibbles (sub-block 2g) and
     // 64g+32..64g+64 in its high nibbles (sub-block 2g + 1).
     for g in 0..4 {
-        let (sc_lo, mn_lo) = scale_min(2 * g);
-        let (sc_hi, mn_hi) = scale_min(2 * g + 1);
+        let (sc_lo, mn_lo) = scale_min_k4(scales_raw, 2 * g);
+        let (sc_hi, mn_hi) = scale_min_k4(scales_raw, 2 * g + 1);
         for l in 0..32 {
             let q = qs[g * 32 + l];
             output[g * 64 + l] = d * sc_lo * (q & 0x0F) as f32 - dmin * mn_lo;
@@ -432,6 +466,9 @@ pub fn dequant_q4k_block(block: &[u8], output: &mut [f32; 256]) {
 /// Dequantize a Q5_K block: 256 weights.
 /// Layout: d (f16) + dmin (f16) + `scales[12]` + `qh[32]` + `ql[128]`
 /// Each weight is 5 bits: 4 from ql + 1 from qh.
+///
+/// ql is laid out like the Q4_K nibbles. The fifth bit of weight `w` is bit
+/// `w / 32` of `qh[w % 32]`.
 pub fn dequant_q5k_block(block: &[u8], output: &mut [f32; 256]) {
     // Q5_K: 2 (d) + 2 (dmin) + 12 (scales) + 32 (qh) + 128 (ql) = 176 bytes
     if block.len() < 176 {
@@ -447,46 +484,32 @@ pub fn dequant_q5k_block(block: &[u8], output: &mut [f32; 256]) {
     let qh = &block[16..48]; // high bits
     let ql = &block[48..176]; // low 4 bits
 
-    // Decode scale/min pairs (same as Q4_K)
-    let mut sc = [0u8; 8];
-    let mut mn = [0u8; 8];
-    for i in 0..4 {
-        sc[i] = scales_raw[i] & 0x3F;
-        mn[i] = scales_raw[i + 4] & 0x3F;
-        sc[i + 4] = (scales_raw[i] >> 6) | ((scales_raw[i + 8] & 0x0F) << 2);
-        mn[i + 4] = (scales_raw[i + 4] >> 6) | ((scales_raw[i + 8] >> 4) << 2);
-    }
-
-    // First 128 values from low nibbles, second 128 from high nibbles
-    // (matching llama.cpp Q5_K layout)
-    for j in 0..128 {
-        let block_idx = j / 32;
-        let low = ql[j] & 0x0F;
-        let high = (ql[j] >> 4) & 0x0F;
-
-        // High bits from qh
-        let qh_lo = (qh[j / 8] >> (j % 8)) & 1;
-        let qh_hi = (qh[(j + 128) / 8] >> ((j + 128) % 8)) & 1;
-
-        let q_lo = (low | (qh_lo << 4)) as u32;
-        let q_hi = (high | (qh_hi << 4)) as u32;
-
-        output[j] = d * sc[block_idx] as f32 * q_lo as f32 - dmin * mn[block_idx] as f32;
-        output[j + 128] =
-            d * sc[block_idx + 4] as f32 * q_hi as f32 - dmin * mn[block_idx + 4] as f32;
+    // ggml `dequantize_row_q5_K`: 4 groups of 32 ql bytes, as in Q4_K. Group g
+    // takes its fifth bits from bits 2g (low nibbles) and 2g + 1 (high nibbles).
+    for g in 0..4 {
+        let (sc_lo, mn_lo) = scale_min_k4(scales_raw, 2 * g);
+        let (sc_hi, mn_hi) = scale_min_k4(scales_raw, 2 * g + 1);
+        for l in 0..32 {
+            let low = ql[g * 32 + l];
+            let high = qh[l] >> (2 * g);
+            let q_lo = (low & 0x0F) | ((high & 1) << 4);
+            let q_hi = (low >> 4) | (((high >> 1) & 1) << 4);
+            output[g * 64 + l] = d * sc_lo * q_lo as f32 - dmin * mn_lo;
+            output[g * 64 + 32 + l] = d * sc_hi * q_hi as f32 - dmin * mn_hi;
+        }
     }
 }
 
 /// Dequantize a Q2_K block: 256 weights, 84 bytes (matches llama.cpp `block_q2_K`).
 ///
 /// Block layout:
-/// - `qs[64]` — 2-bit quantized values, 4 weights per byte
-/// - `scales[16]` — per-super-block nibbles: low nibble = scale, high nibble = min
+/// - `scales[16]` — per-sub-block nibbles: low nibble = scale, high nibble = min
+/// - `qs[64]` — 2-bit quantized values, 4 weights per byte, 32 weights apart
 /// - `d[2]` — f16 overall delta
 /// - `dmin[2]` — f16 overall min delta
 ///
 /// For weight `i`: `output[i] = d * (scales[i/16] & 0xF) * q2 - dmin * (scales[i/16] >> 4)`
-/// where `q2 = (qs[i/4] >> (2*(i%4))) & 3`.
+/// where `q2 = (qs[(i/128)*32 + i%32] >> (2*((i%128)/32))) & 3`.
 pub fn dequant_q2k_block(block: &[u8], output: &mut [f32; 256]) {
     if block.len() < 84 {
         for v in output.iter_mut() {
@@ -495,8 +518,8 @@ pub fn dequant_q2k_block(block: &[u8], output: &mut [f32; 256]) {
         return;
     }
 
-    let qs = &block[0..64];
-    let scales = &block[64..80];
+    let scales = &block[0..16];
+    let qs = &block[16..80];
     let d = f16_to_f32(u16::from_le_bytes([block[80], block[81]]));
     let dmin = f16_to_f32(u16::from_le_bytes([block[82], block[83]]));
 
@@ -504,8 +527,10 @@ pub fn dequant_q2k_block(block: &[u8], output: &mut [f32; 256]) {
         let sub = i / 16;
         let scale_nibble = (scales[sub] & 0x0F) as f32;
         let min_nibble = (scales[sub] >> 4) as f32;
-        let shift = (i % 4) * 2;
-        let q2 = ((qs[i / 4] >> shift) & 0x3) as f32;
+        // Each group of 128 weights uses 32 bytes; a byte holds weights l,
+        // l + 32, l + 64 and l + 96 of its group.
+        let shift = (i % 128) / 32 * 2;
+        let q2 = ((qs[i / 128 * 32 + i % 32] >> shift) & 0x3) as f32;
         output[i] = d * scale_nibble * q2 - dmin * min_nibble;
     }
 }
@@ -1005,11 +1030,59 @@ mod tests {
     }
 
     #[test]
-    fn test_quant_format_from_gguf() {
-        assert_eq!(QuantFormat::from_gguf_type(0), QuantFormat::F32);
-        assert_eq!(QuantFormat::from_gguf_type(2), QuantFormat::Q4_0);
-        assert_eq!(QuantFormat::from_gguf_type(8), QuantFormat::Q8_0);
-        assert_eq!(QuantFormat::from_gguf_type(999), QuantFormat::Unknown(999));
+    fn gguf_type_ids_match_ggml() {
+        // ggml's `enum ggml_type` (ggml.h, 0.9.11) with ggml_blck_size and
+        // ggml_type_size, for every type Flare decodes.
+        let supported = [
+            (0, QuantFormat::F32, 1, 4),
+            (1, QuantFormat::F16, 1, 2),
+            (2, QuantFormat::Q4_0, 32, 18),
+            (3, QuantFormat::Q4_1, 32, 20),
+            (6, QuantFormat::Q5_0, 32, 22),
+            (7, QuantFormat::Q5_1, 32, 24),
+            (8, QuantFormat::Q8_0, 32, 34),
+            (9, QuantFormat::Q8_1, 32, 36),
+            (10, QuantFormat::Q2K, 256, 84),
+            (11, QuantFormat::Q3K, 256, 110),
+            (12, QuantFormat::Q4K, 256, 144),
+            (13, QuantFormat::Q5K, 256, 176),
+            (14, QuantFormat::Q6K, 256, 210),
+            (16, QuantFormat::IQ2XXS, 256, 66),
+            (17, QuantFormat::IQ2XS, 256, 74),
+            (18, QuantFormat::IQ3XXS, 256, 98),
+            (19, QuantFormat::IQ1S, 256, 50),
+            (20, QuantFormat::IQ4NL, 32, 18),
+            (21, QuantFormat::IQ3S, 256, 110),
+            (22, QuantFormat::IQ2S, 256, 82),
+            (23, QuantFormat::IQ4XS, 256, 136),
+            (30, QuantFormat::BF16, 1, 2),
+            // Flare's own, not in ggml.
+            (100, QuantFormat::Ternary, 4, 1),
+        ];
+        for (id, format, block_size, block_bytes) in supported {
+            assert_eq!(QuantFormat::from_gguf_type(id), format, "type {id}");
+            assert_eq!(format.block_size(), block_size, "{format} block size");
+            assert_eq!(format.block_bytes(), block_bytes, "{format} block bytes");
+        }
+        // Everything else, whether removed from ggml, unsupported here or
+        // unassigned, must not decode as some other format.
+        for id in (0..=255).chain([999, u32::MAX]) {
+            if !supported.iter().any(|&(known, ..)| known == id) {
+                assert_eq!(QuantFormat::from_gguf_type(id), QuantFormat::Unknown(id));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_types_are_named_in_messages() {
+        let name = |id| QuantFormat::from_gguf_type(id).to_string();
+        assert_eq!(name(12), "Q4K");
+        assert_eq!(name(26), "GGUF tensor type 26 (I32)");
+        assert_eq!(
+            name(32),
+            "GGUF tensor type 32 (Q4_0_4_8, removed from ggml)"
+        );
+        assert_eq!(name(999), "GGUF tensor type 999");
     }
 
     #[test]
@@ -1606,12 +1679,12 @@ mod tests {
     #[test]
     fn test_dequant_q5k_second_block_idx() {
         // sc[1] from scales_raw[1]=0x03 → sc[1]=3; d=1.0, dmin=0.0
-        // ql[48+32]=ql[80]=0x05 (lo=5, block_idx=32/32=1) → output[32] = 1*3*5 = 15.0
+        // ql[0]=0x50 (high nibble=5 is weight 32, sub-block 1) → output[32] = 1*3*5 = 15.0
         let mut block = vec![0u8; 176];
         block[0] = 0x00;
         block[1] = 0x3C; // d = 1.0
         block[5] = 0x03; // scales_raw[1]: sc[1]=3
-        block[80] = 0x05; // ql[32]: lo=5
+        block[48] = 0x50; // ql[0]: high nibble=5
         let mut output = [0.0f32; 256];
         dequant_q5k_block(&block, &mut output);
         assert!(
@@ -1747,22 +1820,9 @@ mod tests {
     fn test_dequant_q3k_nonzero() {
         // Build a block where all 256 weights equal 1.
         //
-        // For q=1: we need low2=1 and hmask bit SET (no subtraction of 4).
-        // low2=1 means qs byte = 0x55 (01 repeated 4×).
-        // hmask bit set for all weights: hmask byte = 0xFF for all 32 bytes.
-        // scales: set all 8 to 33 raw (33-32=1 as signed).
-        //   scale[0..3] = (b[0..3] & 0x0F) | (((b[8..11] >> 4) & 3) << 4) = 33
-        //   Simplest: b[0..3] = 1 (lower 4 bits = 1), b[8..11] upper nibble = 2 →
-        //   Actually: (b[i]&0x0F) = 1 and (b[i+8]>>4)&3 = 2 → scale = 1|(2<<4) = 33 ✓
-        //   scale[4..7] = (b[4..7] & 0x0F) | (((b[8..11] >> 6) & 3) << 4) = 33
-        //   (b[i+4]&0x0F) = 1 and (b[i+8]>>6)&3 = 2 → scale = 1|(2<<4) = 33 ✓
-        //   So b[0..7] = 1, b[8..11] = 0x20 (upper nibble 0x2, lower nibble 0).
-        //   But we also need (b[i+8]>>4)&3 = 2 (bits 4-5 of b[i+8]).
-        //   b[8] = 0x20: bits[4..5] = 0x2>>0 = 0x20 >> 4 & 3 = (0x20>>4)&3 = 2 ✓
-        //                bits[6..7] = (0x20>>6)&3 = 0. Not 2.
-        //   Try b[8..11] = 0x21: upper nibble bits[4..5]=2, bits[6..7]=0. scale[0..3]=33, scale[4..7]=1.
-        //   Use b[8..11] = 0xA0: bits[4..5]=(0xA0>>4)&3=0x0A&3=2, bits[6..7]=(0xA0>>6)&3=0x02&3=2.
-        //   → scale[0..3]=33, scale[4..7]=33 ✓
+        // q=1 needs low2=1 (every qs byte 0x55) and every hmask bit set (no -4).
+        // Scale 1 is stored as 33 = 1 | (2 << 4): low nibbles 1 in b[0..8] (0x11)
+        // and high bits 2 in b[8..12] (0xAA).
         //
         // d = 1.0 (f16: 0x3C00 → bytes [0x00, 0x3C])
         let mut block = vec![0u8; 110];
@@ -1770,9 +1830,9 @@ mod tests {
         block[0..32].fill(0xFF);
         // qs[32..96]: all 0x55 → low2=1 for all positions
         block[32..96].fill(0x55);
-        // scales_raw[96..108]: b[0..7]=1, b[8..11]=0xA0 → all 8 scales = 33 → signed = 1
-        block[96..104].fill(1);
-        block[104..108].fill(0xA0);
+        // scales_raw[96..108]: b[0..8]=0x11, b[8..12]=0xAA → all 16 scales = 33 → signed = 1
+        block[96..104].fill(0x11);
+        block[104..108].fill(0xAA);
         // d at bytes 108..110
         block[108] = 0x00;
         block[109] = 0x3C; // f16 1.0
@@ -1788,13 +1848,13 @@ mod tests {
     #[test]
     fn test_dequant_q3k_hmask_set() {
         // hmask bit 0 SET → sub=0 for weight 0, q = low2 - 0 = low2
-        // scales[0]=1 (b[0]=1, b[8]=0xA0), qs[32]=0x03 (low2=3), d=1.0
+        // scales[0]=1 (b[0]=1, b[8]=0x02), qs[32]=0x03 (low2=3), d=1.0
         // output[0] = 1.0 * 1 * 3 = 3.0
         let mut block = vec![0u8; 110];
         block[0] = 0xFF; // hmask[0]: bit 0 set
         block[32] = 0x03; // qs[0] low2=3 at shift 0
         block[96] = 0x01; // b[0]=1
-        block[104] = 0xA0; // b[8]=0xA0 → scales[0] = (1|(2<<4))-32 = 1
+        block[104] = 0x02; // b[8]=0x02 → scales[0] = (1|(2<<4))-32 = 1
         block[108] = 0x00;
         block[109] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -1815,7 +1875,7 @@ mod tests {
         block[0] = 0xFE; // hmask[0]: bit 0 CLEAR
         block[32] = 0x02; // qs[0] low2=2
         block[96] = 0x01; // b[0]=1
-        block[104] = 0xA0; // b[8]=0xA0 → scales[0]=1
+        block[104] = 0x02; // b[8]=0x02 → scales[0]=1
         block[108] = 0x00;
         block[109] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -1829,7 +1889,7 @@ mod tests {
 
     #[test]
     fn test_dequant_q3k_negative_scale() {
-        // scales[0]=-1: b[0]=0x0F (lo nibble=15), b[8]=0x10 ((>>4)&3=1 → 1<<4=16)
+        // scales[0]=-1: b[0]=0x0F (lo nibble=15), b[8]=0x01 (&3=1 → 1<<4=16)
         // (15|16)-32 = 31-32 = -1
         // hmask[0] bit 0 set, qs[32]=0x01 (low2=1), d=1.0
         // q=1, output[0] = 1.0 * (-1) * 1 = -1.0
@@ -1837,7 +1897,7 @@ mod tests {
         block[0] = 0xFF; // hmask[0]: bit 0 set
         block[32] = 0x01; // qs[0] low2=1
         block[96] = 0x0F; // b[0]=0x0F (lo nibble=15)
-        block[104] = 0x10; // b[8]=0x10 → (>>4)&3=1
+        block[104] = 0x01; // b[8]=0x01 → &3=1
         block[108] = 0x00;
         block[109] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -1851,16 +1911,16 @@ mod tests {
 
     #[test]
     fn test_dequant_q3k_second_half() {
-        // oi=1, si=0: scale_idx=4, m=0x10 (bit 4 of hmask)
-        // scales[4] = (b[4]&0x0F | ((b[8]>>6)&3)<<4) - 32
-        // b[4]=2, b[8]=0x80 → (2 | (2<<4))-32 = 34-32 = 2
+        // oi=1, si=0: scale_idx=8, m=0x10 (bit 4 of hmask)
+        // scales[8] = (b[0]>>4 | ((b[8]>>4)&3)<<4) - 32
+        // b[0]=0x20, b[8]=0x20 → (2 | (2<<4))-32 = 34-32 = 2
         // hmask[0]=0xFF (bit 4 set → sub=0), block[64]=0x03 (oi=1 qs_group[0]=3)
         // output[128] = 1.0 * 2 * 3 = 6.0
         let mut block = vec![0u8; 110];
         block[0] = 0xFF; // hmask[0]: all bits set (including bit 4 for oi=1,si=0)
         block[64] = 0x03; // qs for oi=1, l=0: low2=3
-        block[100] = 0x02; // b[4]=2
-        block[104] = 0x80; // b[8]=0x80 → (>>6)&3=2 (for scales[4]) and (>>4)&3=8&3=0 (scales[0..3])
+        block[96] = 0x20; // b[0] high nibble=2
+        block[104] = 0x20; // b[8]=0x20 → (>>4)&3=2
         block[108] = 0x00;
         block[109] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -1903,13 +1963,13 @@ mod tests {
         // Expected: output[i] = 1.0 * 2.0 * 1.0 - 0.0 = 2.0 for all i.
         //
         // Block layout:
-        //   qs[0..64]: q2=1 for all 256 weights → each byte = 0x55 (01 repeated 4×)
-        //   scales[64..80]: scale nibble=2, min nibble=0 → each byte = 0x02
+        //   qs[16..80]: q2=1 for all 256 weights → each byte = 0x55 (01 repeated 4×)
+        //   scales[0..16]: scale nibble=2, min nibble=0 → each byte = 0x02
         //   d at [80..82]: f16 1.0 = 0x3C00 → [0x00, 0x3C]
         //   dmin at [82..84]: f16 0.0 = 0x0000 → [0x00, 0x00]
         let mut block = vec![0u8; 84];
-        block[0..64].fill(0x55); // q2=1 for all 4 weights per byte
-        block[64..80].fill(0x02); // scale nibble=2, min nibble=0
+        block[16..80].fill(0x55); // q2=1 for all 4 weights per byte
+        block[0..16].fill(0x02); // scale nibble=2, min nibble=0
         block[80] = 0x00;
         block[81] = 0x3C; // f16 1.0 for d
                           // dmin stays 0x0000
@@ -1927,11 +1987,11 @@ mod tests {
 
     #[test]
     fn test_dequant_q2k_negative_d() {
-        // d=-1.0, dmin=0.0, scales[64]=0x01 (scale=1, min=0), qs[0]=0x01 (q2=1 at shift 0)
+        // d=-1.0, dmin=0.0, scales[0]=0x01 (scale=1, min=0), qs[0]=0x01 (q2=1 at shift 0)
         // output[0] = (-1)*1*1 - 0 = -1.0
         let mut block = vec![0u8; 84];
-        block[0] = 0x01; // qs[0]: q2=1 at shift 0
-        block[64] = 0x01; // scales[0]: lo nibble=1 (scale), hi nibble=0 (min)
+        block[16] = 0x01; // qs[0]: q2=1 at shift 0
+        block[0] = 0x01; // scales[0]: lo nibble=1 (scale), hi nibble=0 (min)
         block[80] = 0x00;
         block[81] = 0xBC; // d = f16 -1.0
         let mut output = [0.0f32; 256];
@@ -1945,11 +2005,11 @@ mod tests {
 
     #[test]
     fn test_dequant_q2k_nonzero_dmin() {
-        // d=0.0, dmin=1.0, scales[64]=0x30 (lo=0, hi=3), qs irrelevant (q2*0=0)
+        // d=0.0, dmin=1.0, scales[0]=0x30 (lo=0, hi=3), qs irrelevant (q2*0=0)
         // output[0] = 0 - 1*3 = -3.0
         let mut block = vec![0u8; 84];
-        block[64] = 0x30; // scales[0]: lo nibble=0 (scale), hi nibble=3 (min)
-                          // d stays 0.0
+        block[0] = 0x30; // scales[0]: lo nibble=0 (scale), hi nibble=3 (min)
+                         // d stays 0.0
         block[82] = 0x00;
         block[83] = 0x3C; // dmin = 1.0
         let mut output = [0.0f32; 256];
@@ -1966,8 +2026,8 @@ mod tests {
         // All qs=0xFF: each 2-bit field=3 (max). d=1.0, scale=1, dmin=0
         // output[0] = 1*1*3 = 3.0
         let mut block = vec![0u8; 84];
-        block[0..64].fill(0xFF); // all q2=3
-        block[64] = 0x01; // scales[0]: scale=1, min=0
+        block[16..80].fill(0xFF); // all q2=3
+        block[0] = 0x01; // scales[0]: scale=1, min=0
         block[80] = 0x00;
         block[81] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -1981,12 +2041,12 @@ mod tests {
 
     #[test]
     fn test_dequant_q2k_second_subblock() {
-        // i=64 → sub=64/16=4 → uses scales[4]; qs[64/4]=qs[16], shift=(64%4)*2=0
-        // scales[68]=0x02 (scale=2), d=1.0, dmin=0, qs[16]=0x01 (q2=1)
+        // i=64 → sub=64/16=4 → uses scales[4]; qs[0], shift=64/32*2=4
+        // scales[4]=0x02 (scale=2), d=1.0, dmin=0, qs[0]=0x10 (q2=1)
         // output[64] = 1*2*1 = 2.0
         let mut block = vec![0u8; 84];
-        block[16] = 0x01; // qs[16]: q2=1 at shift 0 (for i=64)
-        block[68] = 0x02; // scales[4]: lo=2 (scale), hi=0 (min)
+        block[16] = 0x10; // qs[0]: q2=1 at shift 4 (for i=64)
+        block[4] = 0x02; // scales[4]: lo=2 (scale), hi=0 (min)
         block[80] = 0x00;
         block[81] = 0x3C; // d = 1.0
         let mut output = [0.0f32; 256];
@@ -2003,7 +2063,7 @@ mod tests {
         // scales[0]=0x20 (lo=0, hi=2): min_nibble=2
         // d=1.0, dmin=1.0, qs[0]=0 (q2=0) → output[0] = 1*0*0 - 1*2 = -2.0
         let mut block = vec![0u8; 84];
-        block[64] = 0x20; // scales[0]: scale=0, min=2
+        block[0] = 0x20; // scales[0]: scale=0, min=2
         block[80] = 0x00;
         block[81] = 0x3C; // d = 1.0
         block[82] = 0x00;

@@ -66,7 +66,8 @@ Unicode classification follows the Rust regex Unicode tables; future Unicode
 versions and additional configurations require independent reference validation.
 Byte-level BPE GGUFs (`tokenizer.ggml.model == "gpt2"`) reuse these pipelines
 via `BpeTokenizer::from_gguf_vocab`: `tokenizer.ggml.pre` `smollm` maps to the
-sequence above and `qwen2` to the Qwen3 pipeline; other `pre` values fail at
+sequence above, `qwen2` to the Qwen3 pipeline and `llama-bpe` to the Llama 3 one
+([`../llama3`](../llama3/README.md)); other `pre` values fail at
 load. `tests/gguf_bpe_tokenizer.rs` checks this fixture (and the Qwen3 one)
 reshaped as GGUF arrays against the same reference IDs. This does not resolve
 GGUF tensor layout #526, Q4_0 loading #529, or real-answer acceptance #520.

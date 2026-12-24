@@ -1,6 +1,6 @@
 // Fused IQ2_S dequantize + batched matrix-vector multiply on GPU.
 //
-// IQ2_S block layout (82 bytes per block, 256 weights — GGUF type 21):
+// IQ2_S block layout (82 bytes per block, 256 weights — GGUF type 22):
 //   bytes 0-1:    d        — f16 LE super-block scale
 //   bytes 2-33:   qs_lo[32] — low 8 bits of 10-bit grid index (8 groups × 4 per group)
 //   bytes 34-65:  signs[32] — sign masks (8 groups × 4 bytes, 8 sign bits per byte)
@@ -21,7 +21,8 @@
 //     For j ∈ [0, 7]:
 //       weight = dl * f32(grid_byte(grid_idx, j)) * sign(signs_byte, j)
 //
-// 82 bytes is not u32-aligned. Rust caller pads to 84 bytes before upload.
+// Blocks are packed back to back. 82 bytes is not u32-aligned, so weights are read
+// by byte offset and the Rust caller pads the whole buffer to a multiple of 4.
 //
 // Bindings:
 //   binding 0: raw    — packed IQ2_S weight data (u32-padded)
@@ -335,12 +336,12 @@ fn dequant_matvec_iq2s(
     let in_cols = params.num_blocks_per_row * 256u;
     var acc = 0.0f;
 
-    // 84 bytes per block (82 padded to u32 multiple). Threads stride across blocks.
+    // Threads stride across blocks.
     for (var b = tid; b < params.num_blocks_per_row; b = b + 64u) {
         if b >= params.num_blocks_per_row { break; }
 
-        // Byte offset of this block (84 bytes per padded block).
-        let bb = (row * params.num_blocks_per_row + b) * 84u;
+        // Byte offset of this block (82 bytes per block).
+        let bb = (row * params.num_blocks_per_row + b) * 82u;
 
         let d_bits = read_byte(bb) | (read_byte(bb + 1u) << 8u);
         let d = f16_to_f32(d_bits);

@@ -10,7 +10,9 @@ use thiserror::Error;
 
 use crate::quantize::{self, QuantFormat};
 use flare_core::config::{Architecture, ModelConfig};
-use flare_core::model::{RawLayerWeights, RawWeight, WeightFormat};
+use flare_core::model::{
+    quantize_matrix_q8_0, raw_weight_cpu_dispatchable, RawLayerWeights, RawWeight, WeightFormat,
+};
 use flare_core::tensor::Tensor;
 
 const GGUF_MAGIC: u32 = 0x46554747; // "GGUF" as little-endian u32 (bytes: 47 47 55 46)
@@ -43,7 +45,7 @@ pub enum GgufError {
     UnsupportedArchitecture(String),
     #[error("missing metadata key: {0}")]
     MissingMetadata(String),
-    #[error("unsupported quantization format: {0:?}")]
+    #[error("unsupported quantization format: {0}")]
     UnsupportedQuant(QuantFormat),
     #[error("invalid GGUF format: {0}")]
     InvalidFormat(String),
@@ -122,6 +124,15 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// Refuse a tensor of unknown type. Its size is unknown too, so call this
+    /// before reading the data: otherwise a wrong size hides the real error.
+    pub(crate) fn check_supported(&self) -> Result<(), GgufError> {
+        match self.dtype {
+            QuantFormat::Unknown(_) => Err(GgufError::UnsupportedQuant(self.dtype)),
+            _ => Ok(()),
+        }
+    }
+
     /// Total number of elements in this tensor.
     pub fn numel(&self) -> u64 {
         self.dimensions.iter().product::<u64>().max(1)
@@ -555,6 +566,7 @@ impl GgufFile {
         tensor_info: &TensorInfo,
         keep_raw: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let absolute_offset = self.tensor_data_offset + tensor_info.offset;
         reader.seek(SeekFrom::Start(absolute_offset))?;
 
@@ -640,10 +652,9 @@ impl GgufFile {
     /// Used by the browser load path to cut peak WASM memory during parse:
     /// the per-layer matmul weights (~270 MB of f32 on a 138 MB Q8_0 model)
     /// are served from the raw bytes directly via fused dequant+matvec, so
-    /// their f32 representation is never actually read.  A skipped tensor
-    /// whose format cannot be retained as raw (unsupported quant format)
-    /// falls back to the normal f32 dequant path — the caller can detect
-    /// this by checking the raw_weights map.
+    /// their f32 representation is never actually read.  A skipped tensor in a
+    /// quantized format without a packed CPU kernel is converted to Q8_0; one
+    /// that cannot be packed (F32, F16, BF16) keeps its f32 data.
     pub fn load_all_tensors_with_raw_skipping_f32<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -676,6 +687,7 @@ impl GgufFile {
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let byte_size = tensor_info.byte_size() as usize;
         if raw_bytes.len() != byte_size {
             return Err(GgufError::InvalidFormat(format!(
@@ -687,19 +699,17 @@ impl GgufFile {
         }
 
         let format = quant_to_weight_format(tensor_info.dtype);
-        let can_skip = skip_f32 && keep_raw && format.is_some();
         let shape: Vec<usize> = tensor_info.dimensions.iter().map(|&d| d as usize).collect();
         let numel = tensor_info.numel() as usize;
 
-        let tensor = if can_skip {
-            Tensor::from_vec(Vec::new(), &shape)
-                .unwrap_or_else(|_| Tensor::from_vec(Vec::new(), &[0]).expect("0-el tensor"))
-        } else {
-            let f32_data = dequantize_tensor(raw_bytes, tensor_info.dtype, numel)?;
-            Tensor::from_vec(f32_data, &shape).map_err(|e| {
-                GgufError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-            })?
-        };
+        if skip_f32 && keep_raw && can_pack_for_cpu(tensor_info) {
+            let packed = pack_for_cpu(tensor_info, raw_bytes.to_vec())?;
+            return Ok((placeholder(&shape), Some(packed)));
+        }
+        let f32_data = dequantize_tensor(raw_bytes, tensor_info.dtype, numel)?;
+        let tensor = Tensor::from_vec(f32_data, &shape).map_err(|e| {
+            GgufError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })?;
 
         let raw_weight = if keep_raw {
             format.map(|format| {
@@ -727,8 +737,9 @@ impl GgufFile {
     }
 
     /// Like [`Self::read_tensor_data_with_raw`] but with an extra flag that
-    /// skips the f32 dequantization step when the raw bytes are retained.
+    /// skips the f32 dequantization step when the CPU can run the packed bytes.
     /// Returns an empty-data `Tensor` with the correct shape when skipped.
+    /// See [`Self::load_all_tensors_with_raw_skipping_f32`] for other formats.
     pub fn read_tensor_data_with_raw_opt<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -736,6 +747,7 @@ impl GgufFile {
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
+        tensor_info.check_supported()?;
         let absolute_offset = self.tensor_data_offset + tensor_info.offset;
         reader.seek(SeekFrom::Start(absolute_offset))?;
 
@@ -743,30 +755,21 @@ impl GgufFile {
         let mut raw = vec![0u8; byte_size];
         reader.read_exact(&mut raw)?;
 
-        // If we're both keeping the raw bytes AND the caller has opted out of
-        // the f32 representation, don't allocate or decode the f32 buffer.
-        // Fall through to the normal path if the quant format isn't one we
-        // can keep as raw (i.e. `quant_to_weight_format` returns `None`).
         let format = quant_to_weight_format(tensor_info.dtype);
-        let can_skip = skip_f32 && keep_raw && format.is_some();
 
         let shape: Vec<usize> = tensor_info.dimensions.iter().map(|&d| d as usize).collect();
         let numel = tensor_info.numel() as usize;
 
-        let tensor = if can_skip {
-            // Placeholder: zero-length f32 data, real shape.  The model code
-            // uses raw_weights instead of .data() for any tensor we skipped.
-            Tensor::from_vec(Vec::new(), &shape).unwrap_or_else(|_| {
-                // Shape parsing shouldn't fail for valid GGUF, but keep a
-                // total fallback that hands back a dummy 0-element tensor.
-                Tensor::from_vec(Vec::new(), &[0]).expect("0-element tensor")
-            })
-        } else {
-            let f32_data = dequantize_tensor(&raw, tensor_info.dtype, numel)?;
-            Tensor::from_vec(f32_data, &shape).map_err(|e| {
-                GgufError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-            })?
-        };
+        // The model reads the packed bytes instead of `.data()` for any tensor
+        // skipped here, so only skip what the CPU kernels can run.
+        if skip_f32 && keep_raw && can_pack_for_cpu(tensor_info) {
+            let packed = pack_for_cpu(tensor_info, raw)?;
+            return Ok((placeholder(&shape), Some(packed)));
+        }
+        let f32_data = dequantize_tensor(&raw, tensor_info.dtype, numel)?;
+        let tensor = Tensor::from_vec(f32_data, &shape).map_err(|e| {
+            GgufError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        })?;
 
         let raw_weight = if keep_raw {
             format.map(|format| {
@@ -900,6 +903,64 @@ pub(crate) fn quant_to_weight_format(q: QuantFormat) -> Option<WeightFormat> {
         QuantFormat::Ternary => Some(WeightFormat::Ternary),
         _ => None,
     }
+}
+
+/// Zero-length tensor standing in for a packed weight, keeping its shape.
+pub(crate) fn placeholder(shape: &[usize]) -> Tensor {
+    Tensor::from_vec(Vec::new(), shape)
+        .unwrap_or_else(|_| Tensor::from_vec(Vec::new(), &[0]).expect("0-element tensor"))
+}
+
+/// Whether the CPU has a kernel for this format's packed bytes.
+pub(crate) fn has_cpu_kernel(format: QuantFormat) -> bool {
+    matches!(
+        format,
+        QuantFormat::Q8_0
+            | QuantFormat::Q4_0
+            | QuantFormat::Q4_1
+            | QuantFormat::Q4K
+            | QuantFormat::Q6K
+    )
+}
+
+/// Whether [`pack_for_cpu`] can turn this matrix into packed bytes the CPU
+/// kernels run, so that its f32 copy is not needed.
+///
+/// F32, F16 and BF16 matrices are not: they stay f32 and keep their precision.
+pub(crate) fn can_pack_for_cpu(info: &TensorInfo) -> bool {
+    let &[cols, rows] = info.dimensions.as_slice() else {
+        return false;
+    };
+    // Kernels take the input in Q8_0 blocks, and rows must be whole blocks.
+    let block = info.dtype.block_size() as u64;
+    cols > 0
+        && rows > 0
+        && cols % 32 == 0
+        && cols % block.max(1) == 0
+        && !matches!(
+            info.dtype,
+            QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::Unknown(_)
+        )
+}
+
+/// Pack a matrix accepted by [`can_pack_for_cpu`]: the file's bytes when a CPU
+/// kernel reads them, else (Q5_0, Q5_K, ...) the weights converted to Q8_0.
+pub(crate) fn pack_for_cpu(info: &TensorInfo, bytes: Vec<u8>) -> Result<RawWeight, GgufError> {
+    let (cols, rows) = (info.dimensions[0] as usize, info.dimensions[1] as usize);
+    if let Some(format) = quant_to_weight_format(info.dtype) {
+        let weight = RawWeight {
+            data: bytes.into(),
+            format,
+            num_rows: rows,
+            blocks_per_row: cols.div_ceil(format.weights_per_block()),
+        };
+        if raw_weight_cpu_dispatchable(&weight) {
+            return Ok(weight);
+        }
+        let data = dequantize_tensor(&weight.data, info.dtype, info.numel() as usize)?;
+        return Ok(quantize_matrix_q8_0(&data, rows, cols));
+    }
+    Err(GgufError::UnsupportedQuant(info.dtype))
 }
 
 /// Dequantize raw bytes to f32 based on quantization format.
@@ -1696,6 +1757,35 @@ mod tests {
         assert_eq!(result.len(), 32);
         for (i, &v) in result.iter().enumerate() {
             assert!(v.abs() < 1e-6, "q4_0 zero: result[{i}] = {v}");
+        }
+    }
+
+    #[test]
+    fn removed_and_unsupported_types_are_refused_by_every_reader() {
+        // I32 (once read as IQ3_S), Q4_0_4_8 (once read as BF16), TQ1_0, unassigned.
+        for (id, name) in [(26, "I32"), (32, "removed"), (34, "TQ1_0"), (77, "77")] {
+            let mut buf = Vec::new();
+            write_gguf_header(&mut buf, 1, 0);
+            write_tensor_info(&mut buf, "t", &[256, 1], id, 0);
+            // Fewer bytes than any size guess for an unknown type would need.
+            buf.resize(buf.len().next_multiple_of(32) + 54, 0);
+            let mut cursor = Cursor::new(buf);
+            let file = GgufFile::parse_header(&mut cursor).unwrap();
+            let info = &file.tensors[0];
+            let errors = [
+                file.read_tensor_data(&mut cursor, info).err().unwrap(),
+                file.read_tensor_data_with_raw_opt(&mut cursor, info, true, true)
+                    .err()
+                    .unwrap(),
+                GgufFile::decode_tensor_from_bytes(info, &[0; 54], true, true)
+                    .err()
+                    .unwrap(),
+            ];
+            for e in errors {
+                assert!(matches!(e, GgufError::UnsupportedQuant(_)), "{id}: {e}");
+                assert!(e.to_string().contains(name), "{id}: {e}");
+            }
+            assert!(file.read_raw_weight(&mut cursor, "t").unwrap().is_none());
         }
     }
 

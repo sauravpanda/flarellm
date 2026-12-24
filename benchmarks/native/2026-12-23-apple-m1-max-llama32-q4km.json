@@ -1,0 +1,1279 @@
+{
+ "note": "flare-bench, five interleaved rounds (#441); busy machine, provisional. Commit 99b0cf5 is a pre-merge commit of the pull request for #441.",
+ "runs": [
+  {
+   "round": 1,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 28.83,
+    "cpu_idle_pct_start": 77.9,
+    "load_avg_end": [
+     12.73,
+     17.77,
+     40.08
+    ],
+    "load_avg_start": [
+     13.35,
+     18.15,
+     40.61
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.320688417,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "peak_rss_bytes": 9726836736,
+     "phys_footprint_bytes": 9726746136
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 493.2913173694024,
+     "median_ms": 255.5135,
+     "median_tok_s": 500.95200449291326,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 284.414709,
+     "p90_tok_s": 450.0470473206081,
+     "peak_rss_bytes": 9726836736,
+     "phys_footprint_bytes": 9726746136,
+     "runs_ms": [
+      284.414709,
+      255.5135,
+      242.02320799999998
+     ],
+     "stddev_tok_s": 39.96838996668428,
+     "test": "pp128",
+     "weight_type": "Q8_0"
+    },
+    {
+     "mean_tok_s": 509.54564202529474,
+     "median_ms": 1021.9195000000001,
+     "median_tok_s": 501.0179373228517,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1051.010292,
+     "p90_tok_s": 487.1503199323571,
+     "peak_rss_bytes": 9726836736,
+     "phys_footprint_bytes": 9726746136,
+     "runs_ms": [
+      947.325959,
+      1021.9195000000001,
+      1051.010292
+     ],
+     "stddev_tok_s": 27.66320467088312,
+     "test": "pp512",
+     "weight_type": "Q8_0"
+    },
+    {
+     "itl_ms": {
+      "p50": 18.119291999999998,
+      "p90": 23.466875,
+      "p99": 31.729750000000003
+     },
+     "mean_tok_s": 51.77064982499932,
+     "median_ms": 1246.8101250000002,
+     "median_tok_s": 51.33099155735521,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1256.678708,
+     "p90_tok_s": 50.92789397367589,
+     "peak_rss_bytes": 9726836736,
+     "phys_footprint_bytes": 9726746136,
+     "runs_ms": [
+      1206.339375,
+      1256.678708,
+      1246.8101250000002
+     ],
+     "stddev_tok_s": 1.128743281214766,
+     "test": "tg64",
+     "weight_type": "Q8_0"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 1,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 0.0,
+    "cpu_idle_pct_start": 0.64,
+    "load_avg_end": [
+     55.47,
+     31.57,
+     43.52
+    ],
+    "load_avg_start": [
+     11.87,
+     17.51,
+     39.86
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.498742,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "peak_rss_bytes": 8518942720,
+     "phys_footprint_bytes": 8518195800
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 22.46015103565716,
+     "median_ms": 5535.865333000001,
+     "median_tok_s": 23.12194974053571,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 6388.596375,
+     "p90_tok_s": 20.035699938861768,
+     "peak_rss_bytes": 8518942720,
+     "phys_footprint_bytes": 8518195800,
+     "runs_ms": [
+      5535.865333000001,
+      6388.596375,
+      5284.276875
+     ],
+     "stddev_tok_s": 2.170585646923596,
+     "test": "pp128",
+     "weight_type": "Q4K"
+    },
+    {
+     "mean_tok_s": 92.99161789043791,
+     "median_ms": 4763.337417,
+     "median_tok_s": 107.4876615233491,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 8049.563875000001,
+     "p90_tok_s": 63.60593045172897,
+     "peak_rss_bytes": 8518942720,
+     "phys_footprint_bytes": 8518195800,
+     "runs_ms": [
+      4763.337417,
+      4745.958584,
+      8049.563875000001
+     ],
+     "stddev_tok_s": 25.44951276465124,
+     "test": "pp512",
+     "weight_type": "Q4K"
+    },
+    {
+     "itl_ms": {
+      "p50": 19.767458,
+      "p90": 24.091333,
+      "p99": 28.982750000000003
+     },
+     "mean_tok_s": 48.63388630262929,
+     "median_ms": 1342.887958,
+     "median_tok_s": 47.658480827631344,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1349.898334,
+     "p90_tok_s": 47.41097784035046,
+     "peak_rss_bytes": 8518942720,
+     "phys_footprint_bytes": 8518195800,
+     "runs_ms": [
+      1342.887958,
+      1349.898334,
+      1259.044458
+     ],
+     "stddev_tok_s": 1.90781355412347,
+     "test": "tg64",
+     "weight_type": "Q4K"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 2,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 73.47,
+    "cpu_idle_pct_start": 3.48,
+    "load_avg_end": [
+     55.48,
+     32.83,
+     43.77
+    ],
+    "load_avg_start": [
+     55.47,
+     31.57,
+     43.52
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.306846167,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "peak_rss_bytes": 9720250368,
+     "phys_footprint_bytes": 9720159768
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 396.506713697065,
+     "median_ms": 297.513042,
+     "median_tok_s": 430.23323999355966,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 393.057667,
+     "p90_tok_s": 325.65196088644166,
+     "peak_rss_bytes": 9720250368,
+     "phys_footprint_bytes": 9720159768,
+     "runs_ms": [
+      393.057667,
+      297.513042,
+      295.179166
+     ],
+     "stddev_tok_s": 61.38558371461139,
+     "test": "pp128",
+     "weight_type": "Q8_0"
+    },
+    {
+     "mean_tok_s": 440.19633245997255,
+     "median_ms": 1133.66125,
+     "median_tok_s": 451.6340308888568,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1263.90775,
+     "p90_tok_s": 405.092855867052,
+     "peak_rss_bytes": 9720250368,
+     "phys_footprint_bytes": 9720159768,
+     "runs_ms": [
+      1133.66125,
+      1103.776291,
+      1263.90775
+     ],
+     "stddev_tok_s": 31.009225001353986,
+     "test": "pp512",
+     "weight_type": "Q8_0"
+    },
+    {
+     "itl_ms": {
+      "p50": 17.276709,
+      "p90": 26.230375,
+      "p99": 45.411500000000004
+     },
+     "mean_tok_s": 52.68304093335221,
+     "median_ms": 1199.788666,
+     "median_tok_s": 53.34272760999728,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1253.9605000000001,
+     "p90_tok_s": 51.038290281073444,
+     "peak_rss_bytes": 9720250368,
+     "phys_footprint_bytes": 9720159768,
+     "runs_ms": [
+      1192.514625,
+      1253.9605000000001,
+      1199.788666
+     ],
+     "stddev_tok_s": 1.4336565585253906,
+     "test": "tg64",
+     "weight_type": "Q8_0"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 2,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 75.81,
+    "cpu_idle_pct_start": 71.37,
+    "load_avg_end": [
+     41.14,
+     31.71,
+     42.92
+    ],
+    "load_avg_start": [
+     52.96,
+     32.68,
+     43.65
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.180596334,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "peak_rss_bytes": 8518713344,
+     "phys_footprint_bytes": 8517966424
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 100.37218904015096,
+     "median_ms": 1190.8814160000002,
+     "median_tok_s": 107.4834137809738,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1622.631833,
+     "p90_tok_s": 78.88419134693507,
+     "peak_rss_bytes": 8518713344,
+     "phys_footprint_bytes": 8517966424,
+     "runs_ms": [
+      1622.631833,
+      1115.4785,
+      1190.8814160000002
+     ],
+     "stddev_tok_s": 18.960421444456376,
+     "test": "pp128",
+     "weight_type": "Q4K"
+    },
+    {
+     "mean_tok_s": 117.3964078759057,
+     "median_ms": 4257.355708,
+     "median_tok_s": 120.26244343123606,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 4673.676708,
+     "p90_tok_s": 109.54972540646685,
+     "peak_rss_bytes": 8518713344,
+     "phys_footprint_bytes": 8517966424,
+     "runs_ms": [
+      4673.676708,
+      4257.355708,
+      4183.790833
+     ],
+     "stddev_tok_s": 6.877187988692583,
+     "test": "pp512",
+     "weight_type": "Q4K"
+    },
+    {
+     "itl_ms": {
+      "p50": 18.139291,
+      "p90": 22.049084,
+      "p99": 27.879125000000002
+     },
+     "mean_tok_s": 52.53575658282332,
+     "median_ms": 1207.371875,
+     "median_tok_s": 53.007694915868406,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1283.623875,
+     "p90_tok_s": 49.858842022551194,
+     "peak_rss_bytes": 8518713344,
+     "phys_footprint_bytes": 8517966424,
+     "runs_ms": [
+      1169.147666,
+      1207.371875,
+      1283.623875
+     ],
+     "stddev_tok_s": 2.4749260105941224,
+     "test": "tg64",
+     "weight_type": "Q4K"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 3,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 77.17,
+    "cpu_idle_pct_start": 79.73,
+    "load_avg_end": [
+     35.0,
+     30.89,
+     42.36
+    ],
+    "load_avg_start": [
+     38.33,
+     31.28,
+     42.7
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.230815834,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "peak_rss_bytes": 9718906880,
+     "phys_footprint_bytes": 9718816280
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [
+    {
+     "decode": {
+      "attention": 0.8788997812499515,
+      "gpu_dispatch_sync": 0.0,
+      "logits": 2.7011022031250045,
+      "matvec": 14.710836718750054,
+      "matvec_attn_out": 1.789703093750112,
+      "matvec_down": 4.408958765624947,
+      "matvec_gate_up": 6.62341964062497,
+      "matvec_qkv": 1.888755218750025,
+      "other": 0.21131167187499678,
+      "tokens": 64,
+      "total": 18.502150375000006,
+      "unit": "ms per token"
+     },
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "prefill": {
+      "attention": 16.998960494995117,
+      "attn_norm": 3.5542898178100586,
+      "attn_out_proj": 20.486413955688477,
+      "down": 70.79450225830078,
+      "embed": 0.11070799827575684,
+      "ffn_norm": 4.924208641052246,
+      "final_norm": 0.0021250001154839993,
+      "gate_up": 102.4941177368164,
+      "kv_write": 0.9695000052452087,
+      "lm_head": 2.4350409507751465,
+      "qkv_proj": 26.214834213256836,
+      "residual": 1.7077958583831787,
+      "rope": 14.224705696105957,
+      "silu_mul": 3.307788610458374,
+      "tokens": 128,
+      "total": 269.3888854980469,
+      "unit": "ms per prefill call"
+     }
+    }
+   ],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 398.94047192291674,
+     "median_ms": 335.515584,
+     "median_tok_s": 381.5023984102032,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 374.815875,
+     "p90_tok_s": 341.50101032940506,
+     "peak_rss_bytes": 9718906880,
+     "phys_footprint_bytes": 9718816280,
+     "runs_ms": [
+      270.145917,
+      335.515584,
+      374.815875
+     ],
+     "stddev_tok_s": 67.8602365880465,
+     "test": "pp128",
+     "weight_type": "Q8_0"
+    },
+    {
+     "mean_tok_s": 417.5515531729798,
+     "median_ms": 1183.077667,
+     "median_tok_s": 432.7695588222104,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1396.5118750000001,
+     "p90_tok_s": 366.62774528859626,
+     "peak_rss_bytes": 9718906880,
+     "phys_footprint_bytes": 9718816280,
+     "runs_ms": [
+      1129.601084,
+      1183.077667,
+      1396.5118750000001
+     ],
+     "stddev_tok_s": 45.27541396078821,
+     "test": "pp512",
+     "weight_type": "Q8_0"
+    },
+    {
+     "itl_ms": {
+      "p50": 17.653665999999998,
+      "p90": 22.734167,
+      "p99": 54.8845
+     },
+     "mean_tok_s": 52.157922651484604,
+     "median_ms": 1225.4563329999999,
+     "median_tok_s": 52.225443107649276,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1234.985,
+     "p90_tok_s": 51.822491771155114,
+     "peak_rss_bytes": 9718906880,
+     "phys_footprint_bytes": 9718816280,
+     "runs_ms": [
+      1220.772208,
+      1225.4563329999999,
+      1234.985
+     ],
+     "stddev_tok_s": 0.3072856023762601,
+     "test": "tg64",
+     "weight_type": "Q8_0"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 3,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 78.93,
+    "cpu_idle_pct_start": 81.9,
+    "load_avg_end": [
+     23.8,
+     28.56,
+     41.05
+    ],
+    "load_avg_start": [
+     35.0,
+     30.89,
+     42.36
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.154742125,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "peak_rss_bytes": 8518156288,
+     "phys_footprint_bytes": 8517409368
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [
+    {
+     "decode": {
+      "attention": 0.7090690937499993,
+      "gpu_dispatch_sync": 0.0,
+      "logits": 2.0399531406249594,
+      "matvec": 15.552413781250088,
+      "matvec_attn_out": 2.1108821093750585,
+      "matvec_down": 4.0878957343749605,
+      "matvec_gate_up": 7.229279953124987,
+      "matvec_qkv": 2.1243559843750823,
+      "other": 0.21873318749995718,
+      "tokens": 64,
+      "total": 18.520169203125004,
+      "unit": "ms per token"
+     },
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "prefill": {
+      "attention": 10.000125885009766,
+      "attn_norm": 2.7192912101745605,
+      "attn_out_proj": 72.67324829101562,
+      "down": 344.9023132324219,
+      "embed": 0.1062920019030571,
+      "ffn_norm": 4.705623626708984,
+      "final_norm": 0.0017079999670386314,
+      "gate_up": 507.0133972167969,
+      "kv_write": 0.9879999756813049,
+      "lm_head": 2.036041021347046,
+      "qkv_proj": 155.43333435058594,
+      "residual": 1.7011269330978394,
+      "rope": 3.7836267948150635,
+      "silu_mul": 12.190999984741211,
+      "tokens": 128,
+      "total": 1119.4365234375,
+      "unit": "ms per prefill call"
+     }
+    }
+   ],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 116.15354184033843,
+     "median_ms": 1105.796625,
+     "median_tok_s": 115.75365406817009,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1116.278542,
+     "p90_tok_s": 114.66672088013674,
+     "peak_rss_bytes": 8518156288,
+     "phys_footprint_bytes": 8517409368,
+     "runs_ms": [
+      1105.796625,
+      1084.3758750000002,
+      1116.278542
+     ],
+     "stddev_tok_s": 1.721948988621057,
+     "test": "pp128",
+     "weight_type": "Q4K"
+    },
+    {
+     "mean_tok_s": 122.835951836691,
+     "median_ms": 4157.417209,
+     "median_tok_s": 123.15338448390975,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 4220.28025,
+     "p90_tok_s": 121.31895743179615,
+     "peak_rss_bytes": 8518156288,
+     "phys_footprint_bytes": 8517409368,
+     "runs_ms": [
+      4157.417209,
+      4127.850042,
+      4220.28025
+     ],
+     "stddev_tok_s": 1.3858181555459632,
+     "test": "pp512",
+     "weight_type": "Q4K"
+    },
+    {
+     "itl_ms": {
+      "p50": 18.100834,
+      "p90": 20.558917,
+      "p99": 29.351499999999998
+     },
+     "mean_tok_s": 53.26856277670239,
+     "median_ms": 1191.895792,
+     "median_tok_s": 53.695969420789766,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1234.1986670000001,
+     "p90_tok_s": 51.85550893161028,
+     "peak_rss_bytes": 8518156288,
+     "phys_footprint_bytes": 8517409368,
+     "runs_ms": [
+      1179.631959,
+      1234.1986670000001,
+      1191.895792
+     ],
+     "stddev_tok_s": 1.2551689156022188,
+     "test": "tg64",
+     "weight_type": "Q4K"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 4,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 79.71,
+    "cpu_idle_pct_start": 82.12,
+    "load_avg_end": [
+     19.76,
+     27.43,
+     40.42
+    ],
+    "load_avg_start": [
+     23.8,
+     28.56,
+     41.05
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.244520875,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "peak_rss_bytes": 9689088000,
+     "phys_footprint_bytes": 9688980992
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 504.8234082362005,
+     "median_ms": 252.117416,
+     "median_tok_s": 507.69995199379645,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 256.63320899999997,
+     "p90_tok_s": 498.76631515759914,
+     "peak_rss_bytes": 9689088000,
+     "phys_footprint_bytes": 9688980992,
+     "runs_ms": [
+      251.96654099999998,
+      252.117416,
+      256.63320899999997
+     ],
+     "stddev_tok_s": 5.247798325753055,
+     "test": "pp128",
+     "weight_type": "Q8_0"
+    },
+    {
+     "mean_tok_s": 519.3129157077836,
+     "median_ms": 979.02425,
+     "median_tok_s": 522.9696812923684,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1004.8981249999999,
+     "p90_tok_s": 509.50438383990416,
+     "peak_rss_bytes": 9689088000,
+     "phys_footprint_bytes": 9688980992,
+     "runs_ms": [
+      1004.8981249999999,
+      974.375667,
+      979.02425
+     ],
+     "stddev_tok_s": 8.585553574117789,
+     "test": "pp512",
+     "weight_type": "Q8_0"
+    },
+    {
+     "itl_ms": {
+      "p50": 17.268333000000002,
+      "p90": 18.894792,
+      "p99": 30.921875
+     },
+     "mean_tok_s": 55.7626547929386,
+     "median_ms": 1146.857,
+     "median_tok_s": 55.80469055863111,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1183.370166,
+     "p90_tok_s": 54.08282364962039,
+     "peak_rss_bytes": 9689088000,
+     "phys_footprint_bytes": 9688980992,
+     "runs_ms": [
+      1183.370166,
+      1146.857,
+      1114.973834
+     ],
+     "stddev_tok_s": 1.6592126709121955,
+     "test": "tg64",
+     "weight_type": "Q8_0"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 4,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 79.47,
+    "cpu_idle_pct_start": 81.97,
+    "load_avg_end": [
+     18.11,
+     26.27,
+     39.55
+    ],
+    "load_avg_start": [
+     19.76,
+     27.43,
+     40.42
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.084145333,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "peak_rss_bytes": 8518828032,
+     "phys_footprint_bytes": 8518097520
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 117.18695566161689,
+     "median_ms": 1092.655833,
+     "median_tok_s": 117.14576185308297,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1095.452292,
+     "p90_tok_s": 116.84671339388643,
+     "peak_rss_bytes": 8518828032,
+     "phys_footprint_bytes": 8518097520,
+     "runs_ms": [
+      1095.452292,
+      1092.655833,
+      1088.7279999999998
+     ],
+     "stddev_tok_s": 0.3625984079445681,
+     "test": "pp128",
+     "weight_type": "Q4K"
+    },
+    {
+     "mean_tok_s": 116.38885150472835,
+     "median_ms": 4507.673333,
+     "median_tok_s": 113.58409586864356,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 4583.9335,
+     "p90_tok_s": 111.6944650265978,
+     "peak_rss_bytes": 8518828032,
+     "phys_footprint_bytes": 8518097520,
+     "runs_ms": [
+      4583.9335,
+      4507.673333,
+      4132.765291
+     ],
+     "stddev_tok_s": 6.5628138413870385,
+     "test": "pp512",
+     "weight_type": "Q4K"
+    },
+    {
+     "itl_ms": {
+      "p50": 18.133583,
+      "p90": 21.073792,
+      "p99": 28.817417000000003
+     },
+     "mean_tok_s": 53.02501064394144,
+     "median_ms": 1229.105917,
+     "median_tok_s": 52.070370107900146,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1231.984208,
+     "p90_tok_s": 51.94871783616239,
+     "peak_rss_bytes": 8518828032,
+     "phys_footprint_bytes": 8518097520,
+     "runs_ms": [
+      1162.453958,
+      1229.105917,
+      1231.984208
+     ],
+     "stddev_tok_s": 1.7598913330332995,
+     "test": "tg64",
+     "weight_type": "Q4K"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 5,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 82.59,
+    "cpu_idle_pct_start": 78.63,
+    "load_avg_end": [
+     15.37,
+     25.11,
+     38.83
+    ],
+    "load_avg_start": [
+     17.14,
+     25.94,
+     39.36
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.185561,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "peak_rss_bytes": 9688121344,
+     "phys_footprint_bytes": 9687997928
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 506.7247734949145,
+     "median_ms": 253.332167,
+     "median_tok_s": 505.2654841104328,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 254.422625,
+     "p90_tok_s": 503.0999110240294,
+     "peak_rss_bytes": 9688121344,
+     "phys_footprint_bytes": 9687997928,
+     "runs_ms": [
+      254.422625,
+      250.09333299999997,
+      253.332167
+     ],
+     "stddev_tok_s": 4.534189758320712,
+     "test": "pp128",
+     "weight_type": "Q8_0"
+    },
+    {
+     "mean_tok_s": 476.40214452136206,
+     "median_ms": 1031.8135829999999,
+     "median_tok_s": 496.21366537098595,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1211.5856250000002,
+     "p90_tok_s": 422.58672390570825,
+     "peak_rss_bytes": 9688121344,
+     "phys_footprint_bytes": 9687997928,
+     "runs_ms": [
+      1031.8135829999999,
+      1003.122917,
+      1211.5856250000002
+     ],
+     "stddev_tok_s": 47.14266143162178,
+     "test": "pp512",
+     "weight_type": "Q8_0"
+    },
+    {
+     "itl_ms": {
+      "p50": 17.622291,
+      "p90": 22.387958,
+      "p99": 35.096875
+     },
+     "mean_tok_s": 52.98990613110535,
+     "median_ms": 1240.443958,
+     "median_tok_s": 51.594430838446634,
+     "model": "Llama-3.2-1B-Instruct-Q8_0.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q8_0 (tied token_embd)",
+     "p90_ms": 1268.1683750000002,
+     "p90_tok_s": 50.46648478361558,
+     "peak_rss_bytes": 9688121344,
+     "phys_footprint_bytes": 9687997928,
+     "runs_ms": [
+      1268.1683750000002,
+      1124.606333,
+      1240.443958
+     ],
+     "stddev_tok_s": 3.440403861871091,
+     "test": "tg64",
+     "weight_type": "Q8_0"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  },
+  {
+   "round": 5,
+   "backend": "cpu",
+   "commit": "99b0cf5",
+   "conditions": {
+    "caveat": "Recorded on a busy machine: absolute tok/s are depressed and noisy. Use only for interleaved A/B ratios; do not use as a baseline.",
+    "cpu_idle_pct_end": 78.38,
+    "cpu_idle_pct_start": 81.69,
+    "load_avg_end": [
+     12.79,
+     23.54,
+     37.78
+    ],
+    "load_avg_start": [
+     15.37,
+     25.11,
+     38.83
+    ],
+    "note": null,
+    "provisional": true
+   },
+   "date": "2026-12-23",
+   "decode_logits": "full",
+   "dirty": false,
+   "hardware": {
+    "arch": "aarch64",
+    "cpu": "Apple M1 Max",
+    "logical_cpus": 10,
+    "memory_gib": 64,
+    "os": "macos",
+    "os_version": "27.0.0",
+    "perf_cores": 8
+   },
+   "memory": [
+    {
+     "load_s": 1.172944458,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "peak_rss_bytes": 8517844992,
+     "phys_footprint_bytes": 8517098072
+    }
+   ],
+   "memory_note": "peak_rss_bytes is the process high-water mark after each model; it is per model only for the first model of a run",
+   "profiles": [],
+   "repetitions": 3,
+   "results": [
+    {
+     "mean_tok_s": 114.57025881572008,
+     "median_ms": 1129.4089170000002,
+     "median_tok_s": 113.33361909342884,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 128,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1142.2605839999999,
+     "p90_tok_s": 112.05849330085962,
+     "peak_rss_bytes": 8517844992,
+     "phys_footprint_bytes": 8517098072,
+     "runs_ms": [
+      1129.4089170000002,
+      1142.2605839999999,
+      1081.82425
+     ],
+     "stddev_tok_s": 3.308231070096018,
+     "test": "pp128",
+     "weight_type": "Q4K"
+    },
+    {
+     "mean_tok_s": 124.9767589681499,
+     "median_ms": 4097.826042000001,
+     "median_tok_s": 124.9442984529698,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 0,
+     "n_prompt": 512,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 4118.012083,
+     "p90_tok_s": 124.33183528373829,
+     "peak_rss_bytes": 8517844992,
+     "phys_footprint_bytes": 8517098072,
+     "runs_ms": [
+      4097.826042000001,
+      4074.6766250000005,
+      4118.012083
+     ],
+     "stddev_tok_s": 0.6617513119054736,
+     "test": "pp512",
+     "weight_type": "Q4K"
+    },
+    {
+     "itl_ms": {
+      "p50": 18.232833,
+      "p90": 20.955458,
+      "p99": 27.847083
+     },
+     "mean_tok_s": 53.25288037195074,
+     "median_ms": 1216.9820419999999,
+     "median_tok_s": 52.58910796647565,
+     "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "n_gen": 64,
+     "n_prompt": 0,
+     "output_head": "Q6K (tied token_embd)",
+     "p90_ms": 1217.077583,
+     "p90_tok_s": 52.58497970379592,
+     "peak_rss_bytes": 8517844992,
+     "phys_footprint_bytes": 8517098072,
+     "runs_ms": [
+      1217.077583,
+      1216.9820419999999,
+      1172.4928750000001
+     ],
+     "stddev_tok_s": 1.1532645585083066,
+     "test": "tg64",
+     "weight_type": "Q4K"
+    }
+   ],
+   "schema": 1,
+   "threads": 8,
+   "token_seed": 25482435118,
+   "tool": "flare-bench",
+   "warmup": 1
+  }
+ ]
+}

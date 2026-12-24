@@ -172,6 +172,7 @@ fn zero_copy_model(bytes: &[u8]) -> (flare_core::model::Model, ZeroCopyWeights) 
             layers: Vec::new(),
             output_norm: empty(),
             output_weight: empty(),
+            rope_factors: None,
         },
     );
     let mut model = flare_core::model::Model::new(gguf.to_model_config().unwrap(), weights);

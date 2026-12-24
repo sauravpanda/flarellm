@@ -29,8 +29,17 @@ public actor FlareModel {
 
     private init(worker: NativeWorker, loadMs: Double) { self.worker = worker; self.loadMs = loadMs }
 
+    /// Context lengths `load` accepts, in tokens.
+    public static let supportedContext = 32...4096
+
+    /// `context` bounds prompt plus output tokens. The KV cache for the released
+    /// Qwen3 models grows by about 0.22 MiB per token used. A full context took
+    /// about 0.3 GB at 512 tokens and 1.3 GB at 4096 on a Mac, besides the mapped
+    /// weights, so choose a length the device can afford.
     public static func load(_ cached: CachedModel, context: Int = 512) async throws -> FlareModel {
-        guard (32...512).contains(context) else { throw FlareError.native("Context must be 32...512") }
+        guard supportedContext.contains(context) else {
+            throw FlareError.native("Context must be \(supportedContext.lowerBound)...\(supportedContext.upperBound)")
+        }
         try Task.checkCancellation()
         let worker = NativeWorker()
         let milliseconds = try await worker.perform {
@@ -52,6 +61,23 @@ public actor FlareModel {
     /// application and must fit the context together with reserved output tokens.
     public func chat(messages: [ChatMessage], maxTokens: Int = 64, onToken: TokenHandler? = nil) async throws -> GenerationResult {
         try await run(Request(prompt: nil, messages: messages, maxTokens: maxTokens), onToken)
+    }
+
+    /// Tokens a raw prompt uses. It fits when this plus `maxTokens` is at most
+    /// the context. Waits for a running generation to finish.
+    public func countTokens(prompt: String) async throws -> Int {
+        try await count(CountRequest(prompt: prompt, messages: nil))
+    }
+
+    /// Tokens the messages use once rendered with the chat template.
+    public func countTokens(messages: [ChatMessage]) async throws -> Int {
+        try await count(CountRequest(prompt: nil, messages: messages))
+    }
+
+    private func count(_ request: CountRequest) async throws -> Int {
+        guard !closed else { throw FlareError.closed }
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        return try await worker.perform { [worker] in try worker.countTokens(json) }
     }
 
     private func run(_ request: Request, _ callback: TokenHandler?) async throws -> GenerationResult {
@@ -104,6 +130,11 @@ private struct Request: Encodable, Sendable {
     let messages: [ChatMessage]?
     let maxTokens: Int
 }
+private struct CountRequest: Encodable, Sendable {
+    let prompt: String?
+    let messages: [ChatMessage]?
+}
+private struct TokenCount: Decodable { let promptTokens: Int }
 private struct Empty: Decodable {}
 private struct Loaded: Decodable { let loadMs: Double }
 private struct Prefill: Decodable { let ready: Bool }
@@ -157,9 +188,14 @@ private final class NativeWorker: @unchecked Sendable {
         guard let handle else { throw FlareError.closed }
         let _: Empty = try request.withCString { try decode(flare_native_begin(handle, $0)) }
     }
+    func countTokens(_ request: String) throws -> Int {
+        guard let handle else { throw FlareError.closed }
+        let result: TokenCount = try request.withCString { try decode(flare_native_count_tokens(handle, $0)) }
+        return result.promptTokens
+    }
     func prefill() throws -> Bool {
         guard let handle else { throw FlareError.closed }
-        let result: Prefill = try decode(flare_native_prefill(handle))
+        let result: Prefill = try decode(flare_native_prefill_step(handle))
         return result.ready
     }
     func next() throws -> Step {

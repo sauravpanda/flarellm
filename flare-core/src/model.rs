@@ -521,6 +521,15 @@ pub trait ComputeBackend: Send + Sync {
         false
     }
 
+    /// Set the divisors of the rotary frequencies used by the GPU-resident
+    /// forward pass ([`ModelWeights::rope_factors`]).
+    ///
+    /// Returns `false` when the backend cannot apply them; the caller must then
+    /// not use the resident path for this model.
+    fn set_rope_factors(&self, _factors: &[f32]) -> bool {
+        false
+    }
+
     /// Upload all model weights to persistent GPU buffers.
     ///
     /// After this call, GPU-resident forward passes avoid per-token weight
@@ -739,20 +748,8 @@ impl ComputeBackend for CpuBackend {
         start_pos: usize,
         theta: f32,
     ) -> Vec<f32> {
-        let stride = num_heads * head_dim;
-        let mut output = inp[..seq_len * stride].to_vec();
         let freqs = rope_inv_freqs(head_dim, theta);
-        let rope = |(t, row): (usize, &mut [f32])| {
-            apply_rope_freqs(row, num_heads, head_dim, start_pos + t, &freqs)
-        };
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
-        if seq_len * stride >= PARALLEL_ROW_OP_MIN {
-            use rayon::prelude::*;
-            output.par_chunks_mut(stride).enumerate().for_each(rope);
-            return output;
-        }
-        output.chunks_mut(stride).enumerate().for_each(rope);
-        output
+        batched_rope_freqs(inp, num_heads, head_dim, seq_len, start_pos, &freqs)
     }
 
     fn matmul(&self, a: &Tensor, b: &Tensor, output: &mut Tensor) {
@@ -1313,9 +1310,7 @@ fn dense_silu_mul_into(architecture: Architecture, gate: &[f32], up: &[f32], out
         architecture,
         Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Granite
     ) {
-        // The native NEON approximation is too coarse for these models: it
-        // moves Qwen2.5-0.5B, Qwen3-0.6B and Granite 4.2 3B logits beyond the
-        // reference bound (for Granite it changed the first greedy token).
+        // libm `exp`, which these models' recorded references were checked with.
         for ((out, &g), &u) in output.iter_mut().zip(gate).zip(up) {
             *out = (g / (1.0 + (-g).exp())) * u;
         }
@@ -1460,6 +1455,9 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
     pub output_norm: Tensor,
     pub output_weight: Tensor,
+    /// Divisors of the `head_dim / 2` rotary frequencies (`rope_freqs.weight`
+    /// in Llama 3.1/3.2 GGUF files). `None` keeps the plain `rope_theta` ladder.
+    pub rope_factors: Option<Vec<f32>>,
 }
 
 /// Accumulate elapsed ms into `PrefillProfile.$field` when profiling is active.
@@ -1587,6 +1585,12 @@ pub struct Model {
     /// quantized cache; reads from the CPU attention path use the quantized
     /// version for ~8x memory savings on long contexts.
     quantized_kv_cache: Option<QuantizedKvCache>,
+    /// The tokens behind the leading entries of `kv_cache`, from position 0,
+    /// that full CPU forward passes wrote. Entries after them came from passes
+    /// that leave the CPU cache incomplete (GPU-resident decode, layer
+    /// skipping). `None` when the content is unknown. See
+    /// [`Self::retain_kv_prefix`].
+    kv_tokens: Option<Vec<u32>>,
     backend: Box<dyn ComputeBackend>,
     /// Pre-allocated buffers for the forward() hot path to avoid per-token
     /// heap allocations. Initialized in `new()`.
@@ -1705,7 +1709,12 @@ impl Model {
             None
         };
         let forward_buffers = ForwardBuffers::new(&config);
-        let rope_table = RopeTable::new(config.head_dim, config.max_seq_len, config.rope_theta);
+        let rope_table = RopeTable::with_factors(
+            config.head_dim,
+            config.max_seq_len,
+            config.rope_theta,
+            weights.rope_factors.as_deref(),
+        );
         let backend: Box<dyn ComputeBackend> = Box::new(CpuBackend);
         Self {
             config,
@@ -1716,6 +1725,7 @@ impl Model {
             quantized_output: None,
             kv_cache,
             quantized_kv_cache,
+            kv_tokens: Some(Vec::new()),
             backend,
             forward_buffers,
             layers_loaded: None,
@@ -1806,6 +1816,7 @@ impl Model {
     /// will use the fused dequant+matvec shaders instead of the f32 projection
     /// matrices, saving memory bandwidth.
     pub fn set_raw_weights(&mut self, raw: Vec<RawLayerWeights>) {
+        self.kv_tokens = None;
         // Build fused Q8_0 weights by concatenating bytes for shared-input
         // projections. This is done once at load time so forward() can use
         // a single matvec call instead of 3 (QKV) or 2 (gate/up).
@@ -1814,10 +1825,16 @@ impl Model {
         // fused copies, which would duplicate most of the model in memory;
         // decode then multiplies each projection separately on the shared
         // quantized input (see `q8_qkv_into`), which is slower per token.
-        if !raw.is_empty()
-            && raw[0].wq.format == WeightFormat::Q8_0
-            && !raw[0].wq.data.is_borrowed()
-        {
+        //
+        // Every part must be Q8_0: a file can mix formats, and the fused weight
+        // has only one.
+        self.fused_weights = None;
+        let all_q8_0 = raw.iter().all(|rw| {
+            [&rw.wq, &rw.wk, &rw.wv, &rw.w_gate, &rw.w_up]
+                .iter()
+                .all(|w| w.format == WeightFormat::Q8_0)
+        });
+        if !raw.is_empty() && all_q8_0 && !raw[0].wq.data.is_borrowed() {
             let fused: Vec<FusedLayerWeights> = raw
                 .iter()
                 .map(|rw| {
@@ -2024,6 +2041,14 @@ impl Model {
             log::warn!("GPU upload skipped: custom attention scale uses per-op dispatch");
             return;
         }
+        if let Some(factors) = &self.weights.rope_factors {
+            // Resident decode rotates Q and K on the GPU, so it must use the
+            // same scaled frequencies as CPU prefill.
+            if !self.backend.set_rope_factors(factors) {
+                log::warn!("GPU upload skipped: backend does not support RoPE frequency factors");
+                return;
+            }
+        }
         if self.has_quantized_vocab_weights() {
             log::warn!("GPU upload skipped: packed embedding/output weights are CPU-only");
             return;
@@ -2059,6 +2084,7 @@ impl Model {
 
     /// Remove raw weights and fused weight data, reverting to the f32 weight path.
     pub fn clear_raw_weights(&mut self) {
+        self.kv_tokens = None;
         self.raw_weights = None;
         self.fused_weights = None;
     }
@@ -2080,6 +2106,7 @@ impl Model {
     ///
     /// Returns the previous backend.
     pub fn set_backend(&mut self, backend: Box<dyn ComputeBackend>) -> Box<dyn ComputeBackend> {
+        self.kv_tokens = None;
         let backend = if self.config.architecture == Architecture::Qwen3 {
             if backend.supports_gpu_forward() {
                 log::warn!("Qwen3 uses CPU: resident GPU Q/K normalization is not implemented");
@@ -2134,6 +2161,7 @@ impl Model {
     }
 
     pub fn kv_cache_mut(&mut self) -> &mut KvCache {
+        self.kv_tokens = None;
         &mut self.kv_cache
     }
 
@@ -2142,6 +2170,52 @@ impl Model {
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.clear();
         }
+        self.kv_tokens = Some(Vec::new());
+    }
+
+    /// Note that a full forward pass is about to add `token` at `pos` to the
+    /// KV cache. Call before `kv_cache.advance()`.
+    fn record_kv_token(&mut self, token: u32, pos: usize) {
+        let len = self.kv_cache.len();
+        match &mut self.kv_tokens {
+            Some(tokens) if tokens.len() == len && pos == len && len < self.config.max_seq_len => {
+                tokens.push(token);
+            }
+            // Out of order, after an unrecorded entry, or evicting the oldest.
+            known => *known = None,
+        }
+    }
+
+    /// Keep the cached context that `prompt` starts with and drop the rest,
+    /// returning how many prompt tokens are already processed. Continue with
+    /// [`Self::forward_prefill_chunk`] on `prompt[reused..]`.
+    ///
+    /// The comparison uses the tokens that were actually processed, so an
+    /// edited history or a different chat template keeps only the part before
+    /// the first difference. At least one prompt token is always left, because
+    /// its logits are needed.
+    ///
+    /// Returns 0 and resets the cache when nothing can be reused: no common
+    /// prefix, a full context (older entries may have been evicted), 2-bit KV
+    /// quantization, or weights or a backend changed since the last reset.
+    pub fn retain_kv_prefix(&mut self, prompt: &[u32]) -> usize {
+        let usable =
+            self.quantized_kv_cache.is_none() && self.kv_cache.len() < self.config.max_seq_len;
+        let reused = match &self.kv_tokens {
+            Some(tokens) if usable => tokens
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(prompt.len().saturating_sub(1)),
+            _ => 0,
+        };
+        if reused == 0 {
+            self.reset();
+        } else {
+            self.truncate_kv_cache(reused);
+        }
+        reused
     }
 
     /// Run a dummy forward pass to warm caches and initialize thread pools.
@@ -2176,6 +2250,9 @@ impl Model {
         if adapter.layers.is_empty() {
             return Err(LoraError::EmptyAdapter);
         }
+
+        // Cached K/V came from the old weights.
+        self.kv_tokens = None;
 
         let scale = adapter.alpha / adapter.rank as f32;
         let rank = adapter.rank;
@@ -2260,7 +2337,7 @@ impl Model {
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
             let token_embed = self.embed_token(token_id);
             let token_embed = token_embed.as_slice();
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
 
             let t_gpu = self.decode_tick();
             let gpu_logits = self.backend.forward_single_token_gpu(
@@ -2395,7 +2472,7 @@ impl Model {
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
             let token_embed = self.embed_token(token_id);
             let token_embed = token_embed.as_slice();
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
 
             let maybe_logits = self
                 .backend
@@ -2609,6 +2686,7 @@ impl Model {
     /// recomputing the flags.
     #[allow(clippy::needless_range_loop)]
     fn forward_layers(&mut self, token_id: u32, pos: usize) -> (bool, bool, bool, bool, bool) {
+        self.record_kv_token(token_id, pos);
         let config = &self.config;
         let dim = config.hidden_dim;
         let head_dim = config.head_dim;
@@ -2839,7 +2917,7 @@ impl Model {
             );
 
             // Grouped-query attention
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -3445,7 +3523,9 @@ impl Model {
                     head_dim,
                     config.rms_norm_eps,
                 );
-                let q_roped = self.backend.batched_rope(
+                let q_roped = batched_rope_with_table(
+                    self.backend.as_ref(),
+                    &self.rope_table,
                     &q_proj,
                     num_heads,
                     head_dim,
@@ -3453,7 +3533,9 @@ impl Model {
                     start_pos,
                     config.rope_theta,
                 );
-                let k_roped = self.backend.batched_rope(
+                let k_roped = batched_rope_with_table(
+                    self.backend.as_ref(),
+                    &self.rope_table,
                     &k_proj,
                     num_kv_heads,
                     head_dim,
@@ -3719,6 +3801,7 @@ impl Model {
                     v_slice,
                 );
             }
+            self.record_kv_token(tokens[t], start_pos + t);
             self.kv_cache.advance();
             if let Some(ref mut qkv) = self.quantized_kv_cache {
                 qkv.advance();
@@ -3955,7 +4038,9 @@ impl Model {
                     head_dim,
                     config.rms_norm_eps,
                 );
-                let q_roped = self.backend.batched_rope(
+                let q_roped = batched_rope_with_table(
+                    self.backend.as_ref(),
+                    &self.rope_table,
                     &q_proj,
                     num_heads,
                     head_dim,
@@ -3963,7 +4048,9 @@ impl Model {
                     0,
                     config.rope_theta,
                 );
-                let k_roped = self.backend.batched_rope(
+                let k_roped = batched_rope_with_table(
+                    self.backend.as_ref(),
+                    &self.rope_table,
                     &k_proj,
                     num_kv_heads,
                     head_dim,
@@ -4196,6 +4283,7 @@ impl Model {
                     v_slice,
                 );
             }
+            self.record_kv_token(tokens[t], t);
             self.kv_cache.advance();
             if let Some(ref mut qkv) = self.quantized_kv_cache {
                 qkv.advance();
@@ -4274,6 +4362,7 @@ impl Model {
     /// The model becomes usable for [`forward_partial`](Self::forward_partial)
     /// as soon as at least one layer is loaded.
     pub fn load_layer_weights(&mut self, layer_idx: usize, weights: LayerWeights) {
+        self.kv_tokens = None;
         assert!(
             layer_idx < self.config.num_layers,
             "layer_idx {layer_idx} out of range (model has {} layers)",
@@ -4566,7 +4655,7 @@ impl Model {
                 &self.forward_buffers.v_data,
             );
 
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -5182,7 +5271,7 @@ impl Model {
                 &self.forward_buffers.v_data,
             );
 
-            let seq_len = self.kv_cache.len() + 1;
+            let seq_len = self.kv_cache.len_with_current();
             if self.backend.has_gpu_kv_cache() {
                 let attn_tmp = self.backend.grouped_query_attention_from_gpu_cache(
                     &self.forward_buffers.q_data,
@@ -5536,6 +5625,9 @@ impl Model {
         self.kv_cache.truncate_to(target_len);
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.truncate_to(target_len);
+        }
+        if let Some(tokens) = &mut self.kv_tokens {
+            tokens.truncate(self.kv_cache.len());
         }
     }
 }
@@ -7987,83 +8079,10 @@ pub fn moe_forward_into(
 // tensors and are fetched from storage before the matvec.
 
 /// SiLU(gate) * up on raw slices, returning a new Vec (CPU implementation).
-///
-/// On aarch64 this uses NEON intrinsics with a fast polynomial sigmoid
-/// approximation (Padé-based tanh), avoiding per-element `exp()` calls.
-/// On other targets it uses an index loop that auto-vectorizes better
-/// than the iterator/collect chain.
+/// See [`silu_mul_into`].
 pub fn silu_mul_cpu(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        silu_mul_neon(gate, up)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        silu_mul_scalar(gate, up)
-    }
-}
-
-/// Scalar SiLU*up using an index loop (auto-vectorizes better than iterator chain).
-#[cfg(not(target_arch = "aarch64"))]
-fn silu_mul_scalar(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    let n = gate.len();
-    let mut result = vec![0.0f32; n];
-    for i in 0..n {
-        let g = gate[i];
-        result[i] = (g / (1.0 + (-g).exp())) * up[i];
-    }
-    result
-}
-
-/// NEON-accelerated SiLU*up using a fast polynomial sigmoid approximation.
-///
-/// Uses: sigmoid(x) ≈ 0.5 + 0.5 * tanh(x * 0.5)
-/// with tanh(t) ≈ t * (27 + t²) / (27 + 9*t²)  (Padé approximant, ~1e-4 accuracy).
-/// This avoids all exp() calls and is fully vectorizable.
-#[cfg(target_arch = "aarch64")]
-fn silu_mul_neon(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    use std::arch::aarch64::*;
-    let n = gate.len();
-    let mut result = vec![0.0f32; n];
-    let len4 = n & !3;
-
-    unsafe {
-        let half = vdupq_n_f32(0.5);
-        let twenty_seven = vdupq_n_f32(27.0);
-        let nine = vdupq_n_f32(9.0);
-
-        for i in (0..len4).step_by(4) {
-            let g = vld1q_f32(gate.as_ptr().add(i));
-            let u = vld1q_f32(up.as_ptr().add(i));
-
-            // t = g * 0.5
-            let t = vmulq_f32(g, half);
-            // t2 = t * t
-            let t2 = vmulq_f32(t, t);
-            // numerator = t * (27 + t2)
-            let num = vmulq_f32(t, vaddq_f32(twenty_seven, t2));
-            // denominator = 27 + 9*t2
-            let den = vaddq_f32(twenty_seven, vmulq_f32(nine, t2));
-            // tanh_approx = num / den
-            // Use vdivq_f32 (available on aarch64)
-            let tanh_approx = vdivq_f32(num, den);
-            // sigmoid = 0.5 + 0.5 * tanh_approx
-            let sigmoid = vaddq_f32(half, vmulq_f32(half, tanh_approx));
-            // silu = g * sigmoid
-            let silu = vmulq_f32(g, sigmoid);
-            // result = silu * up
-            let out = vmulq_f32(silu, u);
-
-            vst1q_f32(result.as_mut_ptr().add(i), out);
-        }
-    }
-
-    // Scalar tail
-    for i in len4..n {
-        let g = gate[i];
-        result[i] = (g / (1.0 + (-g).exp())) * up[i];
-    }
-
+    let mut result = vec![0.0f32; gate.len()];
+    silu_mul_into(gate, up, &mut result);
     result
 }
 
@@ -8095,6 +8114,9 @@ const ROPE_TABLE_MAX_SEQ_LEN: usize = 8192;
 pub struct RopeTable {
     cos: Vec<f32>,
     sin: Vec<f32>,
+    /// Radians per position for each pair, including any scaling factors.
+    inv_freqs: Vec<f32>,
+    scaled: bool,
     head_dim: usize,
     max_seq_len: usize,
 }
@@ -8105,14 +8127,37 @@ impl RopeTable {
     /// `max_seq_len` is capped at `ROPE_TABLE_MAX_SEQ_LEN` (private) to limit
     /// memory usage. Positions beyond the cap must use [`apply_rope`] instead.
     pub fn new(head_dim: usize, max_seq_len: usize, rope_theta: f32) -> Self {
+        Self::with_factors(head_dim, max_seq_len, rope_theta, None)
+    }
+
+    /// Like [`RopeTable::new`], with each frequency divided by its entry in
+    /// `factors` ([`ModelWeights::rope_factors`]). Factors that do not cover
+    /// exactly `head_dim / 2` pairs are ignored with a warning; the GGUF loader
+    /// rejects such files.
+    pub fn with_factors(
+        head_dim: usize,
+        max_seq_len: usize,
+        rope_theta: f32,
+        factors: Option<&[f32]>,
+    ) -> Self {
+        let factors = factors.filter(|f| {
+            let valid = f.len() == head_dim / 2;
+            if !valid {
+                log::warn!("ignoring {} RoPE factors for head_dim {head_dim}", f.len());
+            }
+            valid
+        });
+        let mut inv_freqs = rope_inv_freqs(head_dim, rope_theta);
+        for (freq, factor) in inv_freqs.iter_mut().zip(factors.unwrap_or_default()) {
+            *freq /= factor;
+        }
         let capped = max_seq_len.min(ROPE_TABLE_MAX_SEQ_LEN);
         let half = head_dim / 2;
         let mut cos = vec![0.0f32; capped * half];
         let mut sin = vec![0.0f32; capped * half];
 
         for pos in 0..capped {
-            for d in 0..half {
-                let freq = 1.0 / rope_theta.powf(2.0 * d as f32 / head_dim as f32);
+            for (d, freq) in inv_freqs.iter().enumerate() {
                 let angle = pos as f32 * freq;
                 let (s, c) = angle.sin_cos();
                 cos[pos * half + d] = c;
@@ -8123,6 +8168,8 @@ impl RopeTable {
         Self {
             cos,
             sin,
+            inv_freqs,
+            scaled: factors.is_some(),
             head_dim,
             max_seq_len: capped,
         }
@@ -8179,8 +8226,12 @@ pub fn apply_rope_with_table(
     table: &RopeTable,
 ) {
     // Fall back to inline computation for out-of-range positions.
-    if pos >= table.max_seq_len() || head_dim != table.head_dim() {
+    if head_dim != table.head_dim() {
         apply_rope(data, num_heads, head_dim, pos, theta);
+        return;
+    }
+    if pos >= table.max_seq_len() {
+        apply_rope_freqs(data, num_heads, head_dim, pos, &table.inv_freqs);
         return;
     }
 
@@ -8223,6 +8274,57 @@ fn rope_inv_freqs(head_dim: usize, theta: f32) -> Vec<f32> {
     (0..head_dim / 2)
         .map(|i| 1.0 / theta.powf(2.0 * i as f32 / head_dim as f32))
         .collect()
+}
+
+/// Batched RoPE for a prefill. Scaled frequencies are always applied on the CPU:
+/// [`ComputeBackend::batched_rope`] only knows `theta`.
+#[allow(clippy::too_many_arguments)]
+fn batched_rope_with_table(
+    backend: &dyn ComputeBackend,
+    table: &RopeTable,
+    inp: &[f32],
+    num_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    start_pos: usize,
+    theta: f32,
+) -> Vec<f32> {
+    if table.scaled {
+        batched_rope_freqs(
+            inp,
+            num_heads,
+            head_dim,
+            seq_len,
+            start_pos,
+            &table.inv_freqs,
+        )
+    } else {
+        backend.batched_rope(inp, num_heads, head_dim, seq_len, start_pos, theta)
+    }
+}
+
+/// Token-parallel [`apply_rope_freqs`] over `[seq_len, num_heads * head_dim]`.
+fn batched_rope_freqs(
+    inp: &[f32],
+    num_heads: usize,
+    head_dim: usize,
+    seq_len: usize,
+    start_pos: usize,
+    freqs: &[f32],
+) -> Vec<f32> {
+    let stride = num_heads * head_dim;
+    let mut output = inp[..seq_len * stride].to_vec();
+    let rope = |(t, row): (usize, &mut [f32])| {
+        apply_rope_freqs(row, num_heads, head_dim, start_pos + t, freqs)
+    };
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
+    if seq_len * stride >= PARALLEL_ROW_OP_MIN {
+        use rayon::prelude::*;
+        output.par_chunks_mut(stride).enumerate().for_each(rope);
+        return output;
+    }
+    output.chunks_mut(stride).enumerate().for_each(rope);
+    output
 }
 
 /// [`apply_rope`] with the frequencies precomputed (bit-identical).
@@ -11014,51 +11116,24 @@ pub fn matvec_q4k_q8_into(
 }
 
 /// SiLU(gate) * up writing into a pre-allocated output slice.
+///
+/// aarch64 uses a branch-free exponential that vectorizes and stays within a
+/// few ulp of libm for every input; other targets call libm.
 #[inline]
 pub fn silu_mul_into(gate: &[f32], up: &[f32], output: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        silu_mul_neon_into(gate, up, output);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let n = gate.len();
-        for i in 0..n {
-            let g = gate[i];
-            output[i] = (g / (1.0 + (-g).exp())) * up[i];
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn silu_mul_neon_into(gate: &[f32], up: &[f32], output: &mut [f32]) {
-    use std::arch::aarch64::*;
     let n = gate.len();
-    let len4 = n & !3;
-
-    unsafe {
-        let half = vdupq_n_f32(0.5);
-        let twenty_seven = vdupq_n_f32(27.0);
-        let nine = vdupq_n_f32(9.0);
-
-        for i in (0..len4).step_by(4) {
-            let g = vld1q_f32(gate.as_ptr().add(i));
-            let u = vld1q_f32(up.as_ptr().add(i));
-            let t = vmulq_f32(g, half);
-            let t2 = vmulq_f32(t, t);
-            let num = vmulq_f32(t, vaddq_f32(twenty_seven, t2));
-            let den = vaddq_f32(twenty_seven, vmulq_f32(nine, t2));
-            let tanh_approx = vdivq_f32(num, den);
-            let sigmoid = vaddq_f32(half, vmulq_f32(half, tanh_approx));
-            let silu = vmulq_f32(g, sigmoid);
-            let out = vmulq_f32(silu, u);
-            vst1q_f32(output.as_mut_ptr().add(i), out);
-        }
-    }
-
-    for i in len4..n {
+    let (up, output) = (&up[..n], &mut output[..n]);
+    for i in 0..n {
         let g = gate[i];
-        output[i] = (g / (1.0 + (-g).exp())) * up[i];
+        #[cfg(target_arch = "aarch64")]
+        let silu = {
+            // sigmoid(g) = 1 / (1 + e^-|g|), times e^-|g| when g is negative.
+            let e = crate::attention::exp_nonpos(-g.abs());
+            g * (if g < 0.0 { e } else { 1.0 }) / (1.0 + e)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let silu = g / (1.0 + (-g).exp());
+        output[i] = silu * up[i];
     }
 }
 
@@ -11634,6 +11709,7 @@ mod tests {
             layers: vec![layer],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
+            rope_factors: None,
         };
 
         Model::new(config, weights)
@@ -11744,6 +11820,7 @@ mod tests {
                 layers: vec![layer],
                 output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
                 output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
+                rope_factors: None,
             };
             Model::new(config.clone(), weights)
         };
@@ -11844,6 +11921,7 @@ mod tests {
             layers: vec![layer],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(out_w, &[16]).unwrap(),
+            rope_factors: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -11922,6 +12000,7 @@ mod tests {
             layers: vec![layer],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_w(4 * dim), &[4 * dim]).unwrap(),
+            rope_factors: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -11980,6 +12059,7 @@ mod tests {
             layers: vec![make_layer(), make_layer()],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
+            rope_factors: None,
         };
 
         let mut model_2layer = Model::new(config, weights);
@@ -12107,6 +12187,42 @@ mod tests {
                 (a - b).abs() < 1e-6,
                 "fallback mismatch at elem {i}: {a} vs {b}"
             );
+        }
+    }
+
+    #[test]
+    fn silu_matches_f64_far_from_zero() {
+        // Length 3 more than a multiple of 8 also covers a vector tail.
+        let gate: Vec<f32> = (0..16_003).map(|i| (i as f32 - 8000.0) * 0.0125).collect();
+        let up = vec![1.0f32; gate.len()];
+        for (&g, silu) in gate.iter().zip(silu_mul_cpu(&gate, &up)) {
+            let exact = f64::from(g) / (1.0 + (-f64::from(g)).exp());
+            let error = (f64::from(silu) - exact).abs();
+            assert!(
+                error <= 1e-6 * exact.abs() + 1e-30,
+                "{g}: {silu} vs {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn rope_factors_divide_frequencies_in_and_beyond_the_table() {
+        let factors = [1.0f32, 2.0, 8.0, 32.0];
+        let table = RopeTable::with_factors(8, 16, 10000.0, Some(&factors));
+        for pos in [3usize, 40] {
+            let mut data = vec![1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            let batched =
+                batched_rope_with_table(&CpuBackend, &table, &data, 1, 8, 1, pos, 10000.0);
+            apply_rope_with_table(&mut data, 1, 8, pos, 10000.0, &table);
+            assert_eq!(data, batched);
+            for (i, factor) in factors.iter().enumerate() {
+                let angle = pos as f32 / 10000f32.powf(i as f32 / 4.0) / factor;
+                assert!((data[i] - angle.cos()).abs() < 1e-5, "pos {pos} pair {i}");
+                assert!(
+                    (data[i + 4] - angle.sin()).abs() < 1e-5,
+                    "pos {pos} pair {i}"
+                );
+            }
         }
     }
 
@@ -12437,6 +12553,7 @@ mod tests {
             layers,
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
+            rope_factors: None,
         };
 
         Model::new(config, weights)
@@ -12466,6 +12583,36 @@ mod tests {
                 assert!((a - b).abs() < 1e-4, "chunk {chunk} decode: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn test_decode_past_full_context_attends_to_the_latest_window() {
+        // With one layer a token's K/V depend only on the token, and RoPE
+        // attention only on relative positions. Decoding past a full context
+        // must therefore match a fresh prefill of just the latest window.
+        let mut model = tiny_multi_layer_model(1);
+        let window = model.config().max_seq_len;
+        let vocab = model.config().vocab_size as u32;
+        let tokens: Vec<u32> = (0..window as u32 * 2 + 5)
+            .map(|i| (i * i + 3) % vocab)
+            .collect();
+        model.forward_prefill(&tokens[..window]);
+        for pos in window..tokens.len() {
+            let actual = model.forward(tokens[pos], pos);
+            let mut fresh = tiny_multi_layer_model(1);
+            let expected = fresh.forward_prefill(&tokens[pos + 1 - window..=pos]);
+            for (a, b) in actual.data().iter().zip(expected.data()) {
+                assert!((a - b).abs() < 1e-4, "position {pos}: {a} vs {b}");
+            }
+        }
+
+        // The fused greedy path shares the window.
+        let pos = tokens.len();
+        let mut fresh = tiny_multi_layer_model(1);
+        let mut latest = tokens[pos + 1 - window..].to_vec();
+        latest.push(2);
+        let expected = crate::sampling::sample_greedy(fresh.forward_prefill(&latest).data());
+        assert_eq!(model.forward_greedy(2, pos).0, expected);
     }
 
     #[test]
@@ -12629,6 +12776,7 @@ mod tests {
             layers: (0..4).map(|_| make_placeholder_layer()).collect(),
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(vec![0.1; 8 * dim], &[8 * dim]).unwrap(),
+            rope_factors: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -13647,6 +13795,7 @@ mod tests {
                 layers: Vec::new(),
                 output_norm: Tensor::from_vec(vec![1.0; 64], &[64]).unwrap(),
                 output_weight: empty,
+                rope_factors: None,
             },
         );
         let (bytes, _) = q8_0_matrix(4, 64, 3);

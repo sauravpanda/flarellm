@@ -67,6 +67,7 @@ where
         layers,
         output_norm,
         output_weight,
+        rope_factors: rope_factors(&tensors, &config)?,
     })
 }
 
@@ -156,10 +157,10 @@ pub fn load_model_weights_with_raw<R: Read + Seek>(
 /// `supports_dequant_matmul`, so the f32 buffers are dead weight for every
 /// consumer except non-SIMD CPU fallback on unsupported quant formats.
 ///
-/// If any layer's matmul weight isn't in a raw-dispatchable format the
-/// returned `raw_layers` is `None`, and the matmul f32 Tensors for those
-/// layers will be empty — the caller is responsible for re-loading from
-/// the source in that case.
+/// Quantized formats without a CPU kernel (Q5_0, Q5_K, ...) are converted to
+/// Q8_0. If a layer matrix cannot be packed at all (F32, F16, BF16), every
+/// matrix is loaded as f32 and `raw_layers` is `None`, so the returned weights
+/// are always complete.
 pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     gguf: &GgufFile,
     reader: &mut R,
@@ -167,6 +168,9 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
     let (tensors, raw_map) = if skip_f32_for_matmul {
         let skip = matmul_skip_set(gguf)?;
+        if skip.is_empty() {
+            return Ok((load_model_weights(gguf, reader)?, None));
+        }
         gguf.load_all_tensors_with_raw_skipping_f32(reader, &skip)?
     } else {
         gguf.load_all_tensors_with_raw(reader)?
@@ -181,9 +185,9 @@ pub struct ZeroCopyWeights {
     /// embedding when it has no packed CPU kernel). Packed tensors are empty placeholders
     /// with their real shapes.
     pub weights: ModelWeights,
-    /// Per-layer projections, borrowed from the source. `None` if any layer
-    /// has a projection in a format without a packed kernel; its f32 tensor
-    /// is then loaded instead.
+    /// Per-layer projections, borrowed from the source; quantized formats
+    /// without a packed kernel are converted to owned Q8_0. `None` if any
+    /// projection cannot be packed (F32, F16, BF16); all are then f32 tensors.
     pub raw_layers: Option<Vec<RawLayerWeights>>,
     /// Packed token embedding, if the file stores it as Q8_0, Q4_0, Q4_1,
     /// Q4_K or Q6_K.
@@ -217,6 +221,7 @@ pub fn load_model_weights_zero_copy(
     let mut tensors = HashMap::with_capacity(gguf.tensors.len());
     let mut raw_map = HashMap::new();
     for info in &gguf.tensors {
+        info.check_supported()?;
         let range = gguf
             .tensor_data_offset
             .checked_add(info.offset)
@@ -235,10 +240,20 @@ pub fn load_model_weights_zero_copy(
                 | WeightFormat::Q4_1
                 | WeightFormat::Q4K
                 | WeightFormat::Q6K,
-            ) if info.name == TOKEN_EMBEDDING || info.name == OUTPUT => format,
-            Some(_) if matmul.contains(&info.name) => format,
+            ) if [TOKEN_EMBEDDING, OUTPUT].contains(&info.name.as_str())
+                || matmul.contains(&info.name) =>
+            {
+                format
+            }
             _ => None,
         };
+        if matmul.contains(&info.name) && packed.is_none() {
+            // Quantized, but without a CPU kernel: an owned Q8_0 conversion.
+            let bytes = (*source).as_ref()[start..end].to_vec();
+            raw_map.insert(info.name.clone(), crate::gguf::pack_for_cpu(info, bytes)?);
+            tensors.insert(info.name.clone(), crate::gguf::placeholder(&shape));
+            continue;
+        }
         if let Some(format) = packed {
             let rows = info.dimensions.last().copied().unwrap_or(1) as usize;
             let cols = info.dimensions.iter().rev().skip(1).product::<u64>().max(1) as usize;
@@ -255,7 +270,7 @@ pub fn load_model_weights_zero_copy(
                     blocks_per_row: cols.div_ceil(format.weights_per_block()),
                 },
             );
-            tensors.insert(info.name.clone(), placeholder(&shape));
+            tensors.insert(info.name.clone(), crate::gguf::placeholder(&shape));
         } else {
             let bytes = &(*source).as_ref()[start..end];
             let data = crate::gguf::dequantize_tensor(bytes, info.dtype, info.numel() as usize)?;
@@ -284,29 +299,36 @@ pub fn load_model_weights_zero_copy(
     })
 }
 
-/// Zero-length tensor standing in for a packed weight, keeping its shape.
-fn placeholder(shape: &[usize]) -> Tensor {
-    Tensor::from_vec(Vec::new(), shape)
-        .unwrap_or_else(|_| Tensor::from_vec(Vec::new(), &[0]).expect("0-element tensor"))
-}
+const MATMUL_TENSORS: [&str; 7] = [
+    "attn_q",
+    "attn_k",
+    "attn_v",
+    "attn_output",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
+];
 
 /// Name set of the 7 per-layer matmul tensors (wq/wk/wv/wo/w_gate/w_up/w_down)
 /// for every layer in the model.  Passed to
 /// [`GgufFile::load_all_tensors_with_raw_skipping_f32`] to skip the f32 dequant
 /// pass for those weights when a raw-dispatchable backend will serve them.
+///
+/// Empty when any of them is missing or cannot be packed for the CPU kernels
+/// (F32, F16, BF16): decoding uses packed weights for every layer or for none,
+/// so then all of them need their f32 data.
 pub fn matmul_skip_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
     let mut skip: HashSet<String> = HashSet::new();
     for i in 0..gguf.to_model_config()?.num_layers {
-        for suffix in [
-            "attn_q",
-            "attn_k",
-            "attn_v",
-            "attn_output",
-            "ffn_gate",
-            "ffn_up",
-            "ffn_down",
-        ] {
-            skip.insert(format!("blk.{i}.{suffix}.weight"));
+        for suffix in MATMUL_TENSORS {
+            let name = format!("blk.{i}.{suffix}.weight");
+            if !gguf
+                .find_tensor(&name)
+                .is_some_and(crate::gguf::can_pack_for_cpu)
+            {
+                return Ok(HashSet::new());
+            }
+            skip.insert(name);
         }
     }
     Ok(skip)
@@ -365,8 +387,32 @@ fn assemble_weights(
         layers,
         output_norm,
         output_weight,
+        rope_factors: rope_factors(&tensors, &config)?,
     };
     Ok((weights, raw_layers))
+}
+
+/// Llama 3.1/3.2 context scaling: llama.cpp's converter stores the divisor of
+/// every rotary frequency in `rope_freqs.weight`, with no metadata key.
+fn rope_factors(
+    tensors: &HashMap<String, Tensor>,
+    config: &ModelConfig,
+) -> Result<Option<Vec<f32>>, GgufError> {
+    if config.architecture != Architecture::Llama {
+        return Ok(None);
+    }
+    let Some(tensor) = tensors.get("rope_freqs.weight") else {
+        return Ok(None);
+    };
+    let factors = tensor.data();
+    if factors.len() != config.head_dim / 2 || !factors.iter().all(|f| f.is_finite() && *f > 0.0) {
+        return Err(GgufError::InvalidFormat(format!(
+            "rope_freqs.weight must hold {} positive factors, found {}",
+            config.head_dim / 2,
+            factors.len()
+        )));
+    }
+    Ok(Some(factors.to_vec()))
 }
 
 /// Take ownership of the 7 per-layer raw weight tensors from the raw-weight
@@ -868,6 +914,7 @@ pub fn load_model_weights_from_safetensors<R: Read + Seek>(
             layers,
             output_norm,
             output_weight,
+            rope_factors: None,
         },
         config,
     ))
@@ -886,6 +933,37 @@ pub fn load_raw_layer_weights<R: Read + Seek>(
         crate::rope_layout::normalize_raw_layer(gguf, layer, weights)?;
     }
     Ok(raw)
+}
+
+/// Like [`load_raw_layer_weights`], but in formats the CPU kernels run:
+/// quantized formats without a kernel are converted to Q8_0. Use it when the
+/// model was loaded without f32 copies of its layer matrices.
+///
+/// Returns `None` when a matrix is missing or cannot be packed (see
+/// [`matmul_skip_set`]).
+pub fn load_packed_layer_weights<R: Read + Seek>(
+    gguf: &GgufFile,
+    reader: &mut R,
+    layer: usize,
+) -> Result<Option<RawLayerWeights>, GgufError> {
+    let mut packed = HashMap::new();
+    for suffix in MATMUL_TENSORS {
+        let name = format!("blk.{layer}.{suffix}.weight");
+        let Some(info) = gguf
+            .find_tensor(&name)
+            .filter(|t| crate::gguf::can_pack_for_cpu(t))
+        else {
+            return Ok(None);
+        };
+        if let (_, Some(raw)) = gguf.read_tensor_data_with_raw_opt(reader, info, true, true)? {
+            packed.insert(name, raw);
+        }
+    }
+    let mut weights = assemble_raw_layer(&mut packed, layer);
+    if let Some(weights) = &mut weights {
+        crate::rope_layout::normalize_raw_layer(gguf, layer, weights)?;
+    }
+    Ok(weights)
 }
 
 #[cfg(test)]

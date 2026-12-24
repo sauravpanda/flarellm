@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::error::ModelError;
 use crate::json_constraint::{ConstraintError, JsonConstraint};
 use crate::model::Model;
 use crate::sampling::{self, SamplingParams};
@@ -193,6 +194,70 @@ impl<'a> Generator<'a> {
         let logits = output.data().to_vec();
         self.pending_logits = Some(logits.clone());
         logits
+    }
+
+    /// Like [`Self::prefill`], but processes the prompt `chunk_size` tokens at
+    /// a time and calls `keep_going` before each chunk, so a long prompt can be
+    /// abandoned. Returns `Ok(false)` when `keep_going` stopped it; reset the
+    /// model before reusing it in that case.
+    ///
+    /// The prompt's logits stay pending, so `generate(&[], ...)` or `step`
+    /// continues from here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ContextLengthExceeded`] when the prompt does not
+    /// fit in the context after the tokens already cached.
+    pub fn prefill_chunked(
+        &mut self,
+        prompt_tokens: &[u32],
+        chunk_size: usize,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> Result<bool, ModelError> {
+        let mut logits = None;
+        for chunk in prompt_tokens.chunks(chunk_size.max(1)) {
+            if !keep_going() {
+                return Ok(false);
+            }
+            logits = Some(self.model.forward_prefill_chunk(chunk)?);
+            self.tokens.extend_from_slice(chunk);
+            self.position += chunk.len();
+        }
+        if let Some(logits) = logits {
+            self.pending_logits = Some(logits.data().to_vec());
+            if self.is_speculative() {
+                self.record_prompt_ngrams();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Like [`Self::prefill_chunked`] for a whole conversation: keeps the part
+    /// of `prompt_tokens` the model has already processed (see
+    /// [`Model::retain_kv_prefix`]) and prefills only the rest. Do not reset
+    /// the model between turns, and pass the complete prompt every time.
+    ///
+    /// Returns the number of reused tokens, or `Ok(None)` when `keep_going`
+    /// stopped it. The model needs no reset after stopping: what was processed
+    /// can be reused by the next call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::ContextLengthExceeded`] when the prompt does not
+    /// fit in the context.
+    pub fn prefill_reusing(
+        &mut self,
+        prompt_tokens: &[u32],
+        chunk_size: usize,
+        keep_going: impl FnMut() -> bool,
+    ) -> Result<Option<usize>, ModelError> {
+        let reused = self.model.retain_kv_prefix(prompt_tokens);
+        self.tokens = prompt_tokens[..reused].to_vec();
+        self.position = reused;
+        self.pending_logits = None;
+        self.ngram_cache = NgramCache::new();
+        let finished = self.prefill_chunked(&prompt_tokens[reused..], chunk_size, keep_going)?;
+        Ok(finished.then_some(reused))
     }
 
     /// Record n-grams from the entire current token sequence (used after prefill).
@@ -734,9 +799,179 @@ mod tests {
             layers: vec![layer],
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
+            rope_factors: None,
         };
 
         Model::new(config, weights)
+    }
+
+    #[test]
+    fn test_prefill_chunked_matches_prefill_and_can_stop() {
+        let prompt = [1, 2, 3, 4, 5, 6, 7];
+        let params = SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        };
+        let mut whole_model = tiny_model();
+        let mut whole = Generator::new(&mut whole_model, params.clone());
+        let expected = whole.generate(&prompt, 6, None, || 0.0, |_, _| true);
+
+        let mut chunked_model = tiny_model();
+        let mut chunked = Generator::new(&mut chunked_model, params.clone());
+        assert!(chunked.prefill_chunked(&prompt, 3, || true).unwrap());
+        assert_eq!(chunked.position(), prompt.len());
+        let actual = chunked.generate(&[], 6, None, || 0.0, |_, _| true);
+        assert_eq!(actual, expected);
+
+        let mut stopped_model = tiny_model();
+        let mut stopped = Generator::new(&mut stopped_model, params);
+        let mut calls = 0;
+        let finished = stopped
+            .prefill_chunked(&prompt, 3, || {
+                calls += 1;
+                calls < 2
+            })
+            .unwrap();
+        assert!(!finished);
+        assert_eq!(stopped.position(), 3);
+    }
+
+    fn greedy() -> SamplingParams {
+        SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// Prefill `prompt` on `model`, reusing its cache, and check the logits and
+    /// a greedy continuation against a fresh model. Returns the reuse count.
+    fn check_turn(model: &mut Model, prompt: &[u32]) -> (usize, Vec<u32>) {
+        let mut fresh_model = tiny_model_multi_layer();
+        let mut fresh = Generator::new(&mut fresh_model, greedy());
+        let expected = fresh.prefill(prompt);
+        let expected_tokens = fresh.generate(&[], 3, None, || 0.0, |_, _| true);
+
+        let mut gen = Generator::new(model, greedy());
+        let reused = gen.prefill_reusing(prompt, 2, || true).unwrap().unwrap();
+        assert_eq!(gen.tokens(), prompt);
+        assert_eq!(gen.position(), prompt.len());
+        let logits = gen.pending_logits.clone().unwrap();
+        for (a, b) in logits.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+        let tokens = gen.generate(&[], 3, None, || 0.0, |_, _| true);
+        assert_eq!(tokens, expected_tokens);
+        (reused, tokens)
+    }
+
+    #[test]
+    fn test_prefill_reusing_appended_edited_and_reset_turns() {
+        let mut model = tiny_model_multi_layer();
+        let mut prompt = vec![1, 2, 3, 4];
+        let (reused, reply) = check_turn(&mut model, &prompt);
+        assert_eq!(reused, 0);
+
+        // Append the reply and a new message. The last reply token was sampled
+        // but never processed, so it is not cached.
+        prompt.extend(&reply);
+        prompt.push(5);
+        let (reused, _) = check_turn(&mut model, &prompt);
+        assert_eq!(reused, 4 + reply.len() - 1);
+
+        // The same prompt again still needs one token for its logits.
+        assert_eq!(check_turn(&mut model, &prompt).0, prompt.len() - 1);
+
+        // An edit keeps only what comes before it, also for a shorter prompt.
+        let edited = [1, 2, 6, 4, 5];
+        assert_eq!(check_turn(&mut model, &edited).0, 2);
+        assert_eq!(check_turn(&mut model, &[7, 2, 3]).0, 0);
+
+        model.reset();
+        assert_eq!(check_turn(&mut model, &[7, 2, 3]).0, 0);
+    }
+
+    #[test]
+    fn test_prefill_reusing_after_cancel_and_overflow() {
+        let mut model = tiny_model_multi_layer();
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let mut calls = 0;
+        let stopped = Generator::new(&mut model, greedy())
+            .prefill_reusing(&prompt, 2, || {
+                calls += 1;
+                calls < 3
+            })
+            .unwrap();
+        assert_eq!(stopped, None);
+        // The chunks finished before the cancellation are reused.
+        assert_eq!(check_turn(&mut model, &prompt).0, 4);
+
+        // Once the ring is full, old entries may be gone: start over.
+        let max = model.config().max_seq_len;
+        Generator::new(&mut model, greedy()).generate(&[], max + 2, None, || 0.0, |_, _| true);
+        assert_eq!(check_turn(&mut model, &prompt).0, 0);
+
+        let too_long = vec![1; max + 1];
+        assert!(Generator::new(&mut model, greedy())
+            .prefill_reusing(&too_long, 2, || true)
+            .is_err());
+    }
+
+    #[test]
+    fn test_prefill_reusing_ignores_untrusted_cache_content() {
+        let prompt = [1, 2, 3, 4, 5];
+        type Change = fn(&mut Model);
+        let changes: [(&str, Change, usize); 6] = [
+            (
+                "backend",
+                |m| drop(m.set_backend(Box::new(crate::model::CpuBackend))),
+                0,
+            ),
+            ("raw weights", |m| m.clear_raw_weights(), 0),
+            ("direct cache access", |m| m.kv_cache_mut().advance(), 0),
+            ("wrong position", |m| drop(m.forward(1, 9)), 0),
+            // Unrecorded entries are dropped; the ones before them stay.
+            (
+                "skipped layers",
+                |m| drop(m.forward_skip_layers(5, 4, &[0])),
+                4,
+            ),
+            (
+                "full pass after skipped layers",
+                |m| {
+                    m.forward_skip_layers(5, 4, &[0]);
+                    m.forward(6, 5);
+                },
+                0,
+            ),
+        ];
+        for (name, change, expected) in changes {
+            let mut model = tiny_model_multi_layer();
+            model.forward_prefill(&prompt[..4]);
+            change(&mut model);
+            assert_eq!(check_turn(&mut model, &prompt).0, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_prefill_reusing_after_speculative_decoding() {
+        for self_speculative in [false, true] {
+            let mut model = tiny_model_multi_layer();
+            let params = SamplingParams {
+                speculative: !self_speculative,
+                self_speculative,
+                ..greedy()
+            };
+            let mut prompt = vec![1, 2, 1, 2];
+            let mut gen = Generator::new(&mut model, params);
+            gen.prefill_reusing(&prompt, 8, || true).unwrap();
+            let reply = gen.generate(&[], 5, None, || 0.0, |_, _| true);
+            prompt.extend(&reply);
+            prompt.push(3);
+            let (reused, _) = check_turn(&mut model, &prompt);
+            assert_eq!(reused, 4 + reply.len() - 1);
+        }
     }
 
     #[test]
@@ -1333,6 +1568,7 @@ mod tests {
             layers: (0..config.num_layers).map(|_| make_layer()).collect(),
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
+            rope_factors: None,
         };
 
         Model::new(config, weights)

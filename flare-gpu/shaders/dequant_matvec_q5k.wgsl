@@ -6,23 +6,19 @@
 // Q5_K block layout (176 bytes = 44 u32 per block, 256 weights per block):
 //   u32[0]      : d (f16 LE, lower 16 bits) + dmin (f16 LE, upper 16 bits)
 //   u32[1..4]   : scales[12] — 8 (scale, min) pairs packed in 12 bytes
-//   u32[4..12]  : qh[32]     — 1 high bit per weight (2 × 128-weight groups)
-//   u32[12..44] : ql[128]    — low 4 bits per weight; ql[j] & 0xF → weight j lo nibble,
-//                              ql[j] >> 4 → weight j+128 lo nibble
+//   u32[4..12]  : qh[32]     — high bits; bit w/32 of qh[w%32] is the 5th bit of weight w
+//   u32[12..44] : ql[128]    — low 4 bits in 4 groups of 32 bytes; group g holds
+//                              weights 64g..64g+31 in its low nibbles (sub-block 2g)
+//                              and 64g+32..64g+63 in its high nibbles (sub-block 2g+1)
 //
-// Scale decoding (identical to Q4_K):
+// Scale decoding (ggml `get_scale_min_k4`, identical to Q4_K):
 //   sc[i]     = scales_raw[i]   & 0x3F
 //   mn[i]     = scales_raw[i+4] & 0x3F
-//   sc[i+4]   = (scales_raw[i] >> 6) | ((scales_raw[i+8] & 0x0F) << 2)
-//   mn[i+4]   = (scales_raw[i+4] >> 6) | ((scales_raw[i+8] >> 4) << 2)
+//   sc[i+4]   = (scales_raw[i+8] & 0x0F) | ((scales_raw[i] >> 6) << 4)
+//   mn[i+4]   = (scales_raw[i+8] >> 4) | ((scales_raw[i+4] >> 6) << 4)
 //
-// Weight reconstruction (for j in 0..128):
-//   qh_lo_bit = (qh[j/8] >> (j%8)) & 1
-//   qh_hi_bit = (qh[j/8 + 16] >> (j%8)) & 1
-//   q_lo = (ql[j] & 0x0F) | (qh_lo_bit << 4)   — 5-bit value
-//   q_hi = ((ql[j] >> 4) & 0x0F) | (qh_hi_bit << 4)
-//   w[j]     = d * sc[j/32]   * q_lo - dmin * mn[j/32]
-//   w[j+128] = d * sc[j/32+4] * q_hi - dmin * mn[j/32+4]
+// Weight reconstruction: w[j] = d * sc[j/32] * q - dmin * mn[j/32]
+//   where q = nibble | (high bit << 4)
 //
 // One workgroup per (output row, batch item). 64 threads stride across blocks;
 // a tree reduction over workgroup-shared memory accumulates partial sums.
@@ -88,39 +84,28 @@ fn dequant_matvec_q5k(
             let sr_i8 = (raw[raw_base + 3u] >> (i * 8u)) & 0xFFu;
             sc[i]      = sr_i & 0x3Fu;
             mn[i]      = sr_i4 & 0x3Fu;
-            sc[i + 4u] = (sr_i >> 6u) | ((sr_i8 & 0x0Fu) << 2u);
-            mn[i + 4u] = (sr_i4 >> 6u) | ((sr_i8 >> 4u) << 2u);
+            sc[i + 4u] = (sr_i8 & 0x0Fu) | ((sr_i >> 6u) << 4u);
+            mn[i + 4u] = (sr_i8 >> 4u) | ((sr_i4 >> 6u) << 4u);
         }
 
-        // Process ql[128] + qh[32]: each ql byte yields one lo-nibble (weight j)
-        // and one hi-nibble (weight j+128); qh contributes the 5th bit.
+        // Each ql byte yields a low-nibble and a high-nibble weight; qh holds the 5th bits.
+        // Byte j is in group g = j / 32: weights 32g + j (low) and 32g + j + 32 (high).
         for (var j = 0u; j < 128u; j = j + 1u) {
-            // ql byte j: u32[12 + j/4], byte (j%4)
-            let ql_u32  = raw[raw_base + 12u + j / 4u];
-            let ql_byte = (ql_u32 >> ((j % 4u) * 8u)) & 0xFFu;
-            let lo_nibble = ql_byte & 0x0Fu;
-            let hi_nibble = (ql_byte >> 4u) & 0x0Fu;
+            let ql_byte = (raw[raw_base + 12u + j / 4u] >> ((j % 4u) * 8u)) & 0xFFu;
+            let g = j / 32u;
+            let l = j % 32u;
 
-            // qh bit for weight j (lo): qh byte at index j/8 → u32[4 + j/32], byte (j/8)%4.
-            let qh_lo_u32  = raw[raw_base + 4u + j / 32u];
-            let qh_lo_byte = (qh_lo_u32 >> (((j / 8u) % 4u) * 8u)) & 0xFFu;
-            let qh_lo_bit  = (qh_lo_byte >> (j % 8u)) & 1u;
+            // Bits 2g (low) and 2g+1 (high) of qh byte l.
+            let qh_bits = raw[raw_base + 4u + l / 4u] >> ((l % 4u) * 8u + 2u * g);
+            let q_lo = (ql_byte & 0x0Fu) | ((qh_bits & 1u) << 4u);
+            let q_hi = (ql_byte >> 4u) | (((qh_bits >> 1u) & 1u) << 4u);
 
-            // qh bit for weight j+128 (hi): qh byte at j/8+16 → u32[8 + j/32], same byte pos.
-            let qh_hi_u32  = raw[raw_base + 8u + j / 32u];
-            let qh_hi_byte = (qh_hi_u32 >> (((j / 8u) % 4u) * 8u)) & 0xFFu;
-            let qh_hi_bit  = (qh_hi_byte >> (j % 8u)) & 1u;
+            let w_lo = d * f32(sc[2u * g])      * f32(q_lo) - dmin * f32(mn[2u * g]);
+            let w_hi = d * f32(sc[2u * g + 1u]) * f32(q_hi) - dmin * f32(mn[2u * g + 1u]);
 
-            // Assemble 5-bit quantized values.
-            let q_lo = lo_nibble | (qh_lo_bit << 4u);
-            let q_hi = hi_nibble | (qh_hi_bit << 4u);
-            let sub  = j / 32u;
-
-            let w_lo = d * f32(sc[sub])      * f32(q_lo) - dmin * f32(mn[sub]);
-            let w_hi = d * f32(sc[sub + 4u]) * f32(q_hi) - dmin * f32(mn[sub + 4u]);
-
-            acc = acc + w_lo * vec[vec_base + j];
-            acc = acc + w_hi * vec[vec_base + j + 128u];
+            let pos = vec_base + 32u * g + j;
+            acc = acc + w_lo * vec[pos];
+            acc = acc + w_hi * vec[pos + 32u];
         }
 
         b = b + 64u;

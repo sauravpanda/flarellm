@@ -128,13 +128,18 @@ impl EdgeEngine {
         );
 
         let completion_tokens = generated.len();
+        let finish = finish_reason(&self.model, &generated, eos_token);
 
-        ChatCompletionResponse::new(
+        let mut response = ChatCompletionResponse::new(
             &model_name,
             collected,
             prompt_token_count,
             completion_tokens,
-        )
+        );
+        for choice in &mut response.choices {
+            choice.finish_reason = finish.into();
+        }
+        response
     }
 
     /// Process a chat completion request and return SSE-formatted stream chunks.
@@ -143,9 +148,26 @@ impl EdgeEngine {
     /// (e.g. `"data: {...}\n\n"`). The last two entries are the finish chunk
     /// and the `"data: [DONE]\n\n"` sentinel.
     ///
-    /// Edge runtimes can iterate over these and write them to their
-    /// streaming response body.
+    /// All chunks are returned together after generation finishes. Hosts that
+    /// can write to a response body meanwhile should use
+    /// [`Self::chat_completion_stream_with`].
     pub fn chat_completion_stream(&mut self, req: &ChatCompletionRequest) -> Vec<String> {
+        let mut events = Vec::new();
+        self.chat_completion_stream_with(req, |event| {
+            events.push(event);
+            true
+        });
+        events
+    }
+
+    /// Like [`Self::chat_completion_stream`], but passes each SSE event line to
+    /// `on_event` as soon as it is generated. Return `false` from `on_event` to
+    /// stop, e.g. when the client disconnected; no further events follow.
+    pub fn chat_completion_stream_with(
+        &mut self,
+        req: &ChatCompletionRequest,
+        mut on_event: impl FnMut(String) -> bool,
+    ) {
         let model_name = req.model.as_deref().unwrap_or(&self.model_name).to_string();
         let id = format!("chatcmpl-stream-{}", generate_stream_id());
 
@@ -168,19 +190,20 @@ impl EdgeEngine {
             ..Default::default()
         };
 
-        let mut events: Vec<String> = Vec::new();
-
         // Role chunk: marks the start of the assistant turn
         let role_chunk = ChatCompletionChunk::new_role(&model_name, &id);
         if let Ok(json) = serde_json::to_string(&role_chunk) {
-            events.push(format!("data: {json}\n\n"));
+            if !on_event(format!("data: {json}\n\n")) {
+                return;
+            }
         }
 
         self.model.reset();
         let mut rng = make_rng();
         let mut gen = Generator::new(&mut self.model, params);
 
-        gen.generate(
+        let mut stopped = false;
+        let generated = gen.generate(
             &prompt_tokens,
             req.max_tokens,
             eos_token,
@@ -194,22 +217,26 @@ impl EdgeEngine {
                         None,
                     );
                     if let Ok(json) = serde_json::to_string(&chunk) {
-                        events.push(format!("data: {json}\n\n"));
+                        stopped = !on_event(format!("data: {json}\n\n"));
                     }
                 }
-                true
+                !stopped
             },
         );
 
-        // Finish chunk
-        let done_chunk =
-            ChatCompletionChunk::new_delta(&model_name, &id, None, Some("stop".to_string()));
-        if let Ok(json) = serde_json::to_string(&done_chunk) {
-            events.push(format!("data: {json}\n\n"));
+        if stopped {
+            return;
         }
-        events.push("data: [DONE]\n\n".to_string());
 
-        events
+        let finish = finish_reason(&self.model, &generated, eos_token);
+        let done_chunk =
+            ChatCompletionChunk::new_delta(&model_name, &id, None, Some(finish.to_string()));
+        if let Ok(json) = serde_json::to_string(&done_chunk) {
+            if !on_event(format!("data: {json}\n\n")) {
+                return;
+            }
+        }
+        on_event("data: [DONE]\n\n".to_string());
     }
 
     /// Format chat messages into a prompt string using the detected template.
@@ -231,6 +258,18 @@ impl EdgeEngine {
     /// Returns the model name.
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+}
+
+/// `stop` when the model ended its reply, `length` when the token budget did.
+fn finish_reason(model: &Model, generated: &[u32], eos_token: Option<u32>) -> &'static str {
+    let hit_eos = generated
+        .last()
+        .is_some_and(|&id| model.config().is_eos_token(id, eos_token));
+    if hit_eos {
+        "stop"
+    } else {
+        "length"
     }
 }
 
@@ -256,4 +295,65 @@ fn generate_stream_id() -> String {
         .unwrap_or_default()
         .subsec_nanos();
     format!("{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flare_loader::tokenizer::TokenType;
+
+    /// The untrained 128-token fixture model with one character per token.
+    fn fixture_engine() -> EdgeEngine {
+        let bytes = include_bytes!("../../flare-loader/tests/fixtures/rope/gqa.gguf");
+        let mut cursor = Cursor::new(&bytes[..]);
+        let gguf = GgufFile::parse_header(&mut cursor).unwrap();
+        let weights = load_model_weights(&gguf, &mut cursor).unwrap();
+        let id_to_token: Vec<String> = (0..128u8).map(|b| (b as char).to_string()).collect();
+        EdgeEngine {
+            model: Model::new(gguf.to_model_config().unwrap(), weights),
+            vocab: GgufVocab {
+                token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
+                scores: vec![0.0; id_to_token.len()],
+                token_types: vec![TokenType::Normal; id_to_token.len()],
+                bos_id: None,
+                eos_id: None,
+                vocab_size: id_to_token.len(),
+                id_to_token,
+            },
+            chat_template: ChatTemplate::ChatML,
+            model_name: "fixture".into(),
+        }
+    }
+
+    fn request(max_tokens: usize) -> ChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_stream_with_stops_when_the_host_does() {
+        let mut events = Vec::new();
+        fixture_engine().chat_completion_stream_with(&request(1_000_000_000), |event| {
+            events.push(event);
+            events.len() < 4
+        });
+        assert_eq!(events.len(), 4);
+        assert!(events[0].contains("\"role\":\"assistant\""));
+        assert!(events.iter().all(|e| !e.contains("[DONE]")));
+    }
+
+    #[test]
+    fn test_token_budget_is_reported_as_length() {
+        let mut engine = fixture_engine();
+        let reply = engine.chat_completion(&request(3));
+        assert_eq!(reply.choices[0].finish_reason, "length");
+        let events = engine.chat_completion_stream(&request(3));
+        assert_eq!(events.len(), 6);
+        assert!(events[4].contains("\"finish_reason\":\"length\""));
+        assert_eq!(events[5], "data: [DONE]\n\n");
+    }
 }

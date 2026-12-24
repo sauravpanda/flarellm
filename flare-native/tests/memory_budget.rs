@@ -5,7 +5,7 @@
 //! QWEN3_GGUF=/path/Qwen3-0.6B-Q8_0.gguf QWEN3_TOKENIZER=/path/tokenizer.json \
 //!     cargo test --release -p flarellm-native --test memory_budget -- --ignored
 //! ```
-use flare_native::{GenerationRequest, LoadOptions, NativeEngine, MAX_CONTEXT};
+use flare_native::{GenerationRequest, LoadOptions, NativeEngine, DEFAULT_CONTEXT};
 
 /// Greedy ids from the implementation before memory mapping (copied f32
 /// embedding and output), for the prompt below. The zero-copy engine must
@@ -22,8 +22,12 @@ fn qwen3_0_6b_peak_rss_stays_within_1_3x_file_size() {
     let tokenizer = std::env::var("QWEN3_TOKENIZER").expect("QWEN3_TOKENIZER");
     let file = std::fs::metadata(&model).unwrap().len() as f64;
 
-    let mut engine =
-        NativeEngine::load(&model, &tokenizer, LoadOptions::with_context(MAX_CONTEXT)).unwrap();
+    let mut engine = NativeEngine::load(
+        &model,
+        &tokenizer,
+        LoadOptions::with_context(DEFAULT_CONTEXT),
+    )
+    .unwrap();
     let after_load = peak_rss_bytes();
     engine
         .begin(GenerationRequest::prompt(

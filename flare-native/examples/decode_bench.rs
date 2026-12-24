@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_tokens = number(4, 48)?.max(2);
     let repeats = number(5, 3)?.max(1);
     let options = LoadOptions {
-        context: flare_native::MAX_CONTEXT,
+        context: flare_native::DEFAULT_CONTEXT,
         threads,
     };
     let mut engine = NativeEngine::load(&args[1], &args[2], options)?;

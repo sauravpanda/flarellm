@@ -4,8 +4,8 @@
 // for each batch item b ∈ [0, batch_size) and output row ∈ [0, num_rows).
 //
 // Q2_K block layout (84 bytes = 21 u32 per block, 256 weights per block):
-//   u32[0..16]  : qs[64]    — 2-bit quantized values, 4 weights per byte
-//   u32[16..20] : scales[16]— per-sub-block nibbles: low nibble = scale, high nibble = min
+//   u32[0..4]   : scales[16]— per-sub-block nibbles: low nibble = scale, high nibble = min
+//   u32[4..20]  : qs[64]    — 2-bit quantized values, 4 weights per byte, 32 weights apart
 //   u32[20]     : d (f16 LE, lower 16 bits) + dmin (f16 LE, upper 16 bits)
 //
 // Weight reconstruction: w[i] = d * scale_nibble * q2 − dmin * min_nibble
@@ -13,7 +13,7 @@
 //     sub          = i / 16             (sub-block index, 0..15)
 //     scale_nibble = scales[sub] & 0xF
 //     min_nibble   = scales[sub] >> 4
-//     q2           = (qs[i/4] >> ((i % 4) * 2)) & 3
+//     q2           = (qs[(i/128)*32 + i%32] >> (((i%128)/32) * 2)) & 3
 //
 // One workgroup per (output row, batch item). 64 threads split the blocks;
 // a tree reduction over workgroup-shared memory accumulates partial sums.
@@ -70,28 +70,25 @@ fn dequant_matvec_q2k(
         let d    = dm.x;
         let dmin = dm.y;
 
-        // Iterate over 16 sub-blocks; each covers 16 weights from 4 qs bytes.
+        // Iterate over 16 sub-blocks; each covers 16 weights, one from
+        // each of 16 consecutive qs bytes.
         for (var sub = 0u; sub < 16u; sub = sub + 1u) {
-            // scales[16] sit in u32[16..20].
-            // Byte `sub` is at u32[16 + sub/4], bit offset (sub%4)*8.
-            let scale_byte   = (raw[raw_base + 16u + sub / 4u] >> ((sub % 4u) * 8u)) & 0xFFu;
+            // scales[16] sit in u32[0..4].
+            // Byte `sub` is at u32[sub/4], bit offset (sub%4)*8.
+            let scale_byte   = (raw[raw_base + sub / 4u] >> ((sub % 4u) * 8u)) & 0xFFu;
             let scale_nibble = f32(scale_byte & 0x0Fu);
             let min_nibble   = f32((scale_byte >> 4u) & 0x0Fu);
 
-            // 4 qs bytes for this sub-block (qs byte indices sub*4 .. sub*4+3).
-            for (var qi = 0u; qi < 4u; qi = qi + 1u) {
-                let k = sub * 4u + qi; // qs byte index (0..63)
-                // qs[64] sit in u32[0..16].
-                // Byte k is at u32[k/4], bit offset (k%4)*8.
-                let qs_val = (raw[raw_base + k / 4u] >> ((k % 4u) * 8u)) & 0xFFu;
-
-                // 4 weights per qs byte; bits 2*bit .. 2*bit+1.
-                for (var bit = 0u; bit < 4u; bit = bit + 1u) {
-                    let q2  = f32((qs_val >> (bit * 2u)) & 3u);
-                    let w   = d * scale_nibble * q2 - dmin * min_nibble;
-                    let idx = sub * 16u + qi * 4u + bit;
-                    acc = acc + w * vec[vec_base + idx];
-                }
+            // Sub-blocks come in groups of 8 (128 weights, 32 qs bytes). Within a
+            // group, sub-blocks 2s and 2s+1 use bits 2s..2s+1 of qs bytes 0-15 and 16-31.
+            let qs_base = (sub / 8u) * 32u + (sub % 2u) * 16u;
+            let shift   = (sub % 8u) / 2u * 2u;
+            for (var l = 0u; l < 16u; l = l + 1u) {
+                let k = qs_base + l; // qs byte index (0..63)
+                // Byte k is at u32[4 + k/4], bit offset (k%4)*8.
+                let q2 = f32((raw[raw_base + 4u + k / 4u] >> ((k % 4u) * 8u + shift)) & 3u);
+                let w  = d * scale_nibble * q2 - dmin * min_nibble;
+                acc = acc + w * vec[vec_base + sub * 16u + l];
             }
         }
 

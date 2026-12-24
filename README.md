@@ -54,12 +54,12 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
 | Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
-| Q4_K (Q4_K_M) | Experimental ¹³ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
 | F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
-| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K–Q6_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q5_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
 
 Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
-Granite follows the Llama rows above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
+Granite follows the Llama kernels above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
 The same holds for Qwen2.5 (`qwen2` GGUF): only Q8_0 is reference-tested.
 Recent small models and what each would need are surveyed in [docs/model-survey.md](docs/model-survey.md).
 
@@ -71,8 +71,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    attention, norms) with CPU, and check that GPU decode failures fall back to
    CPU (`decode_errors.rs`). `resident_decode.rs` compares five steps of
    native single-submit GPU decode (F16 weights, GQA, two layers) with CPU on
-   a synthetic model; no native GPU decode is compared with a real model or
-   llama.cpp. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. A
+   a synthetic model. Only the Q4_K_M fixture ¹³ is compared with llama.cpp on
+   a native GPU, and no real model is. `e2e_bench --gpu` is a manual run. No physical GPU runs in CI. A
    local Metal (M1 Max) run passes every ignored test with shader-f16 and
    subgroups enabled and with each forced off (`FLARE_GPU_DISABLE_FEATURES`)
    ([VALIDATION.md](flare-web/tests/browser/VALIDATION.md)).
@@ -102,12 +102,21 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     end-to-end model reference test.
 12. Each format has a WGSL dequant-matvec kernel compared with CPU in the weekly
     software-Vulkan job. No full-model GPU run.
-13. A real Q4_K block is unit-tested (`q4k_real_model.rs`), and a Llama-3.2-1B Q4_K_M run
-    was recorded in April 2026 ([BENCHMARK_HISTORY.md](BENCHMARK_HISTORY.md)).
-    That run predates the Q/K layout fix (#539). No reference comparison exists.
-14. The browser loader keeps raw quantized layer weights. Only Q8_0 is
-    exercised in browser CI. SDK preflight accepts F16 and Q4_K as supported,
-    marks other formats experimental, and refuses Q4_0 before downloading,
+13. A small Q4_K_M fixture (Q4_K and Q6_K, GQA, tied output, Llama 3 RoPE
+    factors) is checked against 16 steps of pinned llama.cpp logits: natively on
+    every load path in `CI / Test` (`flare-loader/tests/q4km.rs`), in the packaged
+    browser runner, and in the software GPU job (native `q4km_fixture.rs` and
+    browser WebGPU decode). Llama-3.2-1B-Instruct Q4_K_M and Q8_0 are opt-in
+    native CPU tests (`LLAMA32_Q4KM_GGUF`, `LLAMA32_Q8_GGUF`): every greedy token
+    over four prompts matches llama.cpp. No real Q4_K_M model has been run on a
+    GPU or in a browser. See
+    [the fixture README](flare-loader/tests/fixtures/q4km/README.md).
+14. The browser loader keeps layer weights packed when the CPU has a kernel for
+    them, converts other quantized formats to Q8_0, and runs F16/BF16 layers as
+    f32 (4 bytes per weight). `flare-loader/tests/layer_formats.rs` checks Q5_0
+    and F16 on every load path against f32, natively. Only Q8_0
+    and Q4_K_M are exercised in browser CI. SDK preflight accepts F16, Q4_K and
+    Q6_K as supported, marks other formats experimental, and refuses Q4_0 before downloading,
     because its layer weights trap during CPU warmup ([#529](../../issues/529)).
     This matrix counts only tested paths, so preflight acceptance alone is not "Tested".
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
@@ -158,6 +167,7 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 | Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8_0 output head + Q8 kernels at every size: 29–36 → 50–52 tok/s sustained (512 tok), 32–34 → 60–63 tok/s decode (256 tok) | `e2e_bench`, interleaved runs |
 | Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, shared host (2026-12-19) | before → after Q8×Q8 kernels + Q8_0 output head: 6.8–7.6 → 16.5 tok/s sustained (512 tok), 7.3–7.8 → 22.8–23.7 tok/s decode (64 tok) | `e2e_bench`, interleaved runs |
 | WASM CPU (SDK) | SmolLM2-135M Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after Q8_0 output head: decode median 13.8 → 22.3 tok/s over 4 interleaved rounds | [text assistant](examples/text-assistant/) `scripts/measure.mjs` |
+| Native CPU | Llama-3.2-1B-Instruct Q4_K_M (Q8_0) | Apple M1 Max, NEON, shared host, provisional (2026-12-23) | 53 (52) tok/s decode, 120 (496) tok/s prefill of 512 tokens | [BENCHMARKS.md](BENCHMARKS.md) |
 | WASM CPU | Qwen3-0.6B Q8_0 | Chromium 145.0.7632.6 (arm64), M1 Max, shared host (2026-12-19) | before → after: 0.7–1.1 → 4.5–7.9 decode steps/s; 19-token prefill 14–23 s → 1.5–4.6 s; typed decision warm median 32.5 s → 6.5 s | browser reference runner, [QWEN3.md](QWEN3.md) |
 | Native CPU | SmolLM2-135M Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after blocked GEMM + tiled attention: pp128 763 → 1818, pp512 426 → 2128, pp2048 126 → 1461 tok/s (2.6× / 5.8× / 11.4×) | `flare-bench`, 3 interleaved rounds, [BENCHMARKS.md](BENCHMARKS.md#cpu-prefill-blocked-gemm-and-tiled-attention-2026-12-22) |
 | Native CPU | Qwen3-0.6B Q8_0 | Apple M1 Max, NEON, 8 threads, shared host (2026-12-22) | prefill before → after: pp128 210 → 716, pp512 137 → 609, pp2048 25 → 413 tok/s (3.6× / 4.4× / 16.3×) | `flare-bench`, 3 interleaved rounds |
@@ -210,9 +220,10 @@ Each item states its level of verification. See the [support matrix](#support-ma
 - Ring-buffer KV cache with Q8 and KIVI-style 2-bit options.
 - Progressive inference with a partially loaded model (native core API).
 - Byte-level BPE tokenizer ([supported Hugging Face tokenizer.json configurations](flare-core/tests/fixtures/tokenizer/README.md);
-  Granite 4.2's lone GPT-2 ByteLevel pipeline is checked against Hugging Face IDs in `flare-loader/tests/granite.rs`).
+  Granite 4.2's lone GPT-2 ByteLevel pipeline is checked against Hugging Face IDs in `flare-loader/tests/granite.rs`,
+  and Llama 3's pipeline [here](flare-core/tests/fixtures/llama3/README.md)).
   Native hosts can also build it from GGUF metadata when the model declares
-  `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen). Unsupported tokenizer types fail at load.
+  `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
 - Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
@@ -257,13 +268,16 @@ Each item states its level of verification. See the [support matrix](#support-ma
 ### Native, server and edge
 - `flare-server`: OpenAI-compatible HTTP server, including `response_format`
   JSON-schema output and `tools` / `tool_choice` with `tool_calls` responses.
-  With tools, SSE sends the content and the complete calls after generation. `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens
-  are buffered, not incremental ([#519](../../issues/519)).
+  `tokenizer.json` is optional for GPT-2 BPE GGUFs. SSE tokens are sent as they
+  are generated. A client that disconnects, or stops reading for 30 seconds,
+  cancels its request and frees the model. With tools, SSE sends the content
+  and the complete calls after generation.
 - `flare-native`: in-process `NativeEngine` with a typed Rust API (see
   [Embedding in a Rust app](#embedding-in-a-rust-app)) and a JSON C ABI used by FlareKit.
 - `flare-edge`: synchronous `EdgeEngine` (`from_gguf_bytes`,
   `chat_completion`, `chat_completion_stream`) with JSON handlers for edge
-  runtimes. Its streaming call returns all chunks only after generation finishes.
+  runtimes. `chat_completion_stream` returns all chunks after generation;
+  `chat_completion_stream_with` passes each one to a callback as it is generated.
   No Cloudflare Workers / Spin deployment is built or tested in CI.
 - [FlareKit](apple/README.md): iOS 18+/macOS Swift package with verified model
   download, persistent cache and Qwen3 Q8_0 CPU generation. Build the
@@ -402,13 +416,15 @@ cargo run --release -p flarellm-server --example e2e_bench -- --speculative # n-
 published) is the simplest way to run inference in-process, for example from a
 Tauri app. It takes typed requests, returns typed steps with usage and timing,
 and supports cancellation between tokens. **Preview scope:** CPU only, dense
-Qwen3 models up to 0.6B with Q8_0/F32 tensors, and a context of at most 512
-tokens. For other models, use the low-level API below.
+Qwen3 models up to 1.7B with Q8_0, Q4_0, Q4_K_M or F32 tensors, and a context of
+512 tokens by default and 4,096 at most. `count_tokens()` tells what fits; a full
+4,096-token context needs about 1.3 GB besides the weights. For other models, use
+the low-level API below.
 
 ```rust
 use flare_native::{GenerationRequest, LoadOptions, NativeEngine, Step};
 
-let options = LoadOptions { context: 512, threads: std::num::NonZeroUsize::new(4) };
+let options = LoadOptions { context: 2048, threads: std::num::NonZeroUsize::new(4) };
 let mut engine = NativeEngine::load("model.gguf", "tokenizer.json", options)?;
 
 engine.begin(GenerationRequest::prompt("Hello", 64))?;
@@ -518,7 +534,7 @@ heap reached 2.19 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
 
 Statuses below describe what is delivered and tested on `main`. A closed issue
 alone does not mean a feature is supported. Proposed next steps and an audit of
-the open issues are in [`docs/milestones.md`](docs/milestones.md) (draft).
+the open issues are in [`docs/milestones.md`](docs/milestones.md).
 
 ### Delivered
 - [x] CPU inference with GGUF parser, sampling and tokenizer. Llama family, Qwen3 and Granite 4.2 are reference-tested
@@ -547,10 +563,11 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md) (draft).
 ### Partial / experimental
 - [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
-- [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested and streaming is buffered ([#392](../../issues/392), [#519](../../issues/519))
+- [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
-- [ ] 4-bit and other non-Q8_0 weights beyond native Qwen3: Llama-family Q4_K_M has no reference test ([#441](../../issues/441)), and the browser refuses Q4_0 ([#529](../../issues/529))
+- [ ] Fast Q4_K_M prefill. Llama Q4_K_M matches llama.cpp on native CPU, but prefill runs at about a quarter of the Q8_0 speed ([#441](../../issues/441))
+- [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [ ] Publish the SDK in an npm release ([#447](../../issues/447))
 
