@@ -3,7 +3,7 @@
 // Computes: output[b * num_rows + row] = Σ_j  dequant(raw[row, j]) * vec[b * in_cols + j]
 // for each batch item b ∈ [0, batch_size) and output row ∈ [0, num_rows).
 //
-// IQ3_S block layout (110 bytes per block, 256 weights — GGUF type 26):
+// IQ3_S block layout (110 bytes per block, 256 weights — GGUF type 21):
 //   bytes 0-1:     d         — f16 LE super-block scale
 //   bytes 2-65:    qs[64]    — 64 × u8, low 8 bits of 9-bit grid indices
 //   bytes 66-73:   qh[8]     — 8 × u8, high bit for each pair of grid indices

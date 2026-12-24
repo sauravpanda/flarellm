@@ -3,7 +3,7 @@
 // Computes: output[b * num_rows + row] = Σ_j  dequant(raw[row, j]) * vec[b * in_cols + j]
 // for each batch item b ∈ [0, batch_size) and output row ∈ [0, num_rows).
 //
-// IQ4_XS block layout (136 bytes per block, 256 weights per block — GGUF type 22):
+// IQ4_XS block layout (136 bytes per block, 256 weights per block — GGUF type 23):
 //   bytes 0-1:   d       — f16 LE super-block scale
 //   bytes 2-3:   scales_h — u16 LE, 2 high bits of each group scale (8 × 2-bit)
 //   bytes 4-7:   scales_l[4] — 4 × u8, packed 4-bit low nibbles (2 groups per byte)

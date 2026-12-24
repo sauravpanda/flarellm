@@ -1218,7 +1218,7 @@ impl WebGpuBackend {
 
     /// Fused IQ4_XS dequantize + batched matrix-vector multiply.
     ///
-    /// IQ4_XS (GGUF type 22) is a 4.25-bit quantization format using the 16-entry
+    /// IQ4_XS (GGUF type 23) is a 4.25-bit quantization format using the 16-entry
     /// KVALUES_IQ4NL lookup table with sub-group scales.  Each super-block is 136 bytes
     /// (2 bytes f16 scale + 2 bytes scales_h + 4 bytes scales_l + 128 bytes qs)
     /// covering 256 weights.
@@ -1278,7 +1278,7 @@ impl WebGpuBackend {
 
     /// Fused IQ3_S dequantize + batched matrix-vector multiply.
     ///
-    /// IQ3_S (GGUF type 26) is a 3.44-bit quantization format using a 512-entry
+    /// IQ3_S (GGUF type 21) is a 3.44-bit quantization format using a 512-entry
     /// grid lookup table.  Each super-block is 110 bytes (2 d + 64 qs + 8 qh + 32 signs
     /// + 4 scales) covering 256 weights.
     ///
@@ -1542,7 +1542,7 @@ impl WebGpuBackend {
 
     /// Fused IQ2_S dequantize + batched matrix-vector multiply.
     ///
-    /// IQ2_S (GGUF type 21) is a 2.5625-bit quantization format using a 1024-entry
+    /// IQ2_S (GGUF type 22) is a 2.5625-bit quantization format using a 1024-entry
     /// u64 grid lookup table. Each super-block is 82 bytes covering 256 weights.
     ///
     /// - `raw_bytes`: packed GGUF tensor data — `num_rows × num_blocks_per_row × 82` bytes
