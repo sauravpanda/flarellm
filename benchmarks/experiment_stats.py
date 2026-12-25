@@ -180,6 +180,17 @@ for title, new, old, key in (
     pairs = [(median(r[new][key]), median(r[old][key])) for r in rounds]
     show_ratio(title, [a / b if key == "decode_tok_s" else b / a for a, b in pairs])
 
+print("\n13. Qwen3-0.6B in Chromium, 4-bit against 8-bit")
+rounds = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-q4km.json")["rounds"]
+for new, old in (("q4_cpu", "q8_cpu"), ("q4_gpu", "q8_gpu"), ("q4_gpu", "q4_cpu")):
+    for title, key in (("first token", "ttft_ms"), ("generation", "decode_tok_s"), ("whole reply", "total_ms")):
+        pairs = [(r[new][key], r[old][key]) for r in rounds]
+        show_ratio(f"{title}, {new} / {old}", [a / b if key == "decode_tok_s" else b / a for a, b in pairs])
+for name in ("q8_cpu", "q4_cpu", "q8_gpu", "q4_gpu"):
+    heap, tree = (median(r[name][k] for r in rounds) / 2**30
+                  for k in ("wasm_heap_bytes", "process_tree_peak_over_idle_bytes"))
+    print(f"{name}: WASM heap {heap:.2f} GiB, browser peak over idle {tree:.2f} GiB")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),

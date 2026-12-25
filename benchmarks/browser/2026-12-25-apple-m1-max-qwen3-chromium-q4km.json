@@ -1,0 +1,333 @@
+{
+ "question": "Qwen3-0.6B Q4_K_M against Q8_0 in Chromium, on WASM CPU and WebGPU",
+ "date": "2026-12-25",
+ "build": "4b8e935 (#597)",
+ "hardware": {
+  "cpu": "Apple M1 Max",
+  "logicalCpus": 10,
+  "memoryGiB": 64,
+  "os": "darwin",
+  "osVersion": "27.0.0",
+  "arch": "arm64"
+ },
+ "browser": "Chromium 145.0.7632.6 (chromium)",
+ "adapter": "apple / metal-3",
+ "q4_file": "requantized from the Q8_0 file: valid for speed and memory, not for answer quality",
+ "prompt_tokens": 128,
+ "generated_tokens": 32,
+ "warmup": "one generation per model load",
+ "order": "reversed in odd rounds",
+ "excluded": "Round 0: the q8_cpu run failed to save the model (browser storage quota; cause unknown). Round 10 replaces it.",
+ "rounds": [
+  {
+   "round": 1,
+   "q8_cpu": {
+    "ttft_ms": 3600.7,
+    "decode_tok_s": 23.19,
+    "total_ms": 4937.5,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3702063104
+   },
+   "q4_cpu": {
+    "ttft_ms": 3410.8,
+    "decode_tok_s": 18.66,
+    "total_ms": 5072.4,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2559541248
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.8,
+    "decode_tok_s": 48.06,
+    "total_ms": 832.9,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4720558080
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.5,
+    "decode_tok_s": 41.53,
+    "total_ms": 890.1,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3124707328
+   }
+  },
+  {
+   "round": 2,
+   "q8_cpu": {
+    "ttft_ms": 3578.4,
+    "decode_tok_s": 23.21,
+    "total_ms": 4914.4,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3599302656
+   },
+   "q4_cpu": {
+    "ttft_ms": 3416.8,
+    "decode_tok_s": 18.88,
+    "total_ms": 5058.6,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2561343488
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.5,
+    "decode_tok_s": 47.88,
+    "total_ms": 835.0,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4735041536
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.3,
+    "decode_tok_s": 41.66,
+    "total_ms": 887.5,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3676733440
+   }
+  },
+  {
+   "round": 3,
+   "q8_cpu": {
+    "ttft_ms": 3602.8,
+    "decode_tok_s": 23.45,
+    "total_ms": 4924.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3727360000
+   },
+   "q4_cpu": {
+    "ttft_ms": 3430.7,
+    "decode_tok_s": 18.88,
+    "total_ms": 5072.9,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2564046848
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.4,
+    "decode_tok_s": 48.57,
+    "total_ms": 825.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 5076877312
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.5,
+    "decode_tok_s": 41.23,
+    "total_ms": 895.6,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3437363200
+   }
+  },
+  {
+   "round": 4,
+   "q8_cpu": {
+    "ttft_ms": 3600.7,
+    "decode_tok_s": 23.44,
+    "total_ms": 4923.3,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3720134656
+   },
+   "q4_cpu": {
+    "ttft_ms": 3441.2,
+    "decode_tok_s": 18.8,
+    "total_ms": 5090.1,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2547548160
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.7,
+    "decode_tok_s": 48.51,
+    "total_ms": 826.9,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 5274468352
+   },
+   "q4_gpu": {
+    "ttft_ms": 144.2,
+    "decode_tok_s": 41.1,
+    "total_ms": 898.5,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3071705088
+   }
+  },
+  {
+   "round": 5,
+   "q8_cpu": {
+    "ttft_ms": 3601.3,
+    "decode_tok_s": 23.3,
+    "total_ms": 4931.9,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3715284992
+   },
+   "q4_cpu": {
+    "ttft_ms": 3456.6,
+    "decode_tok_s": 18.75,
+    "total_ms": 5110.1,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2550661120
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.5,
+    "decode_tok_s": 48.73,
+    "total_ms": 823.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 5002067968
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.4,
+    "decode_tok_s": 41.4,
+    "total_ms": 892.4,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3151757312
+   }
+  },
+  {
+   "round": 6,
+   "q8_cpu": {
+    "ttft_ms": 3596.8,
+    "decode_tok_s": 23.23,
+    "total_ms": 4931.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3715596288
+   },
+   "q4_cpu": {
+    "ttft_ms": 3457.4,
+    "decode_tok_s": 18.85,
+    "total_ms": 5102.4,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2550480896
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.2,
+    "decode_tok_s": 48.47,
+    "total_ms": 826.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4785012736
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.9,
+    "decode_tok_s": 41.69,
+    "total_ms": 887.6,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3120726016
+   }
+  },
+  {
+   "round": 7,
+   "q8_cpu": {
+    "ttft_ms": 3597.1,
+    "decode_tok_s": 23.27,
+    "total_ms": 4929.2,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3724623872
+   },
+   "q4_cpu": {
+    "ttft_ms": 3419.2,
+    "decode_tok_s": 18.71,
+    "total_ms": 5076.0,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2549694464
+   },
+   "q8_gpu": {
+    "ttft_ms": 188.2,
+    "decode_tok_s": 47.72,
+    "total_ms": 838.0,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4723310592
+   },
+   "q4_gpu": {
+    "ttft_ms": 144.6,
+    "decode_tok_s": 41.5,
+    "total_ms": 891.7,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3208511488
+   }
+  },
+  {
+   "round": 8,
+   "q8_cpu": {
+    "ttft_ms": 3593.0,
+    "decode_tok_s": 23.39,
+    "total_ms": 4918.2,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3710877696
+   },
+   "q4_cpu": {
+    "ttft_ms": 3463.4,
+    "decode_tok_s": 18.7,
+    "total_ms": 5121.4,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2426224640
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.8,
+    "decode_tok_s": 47.68,
+    "total_ms": 838.0,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4877221888
+   },
+   "q4_gpu": {
+    "ttft_ms": 144.3,
+    "decode_tok_s": 41.46,
+    "total_ms": 892.1,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3610148864
+   }
+  },
+  {
+   "round": 9,
+   "q8_cpu": {
+    "ttft_ms": 3672.5,
+    "decode_tok_s": 22.89,
+    "total_ms": 5026.8,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3717251072
+   },
+   "q4_cpu": {
+    "ttft_ms": 3492.2,
+    "decode_tok_s": 18.37,
+    "total_ms": 5179.9,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2548236288
+   },
+   "q8_gpu": {
+    "ttft_ms": 189.0,
+    "decode_tok_s": 47.62,
+    "total_ms": 840.0,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4901863424
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.8,
+    "decode_tok_s": 41.74,
+    "total_ms": 886.5,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3124199424
+   }
+  },
+  {
+   "round": 10,
+   "q8_cpu": {
+    "ttft_ms": 3724.4,
+    "decode_tok_s": 22.39,
+    "total_ms": 5109.0,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 3700948992
+   },
+   "q4_cpu": {
+    "ttft_ms": 3546.1,
+    "decode_tok_s": 18.25,
+    "total_ms": 5245.2,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 2556788736
+   },
+   "q8_gpu": {
+    "ttft_ms": 187.9,
+    "decode_tok_s": 48.02,
+    "total_ms": 833.6,
+    "wasm_heap_bytes": 2276130816,
+    "process_tree_peak_over_idle_bytes": 4596826112
+   },
+   "q4_gpu": {
+    "ttft_ms": 143.3,
+    "decode_tok_s": 41.71,
+    "total_ms": 886.8,
+    "wasm_heap_bytes": 1595998208,
+    "process_tree_peak_over_idle_bytes": 3482714112
+   }
+  }
+ ]
+}

@@ -25,6 +25,7 @@ python3 benchmarks/experiment_stats.py
 | 10 | Does forcing a valid format help on harder tool calls? | **Yes.** Every call was usable (220 of 220, against 203 of 220), but the details were no more often right | Good, one model |
 | 11 | Is Qwen3 faster on the GPU in the browser? | **Yes.** The first word comes **19×** sooner and it writes **2.1×** faster. The same change made SmolLM2 write 1.85× faster, but its first word comes later | Strong, one Mac |
 | 12 | GPU or CPU for a very small model (SmolLM2)? | The GPU starts **7.7×** sooner, but the CPU writes faster. The GPU wins for replies up to roughly 90 tokens | Strong, one Mac |
+| 13 | Do the 4-bit results hold in a real browser page? | **Yes.** On the CPU, 4-bit reads as fast as 8-bit and writes at 0.81× the speed. On the GPU it starts 1.3× sooner and writes at 0.86× | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -412,6 +413,38 @@ very small model, and the CPU for long ones. Qwen3-0.6B is better on the GPU for
 code in it stopped while saving the model, because the browser reported that its
 storage was full. We don't know why; the GPU was not involved.
 
+## 13. 4-bit models in a real browser page
+
+**Question.** Experiments 8 and 9 ran the browser engine under Node.js. Do their
+results hold in Chromium, and how does a 4-bit model do on the GPU?
+
+**Test.** Qwen3-0.6B in 8-bit (Q8_0) and 4-bit (Q4_K_M), a 128-token prompt and a
+32-token reply, ten rounds on the same Mac.
+
+| | 8-bit, CPU | 4-bit, CPU | 8-bit, GPU | 4-bit, GPU |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 3.60 s | 3.45 s | 188 ms | **144 ms** |
+| Writing, tokens/s | 23.2 | 18.7 | **48.0** | 41.5 |
+| Whole reply | 4.93 s | 5.10 s | **0.83 s** | 0.89 s |
+| Engine memory (WASM heap) | 2.12 GiB | **1.49 GiB** | 2.12 GiB | **1.49 GiB** |
+| Browser's peak memory, above idle | 3.46 GiB | **2.38 GiB** | 4.50 GiB | **2.96 GiB** |
+
+| 4-bit against 8-bit | CPU | 95% CI | GPU | 95% CI |
+|---|---:|---:|---:|---:|
+| First word | 1.05× sooner | 1.04–1.05 | **1.31× sooner** | 1.30–1.31 |
+| Writing | 0.81×, slower | 0.80–0.81 | 0.86×, slower | 0.85–0.87 |
+
+**What it means.** The Node.js result holds: there, writing was at 0.80×. For a
+4-bit model the GPU matters as much as for an 8-bit one: the first word comes 24×
+sooner than on the CPU, and it writes 2.2× faster. The 4-bit file needs about a
+third less memory for a small loss in writing speed, so it is a good choice where
+memory is tight.
+
+**Limits.** One Mac, one prompt length and short replies. We made the 4-bit file
+from the 8-bit one, so this says nothing about answer quality. One round was
+replaced because the browser again reported full storage while saving the model, as
+in experiment 12, this time in a CPU run.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -424,7 +457,7 @@ storage was full. We don't know why; the GPU was not involved.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9, 11 and 12 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 13 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -456,3 +489,4 @@ storage was full. We don't know why; the GPU was not involved.
 | 10 | [`results-hard-qwen3-0.6b-q8_0.json`](../evaluations/tools/results-hard-qwen3-0.6b-q8_0.json), from [`qwen3_tool_sampling.rs`](../flare-server/tests/qwen3_tool_sampling.rs) |
 | 11 | [`2026-12-25-apple-m1-max-qwen3-webgpu.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-webgpu.json), from `flare-web/tests/browser/run.mjs --bench` |
 | 12 | [`2026-12-25-apple-m1-max-smollm2-gpu-cpu.json`](../benchmarks/browser/2026-12-25-apple-m1-max-smollm2-gpu-cpu.json), same tool |
+| 13 | [`2026-12-25-apple-m1-max-qwen3-chromium-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-q4km.json), same tool |
