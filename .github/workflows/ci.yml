@@ -82,6 +82,10 @@ jobs:
   wasm:
     name: WASM build
     runs-on: ubuntu-24.04
+    env:
+      # RUSTFLAGS replaces the flags in .cargo/config.toml, so repeat simd128
+      # here: otherwise CI tests a slower build than the one we publish.
+      RUSTFLAGS: "-D warnings -C target-feature=+simd128"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,7 +102,6 @@ jobs:
           node-version: "20"
       - name: Test the quantized kernels inside WASM (SIMD128)
         env:
-          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
           CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/.github/scripts/run_wasi_tests.mjs
         run: cargo test -p flarellm-core --lib --target wasm32-wasip1 -- --test-threads=1 --skip rejects_invalid_shapes gemm q4 q6k q8 packed
       - name: Build and test browser SDK
@@ -161,7 +164,8 @@ jobs:
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Build WASM (release) and the native benchmark
         run: |
-          wasm-pack build flare-web --target web --release
+          # RUSTFLAGS replaces the simd128 flag of .cargo/config.toml.
+          RUSTFLAGS="-D warnings -C target-feature=+simd128" wasm-pack build flare-web --target web --release
           cargo build --release -p flarellm-server --example flare-bench
       - uses: actions/setup-node@v4
         with:

@@ -435,6 +435,14 @@ mod tests {
         }
     }
 
+    /// A `RUSTFLAGS` variable silently replaces the simd128 flag of
+    /// `.cargo/config.toml`; the other tests would then pass on scalar code.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn wasm_gemm_tests_run_the_simd_kernels() {
+        assert_eq!(format!("{:?}", Kernel::detect()), "Simd128");
+    }
+
     #[test]
     fn q4k_gemm_matches_scalar_reference() {
         check(Q4K_BLOCK_BYTES, &[0, 2], gemm_q4k_with, dot_q4k_q8_0_scalar);
