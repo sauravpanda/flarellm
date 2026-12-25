@@ -222,11 +222,20 @@ const OUTPUT: &str = "output.weight";
 /// `Model::set_quantized_output_weight`. The views keep `source` alive.
 ///
 /// Every tensor range is bounds-checked against `source`, so a truncated or
-/// malformed file is an error rather than a panic.
+/// malformed file is an error rather than a panic. Gemma 4 loads only through
+/// this function.
 pub fn load_model_weights_zero_copy(
     gguf: &GgufFile,
     source: ByteSource,
 ) -> Result<ZeroCopyWeights, GgufError> {
+    if let Some(weights) = crate::arch::load_mapped(gguf, &source)? {
+        return Ok(ZeroCopyWeights {
+            weights,
+            raw_layers: None,
+            token_embedding: None,
+            output: None,
+        });
+    }
     let file_len = (*source).as_ref().len();
     let matmul = matmul_skip_set(gguf)?;
     let mut tensors = HashMap::with_capacity(gguf.tensors.len());
@@ -330,6 +339,7 @@ fn share_weight(weight: &RawWeight) -> RawWeight {
 /// matrices ([`matmul_skip_set`]) and, where the CPU reads their format, the
 /// token embedding and output projection.
 pub fn packed_tensor_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    crate::arch::check_streamable(gguf)?;
     if let Some(packed) = crate::arch::packed_tensors(gguf)? {
         return Ok(packed);
     }
@@ -423,6 +433,7 @@ const MATMUL_TENSORS: [&str; 7] = [
 /// (F32, F16, BF16): decoding uses packed weights for every layer or for none,
 /// so then all of them need their f32 data.
 pub fn matmul_skip_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    crate::arch::check_streamable(gguf)?;
     if let Some(packed) = crate::arch::packed_tensors(gguf)? {
         return Ok(packed);
     }

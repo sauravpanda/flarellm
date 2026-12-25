@@ -11,6 +11,7 @@
 //! keeps the CPU backend. Layer skipping is unavailable and LoRA adapters are
 //! refused.
 
+pub mod gemma4;
 pub mod gpu;
 pub mod lfm3;
 pub mod nanbeige;

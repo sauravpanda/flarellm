@@ -18,7 +18,9 @@ use tokio::time::timeout;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tower_http::cors::{Any, CorsLayer};
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
+use flare_core::config::Architecture;
 use flare_core::generate::Generator;
 use flare_core::json_constraint::{
     JsonConstraint, JsonSchema, TokenBytes, ToolCallStyle, ToolGrammar,
@@ -29,7 +31,9 @@ use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_core::tools::{self, OrderedJson, RenderOptions, ToolChoice};
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
-use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
+use flare_loader::weights::{
+    attach_quantized_output_weight, load_model_weights_with_raw, load_model_weights_zero_copy,
+};
 
 use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat};
 
@@ -67,6 +71,7 @@ struct Args {
 enum TokenizerState {
     Bpe(BpeTokenizer),
     Gguf(GgufVocab),
+    Gemma4(Gemma4Tokenizer),
 }
 
 /// Shared server state.
@@ -186,8 +191,15 @@ fn load_model_from_path(
     );
 
     eprintln!("Loading weights...");
-    let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut reader)
-        .map_err(|e| format!("Error loading weights: {e}"))?;
+    let gemma4 = config.architecture == Architecture::Gemma4;
+    let loaded = if gemma4 {
+        flare_loader::mmap::open_gguf(model_path)
+            .and_then(|(gguf, source)| load_model_weights_zero_copy(&gguf, source))
+            .map(|loaded| (loaded.weights, None))
+    } else {
+        load_model_weights_with_raw(&gguf, &mut reader)
+    };
+    let (weights, raw_layers) = loaded.map_err(|e| format!("Error loading weights: {e}"))?;
 
     let mut model = Model::new(config, weights);
     // Packed weights drive the int8 SIMD matvec kernels; without them every
@@ -197,6 +209,7 @@ fn load_model_from_path(
             model.set_raw_weights(raw);
             eprintln!("Quantized layer weights attached");
         }
+        None if gemma4 => eprintln!("Weights stay memory-mapped where possible"),
         None if model.has_own_graph() => {}
         None => eprintln!("Layer weights stay f32 (no uniformly packed format)"),
     }
@@ -210,9 +223,12 @@ fn load_model_from_path(
     // Load tokenizer: prefer external tokenizer.json, fall back to GGUF vocab
     let tokenizer = if let Some(path) = tokenizer_path {
         eprintln!("Loading tokenizer from {path}...");
-        let bpe =
-            BpeTokenizer::from_file(path).map_err(|e| format!("Error loading tokenizer: {e}"))?;
-        TokenizerState::Bpe(bpe)
+        let loaded = if gemma4 {
+            Gemma4Tokenizer::from_file(path).map(TokenizerState::Gemma4)
+        } else {
+            BpeTokenizer::from_file(path).map(TokenizerState::Bpe)
+        };
+        loaded.map_err(|e| format!("Error loading tokenizer: {e}"))?
     } else {
         match GgufTokenizer::from_gguf(&gguf).map_err(|e| format!("No tokenizer available: {e}"))? {
             GgufTokenizer::ByteLevelBpe(bpe) => {
@@ -223,6 +239,13 @@ fn load_model_from_path(
                     bpe.eos_token_id()
                 );
                 TokenizerState::Bpe(bpe)
+            }
+            GgufTokenizer::Gemma4(bpe) => {
+                eprintln!(
+                    "Using GGUF-embedded Gemma 4 BPE ({} tokens)",
+                    bpe.vocab_size()
+                );
+                TokenizerState::Gemma4(bpe)
             }
             GgufTokenizer::SentencePiece(vocab) => {
                 eprintln!(
@@ -418,6 +441,7 @@ fn single_token(tokenizer: &TokenizerState, text: &str) -> Option<u32> {
             .filter(|ids| ids.len() == 1)
             .map(|ids| ids[0]),
         TokenizerState::Gguf(vocab) => vocab.encode_token(text),
+        TokenizerState::Gemma4(bpe) => bpe.token_id(text),
     }
 }
 
@@ -459,6 +483,7 @@ fn constraint_vocab(
         .get_or_init(|| {
             Arc::new(TokenBytes::new(match tokenizer {
                 TokenizerState::Bpe(bpe) => bpe.token_bytes_table(len),
+                TokenizerState::Gemma4(bpe) => bpe.token_bytes_table(len),
                 TokenizerState::Gguf(vocab) => {
                     use flare_loader::tokenizer::TokenType;
                     let skip: Vec<bool> = vocab
@@ -746,6 +771,10 @@ fn encode_prompt(text: &str, tokenizer: &TokenizerState) -> Vec<u32> {
             }
         },
         TokenizerState::Gguf(vocab) => vocab.encode(text),
+        TokenizerState::Gemma4(bpe) => bpe.encode(text).unwrap_or_else(|e| {
+            eprintln!("Tokenization error: {e}");
+            Vec::new()
+        }),
     }
 }
 
@@ -761,6 +790,7 @@ impl TextStream {
     fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
         let bytes = match tokenizer {
             TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]),
+            TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]),
             TokenizerState::Gguf(vocab) => match &vocab.nanbeige {
                 Some(nanbeige) => nanbeige.decode_bytes(&[token_id]),
                 None => return Some(vocab.decode(&[token_id])),
@@ -787,6 +817,7 @@ fn get_eos(tokenizer: &TokenizerState) -> Option<u32> {
     match tokenizer {
         TokenizerState::Bpe(bpe) => bpe.eos_token_id(),
         TokenizerState::Gguf(vocab) => vocab.eos_id,
+        TokenizerState::Gemma4(bpe) => bpe.eos_token_id(),
     }
 }
 
@@ -1073,6 +1104,66 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Characters split into byte tokens must arrive whole with every tokenizer
+    /// that has such tokens.
+    #[test]
+    fn text_stream_joins_byte_tokens() {
+        use flare_core::arch::gemma4::Gemma4Vocab;
+        use flare_loader::gguf::MetadataValue as Value;
+        use flare_loader::tokenizer::{NanbeigeTokenizer, TokenType};
+        use std::collections::HashMap;
+
+        let mut tokens = vec!["\u{2581}a".to_string()];
+        tokens.extend((0..=255u8).map(|b| format!("<0x{b:02X}>")));
+        let mut kinds = vec![1u32];
+        kinds.resize(tokens.len(), 6);
+
+        let gemma = Gemma4Tokenizer::from_gguf_vocab(Gemma4Vocab {
+            tokens: &tokens,
+            token_types: &kinds,
+            merges: &[],
+        })
+        .unwrap();
+        let strings = tokens.iter().cloned().map(Value::String).collect();
+        let gguf = GgufFile {
+            version: 3,
+            metadata: HashMap::from([
+                ("tokenizer.ggml.tokens".into(), Value::Array(strings)),
+                (
+                    "tokenizer.ggml.scores".into(),
+                    Value::Array(vec![Value::Float32(0.0); tokens.len()]),
+                ),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Value::Array(kinds.iter().copied().map(Value::Uint32).collect()),
+                ),
+            ]),
+            tensors: Vec::new(),
+            tensor_data_offset: 0,
+        };
+        let nanbeige = GgufVocab {
+            nanbeige: Some(Box::new(NanbeigeTokenizer::from_gguf(&gguf).unwrap())),
+            token_to_id: HashMap::new(),
+            scores: vec![0.0; tokens.len()],
+            token_types: vec![TokenType::Byte; tokens.len()],
+            bos_id: None,
+            eos_id: None,
+            vocab_size: tokens.len(),
+            id_to_token: tokens,
+        };
+        for tokenizer in [
+            TokenizerState::Gemma4(gemma),
+            TokenizerState::Gguf(nanbeige),
+        ] {
+            let mut stream = TextStream::default();
+            let mut push = |id| stream.push(id, &tokenizer);
+            assert_eq!(push(0).as_deref(), Some(" a"));
+            let bytes = "\u{1F600}".bytes().map(|b| u32::from(b) + 1);
+            let parts: Vec<_> = bytes.map(&mut push).collect();
+            assert_eq!(parts, [None, None, None, Some("\u{1F600}".into())]);
+        }
     }
 
     #[tokio::test]

@@ -41,6 +41,8 @@ pub enum ChatTemplate {
     Gemma,
     /// Granite 4.2 text-only template with enable_thinking=false.
     Granite,
+    /// Gemma 4 text-only template with thinking disabled (`<|turn>...<turn|>`).
+    Gemma4,
     /// LFM3 text-only template with enable_thinking=false.
     Lfm3,
     /// Nanbeige 4.3 text-only template with enable_thinking=false.
@@ -75,6 +77,7 @@ impl ChatTemplate {
             "qwen2" | "mistral" => ChatTemplate::ChatML,
             "phi3" => ChatTemplate::Phi3,
             "gemma2" => ChatTemplate::Gemma,
+            "gemma4" => ChatTemplate::Gemma4,
             "granite" => ChatTemplate::Granite,
             "lfm3" => ChatTemplate::Lfm3,
             "nanbeige" => ChatTemplate::Nanbeige,
@@ -87,6 +90,8 @@ impl ChatTemplate {
     pub fn from_gguf_template(template_str: &str, arch: &str) -> Self {
         if arch.eq_ignore_ascii_case("qwen3") {
             ChatTemplate::Qwen3
+        } else if arch.eq_ignore_ascii_case("gemma4") {
+            ChatTemplate::Gemma4
         } else if arch.eq_ignore_ascii_case("qwen35") {
             ChatTemplate::Qwen35
         } else if arch.eq_ignore_ascii_case("granite") && template_str.contains("<|im_start|>") {
@@ -124,6 +129,7 @@ impl ChatTemplate {
             ChatTemplate::Phi3 => format_phi3(messages),
             ChatTemplate::Gemma => format_gemma(messages),
             ChatTemplate::Granite => format_granite(messages),
+            ChatTemplate::Gemma4 => crate::arch::gemma4::format_gemma4(messages),
             ChatTemplate::Lfm3 => format_lfm3(messages),
             ChatTemplate::Nanbeige => crate::arch::nanbeige::chat_prompt(messages),
             ChatTemplate::Alpaca => format_alpaca(messages),

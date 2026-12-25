@@ -672,6 +672,59 @@ fn report_serializes_with_camel_case_keys() {
 }
 
 #[test]
+fn gemma4_is_native_only() {
+    let model = include_bytes!("../../tests/fixtures/gemma4/e2b-q4_0.gguf");
+    let size = Some(model.len() as u64);
+    let native = InspectOptions {
+        target: Target::Native,
+        ..InspectOptions::default()
+    };
+    let native = complete(model, size, &native);
+    assert!(native.architecture_supported && native.loadable);
+    assert_eq!(native.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(
+        native.compatibility.webgpu.status,
+        SupportLevel::Unsupported
+    );
+    // The state is rounded up to whole layers of the reported shape.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(&model[..])).unwrap();
+    let state = own_state_bytes(&gguf, native.context.estimated)
+        .unwrap()
+        .unwrap();
+    let memory = native.memory.unwrap();
+    let dims = native.dimensions.unwrap();
+    let kv_layer = 2 * dims.kv_heads * dims.head_dim * 4 * native.context.estimated;
+    assert_eq!(memory.kv_cache_bytes, state.div_ceil(kv_layer) * kv_layer);
+    // Every tensor counts once: packed as in the file, or as f32.
+    let expected: u64 = gguf
+        .tensors
+        .iter()
+        .map(|t| match crate::gguf::can_pack_for_cpu(t) {
+            true => t.byte_size(),
+            false => t.numel() * 4,
+        })
+        .sum();
+    assert_eq!(memory.weights_bytes, expected);
+    // The file is mapped, not copied.
+    assert_eq!(memory.js_staging_bytes, 0);
+
+    let browser = InspectOptions::default();
+    let report = complete(model, size, &browser);
+    assert!(!report.loadable);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    assert!(reasons.contains("memory-mapped"), "{reasons}");
+    let limited = InspectOptions {
+        wasm_limit_bytes: Some(1 << 18),
+        ..browser
+    };
+    let report = complete(model, size, &limited);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    // No advice about formats or contexts: none would make it load.
+    assert!(!reasons.contains("Q4_0"), "{reasons}");
+    assert!(report.recommendation.is_none());
+}
+
+#[test]
 fn qwen35_counts_recurrent_state_and_is_experimental() {
     let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
     let size = Some(fixture.len() as u64);

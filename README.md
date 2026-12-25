@@ -47,6 +47,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Tested, fixture only ²⁰ | Tested, Q8_0 fixture only ²⁰ | Tested, Q8_0 fixture only ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
+| Gemma 4 E2B, text only (Q4_0/F32) | Experimental: fixture tested ²¹ | Unsupported: runs on CPU ²¹ | **Unsupported**: refused at preflight ²¹ | **Unsupported**: refused at preflight ²¹ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
 | BitNet b1.58 ternary | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ |
 
@@ -192,6 +193,17 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     unless `contextLength` asks for more. FlareKit (`flare-native`) still accepts
     only Qwen3. See
     [the fixture README](flare-loader/tests/fixtures/qwen35/README.md).
+21. `flare-loader/tests/gemma4.rs` compares two small untrained fixtures with
+    pinned llama.cpp logits in `CI / Test`: F32 (every logit within 0.05, exact
+    greedy tokens) and the tensor formats of the official Q4_0 file (within 1.0,
+    a coarse check). It covers prompts longer than the sliding window, chunked
+    prompts and context reuse. **No released Gemma 4 weights have been run yet**;
+    that is an opt-in test (`GEMMA4_GGUF`, `GEMMA4_REFERENCE`). Works in
+    `flare-cli` and `flare-server`, not in `NativeEngine`. MoE variants are
+    refused; images and audio are not implemented. The loader needs a
+    memory-mapped file, so preflight refuses these models in the browser; see
+    the [survey](docs/model-survey.md#gemma-4-e2b-in-the-browser) and
+    [the fixture README](flare-loader/tests/fixtures/gemma4/README.md).
 
 ### Browsers and platforms
 
@@ -277,7 +289,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
   Native hosts can also build it from GGUF metadata when the model declares
   `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
-- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Qwen3.5 non-thinking, Granite 4.2 non-thinking, LFM3 non-thinking, Nanbeige 4.3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Qwen3.5 non-thinking, Granite 4.2 non-thinking, LFM3 non-thinking, Nanbeige 4.3 non-thinking, Phi3, Gemma, Gemma 4 non-thinking, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Tool calling](TOOLS.md): OpenAI-shaped `tools` / `tool_choice` / `tool_calls` in core, the browser SDK and the server.
   Tool names and arguments are constrained to the declared tools' schemas. Qwen3 and Llama 3.x use their official
@@ -634,7 +646,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Qwen3.5 text models on CPU and WebGPU, native and browser. A fixture matches llama.cpp, but no trained model has been compared ([survey](docs/model-survey.md))
-- [ ] Gemma 4. It needs new operators ([survey](docs/model-survey.md))
+- [ ] Gemma 4 E2B. The native CPU matches llama.cpp on small fixtures; real weights and the browser are open ([survey](docs/model-survey.md#gemma-4-e2b-in-the-browser))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))
