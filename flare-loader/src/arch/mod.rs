@@ -14,6 +14,9 @@ use flare_core::tensor::Tensor;
 use crate::gguf::{GgufError, GgufFile};
 
 mod lfm3;
+pub(crate) mod nanbeige;
+pub(crate) mod nanbeige_tokenizer;
+mod qwen35;
 
 /// Validated configuration, or `None` when `gguf` uses the shared graph (or an
 /// unknown architecture).
@@ -21,6 +24,8 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Option<ModelConfig>, GgufError> 
     // Add an arm per model: `Some("name") => name::config(gguf).map(Some)`.
     match gguf.architecture() {
         Some(lfm3::ARCHITECTURE) => lfm3::config(gguf).map(Some),
+        Some(nanbeige::ARCHITECTURE) => nanbeige::config(gguf).map(Some),
+        Some(qwen35::ARCHITECTURE) => qwen35::config(gguf).map(Some),
         _ => Ok(None),
     }
 }
@@ -30,6 +35,8 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Option<ModelConfig>, GgufError> 
 pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, GgufError> {
     match gguf.architecture() {
         Some(lfm3::ARCHITECTURE) => lfm3::state_bytes(gguf, tokens).map(Some),
+        Some(nanbeige::ARCHITECTURE) => nanbeige::state_bytes(gguf, tokens).map(Some),
+        Some(qwen35::ARCHITECTURE) => qwen35::state_bytes(gguf, tokens).map(Some),
         _ => Ok(None),
     }
 }
@@ -45,6 +52,8 @@ pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
 pub(crate) fn packed_tensors(gguf: &GgufFile) -> Result<Option<HashSet<String>>, GgufError> {
     match gguf.architecture() {
         Some(lfm3::ARCHITECTURE) => lfm3::packed_tensors(gguf).map(Some),
+        Some(nanbeige::ARCHITECTURE) => nanbeige::packed_tensors(gguf).map(Some),
+        Some(qwen35::ARCHITECTURE) => Ok(Some(qwen35::packed_tensors(gguf))),
         _ => Ok(None),
     }
 }
@@ -83,6 +92,8 @@ pub(crate) fn assemble(
 ) -> Result<Option<ModelWeights>, GgufError> {
     match gguf.architecture() {
         Some(lfm3::ARCHITECTURE) => lfm3::assemble(gguf, dense, packed).map(Some),
+        Some(nanbeige::ARCHITECTURE) => nanbeige::assemble(gguf, dense, packed).map(Some),
+        Some(qwen35::ARCHITECTURE) => qwen35::assemble(gguf, dense, packed).map(Some),
         _ => Ok(None),
     }
 }

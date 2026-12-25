@@ -15,7 +15,7 @@ use crate::kv_cache::{KvCache, QuantizedKvCache};
 use crate::tensor::Tensor;
 pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
-mod packed;
+pub(crate) mod packed;
 #[cfg(test)]
 pub(crate) use packed::dot_q6k_q8_0_scalar;
 use packed::matvec_packed_q8_stacked_into;

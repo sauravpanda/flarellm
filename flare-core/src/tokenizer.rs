@@ -65,10 +65,14 @@ struct AddedToken {
 // ---------------------------------------------------------------------------
 
 /// Explicit tokenizer.json pipelines are deliberately limited to the independently
-/// tested SmolLM2, Qwen3, Llama 3 and Granite 4.2 sequences. Missing/null retains the historical whole-chunk BPE.
+/// tested SmolLM2, Qwen3, Qwen3.5, Llama 3 and Granite 4.2 sequences. Missing/null retains the historical whole-chunk BPE.
 enum PreTokenizer {
     Legacy,
     Qwen3 {
+        split: regex::Regex,
+    },
+    /// Qwen3.5: Qwen3's pipeline, but combining marks stay with the letters.
+    Qwen35 {
         split: regex::Regex,
     },
     /// Llama 3.x: Qwen's split with digits in runs of up to three, no NFC, and
@@ -92,6 +96,8 @@ const GPT2_BYTE_LEVEL: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s
 
 const QWEN_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+const QWEN35_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 const LLAMA3_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 impl PreTokenizer {
@@ -114,6 +120,9 @@ impl PreTokenizer {
         };
         if is_split(QWEN_SPLIT) {
             return Self::qwen3();
+        }
+        if is_split(QWEN35_SPLIT) {
+            return Self::qwen35();
         }
         if is_split(LLAMA3_SPLIT) {
             return Self::llama3();
@@ -145,6 +154,13 @@ impl PreTokenizer {
     fn qwen3() -> Result<Self, TokenizerError> {
         Ok(Self::Qwen3 {
             split: Self::compile_split(QWEN_SPLIT)?,
+        })
+    }
+
+    /// Qwen3.5 split regex followed by ByteLevel without its own regex.
+    fn qwen35() -> Result<Self, TokenizerError> {
+        Ok(Self::Qwen35 {
+            split: Self::compile_split(QWEN35_SPLIT)?,
         })
     }
 
@@ -182,7 +198,7 @@ impl PreTokenizer {
     }
 
     fn pieces<'a>(&self, text: &'a str) -> Vec<&'a str> {
-        if let Self::Qwen3 { split } | Self::Llama3 { split } = self {
+        if let Self::Qwen3 { split } | Self::Qwen35 { split } | Self::Llama3 { split } = self {
             let mut pieces = Vec::new();
             let mut offset = 0;
             while let Some(captures) = split.captures_at(text, offset) {
@@ -418,12 +434,13 @@ impl BpeTokenizer {
             // Add to id_to_token so decoding works
             id_to_token.insert(at.id, at.content.clone());
 
-            // Qwen3, Llama 3 and Granite match every added token whole, as the HF
+            // Qwen3, Qwen3.5, Llama 3 and Granite match every added token whole, as the HF
             // tokenizer does (e.g. Granite's non-special `<think>`).
             if at.special
                 || matches!(
                     pre_tokenizer,
                     PreTokenizer::Qwen3 { .. }
+                        | PreTokenizer::Qwen35 { .. }
                         | PreTokenizer::Llama3 { .. }
                         | PreTokenizer::ByteLevel { .. }
                 )
@@ -441,7 +458,10 @@ impl BpeTokenizer {
             }
         }
 
-        if matches!(pre_tokenizer, PreTokenizer::Qwen3 { .. }) {
+        if matches!(
+            pre_tokenizer,
+            PreTokenizer::Qwen3 { .. } | PreTokenizer::Qwen35 { .. }
+        ) {
             eos_id = special_tokens.get("<|im_end|>").copied();
         } else if matches!(pre_tokenizer, PreTokenizer::Llama3 { .. }) {
             // Base and instruct models share this file, which does not say which
@@ -476,19 +496,20 @@ impl BpeTokenizer {
     ///
     /// Supported `tokenizer.ggml.pre` values are those with reference-tested
     /// pipelines: `"smollm"` (SmolLM/SmolLM2), `"qwen2"` (Qwen2/2.5/3, with
-    /// NFC normalization as in their HF tokenizers), `"llama-bpe"` (Llama 3.x) and
-    /// `"lfm2"` (LFM3, the same pipeline). Anything else is a load
+    /// NFC normalization as in their HF tokenizers), `"qwen35"` (Qwen3.5, likewise),
+    /// `"llama-bpe"` (Llama 3.x) and `"lfm2"` (LFM3, the same pipeline). Anything else is a load
     /// error rather than silently mis-tokenizing. Tokens typed control (3) or
     /// user-defined (4) are matched whole and never split by BPE.
     pub fn from_gguf_vocab(vocab: GgufBpeVocab<'_>) -> Result<Self, TokenizerError> {
         let (pre_tokenizer, normalize_nfc) = match vocab.pre {
             "smollm" => (PreTokenizer::digits_byte_level()?, false),
             "qwen2" => (PreTokenizer::qwen3()?, true),
+            "qwen35" => (PreTokenizer::qwen35()?, true),
             // Liquid's files say "lfm2" for LFM3 too; llama.cpp maps it to Llama 3.
             "llama-bpe" | "lfm2" => (PreTokenizer::llama3()?, false),
             other => {
                 return Err(TokenizerError::LoadError(format!(
-                    "unsupported GGUF byte-level BPE pre-tokenizer {other:?} (supported: \"smollm\", \"qwen2\", \"llama-bpe\", \"lfm2\"); pass a tokenizer.json instead"
+                    "unsupported GGUF byte-level BPE pre-tokenizer {other:?} (supported: \"smollm\", \"qwen2\", \"qwen35\", \"llama-bpe\", \"lfm2\"); pass a tokenizer.json instead"
                 )))
             }
         };

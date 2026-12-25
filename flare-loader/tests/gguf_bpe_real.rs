@@ -2,7 +2,9 @@
 //! exactly like the model's Hugging Face `tokenizer.json`.
 //!
 //! Set `SMOLLM2_GGUF` and `SMOLLM2_TOKENIZER_JSON` (and/or `QWEN3_GGUF` with
-//! `QWEN3_TOKENIZER_JSON`, `LLAMA32_Q4KM_GGUF` with `LLAMA32_TOKENIZER_JSON`) and run with `--ignored`.
+//! `QWEN3_TOKENIZER_JSON`, `LLAMA32_Q4KM_GGUF` with `LLAMA32_TOKENIZER_JSON`,
+//! `QWEN35_GGUF` with `QWEN35_TOKENIZER_JSON`) and run with `--ignored`. The GGUF
+//! header is enough: a file cut off after its tensor table works too.
 
 use std::{fs::File, io::BufReader};
 
@@ -62,4 +64,10 @@ fn real_qwen3_gguf_matches_tokenizer_json() {
 #[ignore = "requires a local Llama 3.2 GGUF and tokenizer.json"]
 fn real_llama32_gguf_matches_tokenizer_json() {
     check("LLAMA32_Q4KM_GGUF", "LLAMA32_TOKENIZER_JSON");
+}
+
+#[test]
+#[ignore = "requires a local Qwen3.5 GGUF and tokenizer.json"]
+fn real_qwen35_gguf_matches_tokenizer_json() {
+    check("QWEN35_GGUF", "QWEN35_TOKENIZER_JSON");
 }

@@ -43,6 +43,8 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested, fixture only ¹⁵ | Experimental: fixture only ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ |
+| Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Unsupported: CPU fallback ¹⁹ | Tested, fixture only ¹⁹ | Unsupported: rejected ¹⁹ |
+| Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Unsupported: CPU fallback ²⁰ | Tested, Q8_0 fixture only ²⁰ | Unsupported: rejected ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
@@ -163,6 +165,30 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     official 1.7B weights were not run, only their file headers and tokenizer
     were checked, so preflight says experimental. The weights have a
     revenue-limited license. See [LFM3.md](LFM3.md).
+19. `flare-loader/tests/nanbeige.rs` checks two untrained Nanbeige-convention
+    fixtures, one with Q8_0 layers and one with the official Q4_K_M type mix,
+    against pinned llama.cpp logits and greedy tokens on native CPU in CI. The
+    packaged browser runner repeats this on WASM CPU. Token IDs are checked
+    against Hugging Face, including non-ASCII text. **The official 3B weights
+    have not been run**, natively or in a browser: only their header and
+    vocabulary were checked, so preflight says experimental. An opt-in test
+    (`NANBEIGE_GGUF`) is ready for them. The official Q4_K_M file needs an
+    estimated 3.2 GiB of WASM memory at 512 tokens, under the 4 GiB limit; the SDK
+    refuses contexts above 2048. WebGPU is refused. See
+    [the fixture README](flare-loader/tests/fixtures/nanbeige/README.md).
+20. `flare-loader/tests/qwen35.rs` checks a fixture with Gated DeltaNet and
+    gated full-attention layers, partial rotary positions, a tied output and an
+    unused MTP block against 16 steps of pinned llama.cpp logits, with Q8_0 and
+    with F32 weights. The packaged browser runner repeats the Q8_0 run on WASM
+    CPU on each load path, but not the F32 run. Tokenizer IDs and the
+    non-thinking template match Hugging Face on 99 texts. **No trained Qwen3.5
+    model has been run**: the opt-in test (`QWEN35_GGUF`) is ready but unused, so
+    preflight says experimental. Images, MTP and thinking mode are not supported.
+    The recurrent state cannot be shortened, so only a prompt that extends the
+    whole previous context reuses it. The browser caps context at 512 tokens
+    unless `contextLength` asks for more. FlareKit (`flare-native`) still accepts
+    only Qwen3. See
+    [the fixture README](flare-loader/tests/fixtures/qwen35/README.md).
 
 ### Browsers and platforms
 
@@ -248,7 +274,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
   Native hosts can also build it from GGUF metadata when the model declares
   `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
-- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, LFM3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Qwen3.5 non-thinking, Granite 4.2 non-thinking, LFM3 non-thinking, Nanbeige 4.3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Tool calling](TOOLS.md): OpenAI-shaped `tools` / `tool_choice` / `tool_calls` in core, the browser SDK and the server.
   Tool names and arguments are constrained to the declared tools' schemas. Qwen3 and Llama 3.x use their official
@@ -583,6 +609,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
 - [x] Liquid LFM3 text architecture on CPU and WebGPU, native and browser, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
+- [x] Nanbeige 4.3 architecture on native and WASM CPU, tested on fixtures; the official 3B weights were not run ([survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API
 - [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths
@@ -603,7 +630,8 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
-- [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet) and Gemma 4. They need new operators ([survey](docs/model-survey.md))
+- [ ] Qwen3.5 text models on native and WASM CPU. A fixture matches llama.cpp, but no trained model has been compared, and there is no GPU path ([survey](docs/model-survey.md))
+- [ ] Gemma 4. It needs new operators ([survey](docs/model-survey.md))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))

@@ -32,12 +32,16 @@ try {
   await cp(join(source, 'tests/browser/layer-formats.mjs'), join(consumer, 'layer-formats.mjs'));
   await cp(join(source, 'tests/browser/lfm3-reference.mjs'), join(consumer, 'lfm3-reference.mjs'));
   await cp(join(source, '../flare-loader/tests/fixtures/lfm3'), join(consumer, 'lfm3-reference'), { recursive: true });
+  await cp(join(source, 'tests/browser/nanbeige-reference.mjs'), join(consumer, 'nanbeige-reference.mjs'));
+  await cp(join(source, '../flare-loader/tests/fixtures/nanbeige'), join(consumer, 'nanbeige-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/rope'), join(consumer, 'rope-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/qwen3'), join(consumer, 'qwen3-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/granite'), join(consumer, 'granite-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/qwen2'), join(consumer, 'qwen2-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/q4km'), join(consumer, 'q4km-reference'), { recursive: true });
+  await cp(join(source, '../flare-loader/tests/fixtures/qwen35'), join(consumer, 'qwen35-reference'), { recursive: true });
   await cp(join(source, '../flare-core/tests/fixtures/qwen3'), join(consumer, 'qwen3-tokenizer'), { recursive: true });
+  await cp(join(source, '../flare-core/tests/fixtures/qwen35'), join(consumer, 'qwen35-tokenizer'), { recursive: true });
   await cp(join(source, 'tests/browser/fixture.json'), join(consumer, 'fixture.json'));
   await cp(join(source, 'tests/browser/gpu-regression.mjs'), join(consumer, 'gpu-regression.mjs'));
   await cp(join(source, 'tests/browser/probe-worker.mjs'), join(consumer, 'probe-worker.mjs'));

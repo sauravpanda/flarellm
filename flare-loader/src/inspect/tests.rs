@@ -27,6 +27,10 @@ impl Builder {
         self.key(key, 4).extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn f32(mut self, key: &str, v: f32) -> Self {
+        self.key(key, 6).extend_from_slice(&v.to_le_bytes());
+        self
+    }
     fn string(mut self, key: &str, v: &str) -> Self {
         put_str(self.key(key, 8), v);
         self
@@ -410,6 +414,102 @@ fn over_budget_recommends_context_then_quantization() {
     assert!(rec.quantization.is_none() && rec.context_length.is_none());
 }
 
+/// The header of Nanbeige 4.3 3B (22 layers, run twice) with Q4_K layers.
+fn nanbeige_3b(loops: u32) -> Builder {
+    const Q6_K: u32 = 14;
+    let mut b = Builder::new()
+        .string("general.architecture", "nanbeige")
+        .u32("nanbeige.block_count", 22)
+        .u32("nanbeige.num_loops", loops)
+        .u32("nanbeige.context_length", 524_288)
+        .u32("nanbeige.embedding_length", 3072)
+        .u32("nanbeige.feed_forward_length", 10752)
+        .u32("nanbeige.attention.head_count", 48)
+        .u32("nanbeige.attention.head_count_kv", 8)
+        .u32("nanbeige.attention.key_length", 128)
+        .f32("nanbeige.rope.freq_base", 1.2e8)
+        .f32("nanbeige.attention.layer_norm_rms_epsilon", 1e-5)
+        .strings("tokenizer.ggml.tokens", &["a"])
+        .string("tokenizer.ggml.model", "llama")
+        .tensor("token_embd.weight", &[3072, 166_144], Q4_K)
+        .tensor("output.weight", &[3072, 166_144], Q6_K)
+        .tensor("output_norm.weight", &[3072], F32);
+    for i in 0..22 {
+        for (name, dims, ty) in [
+            ("attn_norm", vec![3072], F32),
+            ("attn_q", vec![3072, 6144], Q4_K),
+            ("attn_k", vec![3072, 1024], Q4_K),
+            ("attn_v", vec![3072, 1024], Q4_K),
+            ("attn_output", vec![6144, 3072], Q4_K),
+            ("ffn_norm", vec![3072], F32),
+            ("ffn_gate", vec![3072, 10752], Q4_K),
+            ("ffn_up", vec![3072, 10752], Q4_K),
+            ("ffn_down", vec![10752, 3072], Q4_K),
+        ] {
+            b = b.tensor(&format!("blk.{i}.{name}.weight"), &dims, ty);
+        }
+    }
+    b
+}
+
+#[test]
+fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
+    let (header, size) = nanbeige_3b(2).build();
+    let options = InspectOptions::default();
+    let r = complete(&header, Some(size), &options);
+    assert_eq!(r.dimensions.map(|d| d.layers), Some(22));
+    assert_eq!(r.context.engine_default, 512);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    let memory = r.memory.expect("memory");
+    // 352 KiB per token: 22 layers x 2 loops x (keys + values) x 8 x 128 x f32.
+    assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
+    // Every tensor is held as stored, once: no f32 embedding or output layer.
+    assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
+    // Loaded a tensor at a time, so the file is never in WASM memory as a whole.
+    let output = 3072 * 166_144 / 256 * 210;
+    let load = memory.wasm_peak_bytes
+        - memory.weights_bytes
+        - memory.kv_cache_bytes
+        - memory.activation_bytes;
+    assert_eq!(load, output + r.header_bytes);
+    assert!(memory.wasm_peak_bytes < memory.wasm_limit_bytes);
+
+    // A long context does not fit: the second loop's keys and values decide.
+    let long = InspectOptions {
+        context_length: Some(4096),
+        ..options.clone()
+    };
+    let r = complete(&header, Some(size), &long);
+    let memory = r.memory.expect("memory");
+    assert!(memory.wasm_peak_bytes > memory.wasm_limit_bytes);
+    assert!(memory.wasm_peak_bytes - memory.kv_cache_bytes / 2 < memory.wasm_limit_bytes);
+
+    let (header, size) = nanbeige_3b(1).build();
+    let once = complete(&header, Some(size), &options);
+    let once = once.memory.expect("memory");
+    assert_eq!(once.kv_cache_bytes, 512 * 176 * 1024);
+
+    let native = InspectOptions {
+        target: Target::Native,
+        context_length: Some(4096),
+        // The estimate applies the WASM limit to native targets too.
+        wasm_limit_bytes: Some(u64::MAX),
+        ..Default::default()
+    };
+    let (header, size) = nanbeige_3b(2).build();
+    let r = complete(&header, Some(size), &native);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    assert!(r.memory.expect("memory").fits);
+
+    // Loops outside the supported range are refused, not estimated.
+    for loops in [0, 24, u32::MAX] {
+        let (header, size) = nanbeige_3b(loops).build();
+        let r = complete(&header, Some(size), &options);
+        assert!(!r.loadable && r.memory.is_none(), "{loops}");
+    }
+}
+
 #[test]
 fn gpu_limits_downgrade_webgpu() {
     let (header, size) = llama(Q8_0).build();
@@ -569,4 +669,54 @@ fn report_serializes_with_camel_case_keys() {
             .expect("options parse");
     assert_eq!(options.context_length, Some(512));
     assert_eq!(options.kv_dtype, Some(KvDtype::F16));
+}
+
+#[test]
+fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
+    let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
+    let size = Some(fixture.len() as u64);
+    let options = InspectOptions {
+        context_length: Some(100),
+        ..Default::default()
+    };
+    let r = complete(fixture, size, &options);
+    assert_eq!(r.architecture.as_deref(), Some("qwen35"));
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen35 WebGPU"));
+    assert_eq!(r.quantization.dominant, "Q8_0");
+    // The fixture has no vocabulary. No matrix is reported as f32 or converted.
+    assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);
+    // Only one of the four layers stores keys and values: 2 heads of 32 floats.
+    // The other three keep 3 convolution rows and 4 heads of 32 x 32. The
+    // estimate rounds the sum up to whole K/V layers.
+    let memory = r.memory.unwrap();
+    let kv_layer = 2 * 2 * 32 * 4 * 100u64;
+    let state = kv_layer + 3 * (3 * 256 + 4 * 32 * 32) * 4;
+    assert_eq!(memory.kv_cache_bytes, state.div_ceil(kv_layer) * kv_layer);
+    // The tied embedding counts once, packed; only small tensors are f32.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    let (packed, dense): (Vec<_>, Vec<_>) = gguf
+        .tensors
+        .iter()
+        .partition(|t| crate::gguf::can_pack_for_cpu(t));
+    assert!(packed.iter().any(|t| t.name == "token_embd.weight"));
+    assert!(gguf.find_tensor("output.weight").is_none());
+    let packed: u64 = packed.iter().map(|t| t.byte_size()).sum();
+    let dense: u64 = dense.iter().map(|t| t.numel() * 4).sum();
+    assert_eq!(memory.weights_bytes, packed + dense);
+
+    let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    gguf.metadata.insert(
+        "qwen35.context_length".into(),
+        MetadataValue::Uint32(262_144),
+    );
+    let r = build_report(&gguf, size, &InspectOptions::default()).unwrap();
+    assert_eq!(r.context.engine_default, 512);
+
+    // An unusable model is a reason, not a failed inspection.
+    gguf.tensors.retain(|t| t.name != "blk.1.ssm_a");
+    let r = build_report(&gguf, None, &InspectOptions::default()).unwrap();
+    assert!(!r.loadable);
+    assert!(r.compatibility.cpu.reasons[0].contains("blk.1.ssm_a"));
 }

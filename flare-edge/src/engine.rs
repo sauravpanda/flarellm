@@ -312,6 +312,7 @@ mod tests {
         EdgeEngine {
             model: Model::new(gguf.to_model_config().unwrap(), weights),
             vocab: GgufVocab {
+                nanbeige: None,
                 token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
                 scores: vec![0.0; id_to_token.len()],
                 token_types: vec![TokenType::Normal; id_to_token.len()],

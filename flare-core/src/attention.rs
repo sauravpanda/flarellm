@@ -46,7 +46,7 @@ fn fma(a: f32, b: f32, c: f32) -> f32 {
 
 /// `o += p * v`
 #[inline(always)]
-fn axpy(o: &mut [f32], p: f32, v: &[f32]) {
+pub(crate) fn axpy(o: &mut [f32], p: f32, v: &[f32]) {
     for (o, &v) in o.iter_mut().zip(v) {
         *o = fma(p, v, *o);
     }
@@ -58,7 +58,7 @@ fn axpy(o: &mut [f32], p: f32, v: &[f32]) {
 // Rust 1.88; the MSRV is 1.85. `unknown_lints` keeps older clippy quiet.
 #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 #[inline(always)]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len();
     let b = &b[..n];
     let mut acc = [0.0f32; LANES];
@@ -101,7 +101,7 @@ fn axpy4(o: &mut [f32], p: [f32; 4], v: [&[f32]; 4]) {
 }
 
 #[inline(always)]
-fn scale_in_place(o: &mut [f32], s: f32) {
+pub(crate) fn scale_in_place(o: &mut [f32], s: f32) {
     for o in o.iter_mut() {
         *o *= s;
     }
