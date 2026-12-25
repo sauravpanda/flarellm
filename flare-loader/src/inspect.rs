@@ -440,6 +440,12 @@ fn tensor_elements(t: &TensorInfo) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Bytes of state a model with its own graph keeps after `tokens` tokens. `None`
+/// for other models, whose K/V size follows from their configuration.
+pub fn own_state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, GgufError> {
+    crate::arch::state_bytes(gguf, tokens)
+}
+
 fn build_report(
     gguf: &GgufFile,
     file_size: Option<u64>,
@@ -717,6 +723,12 @@ fn build_report(
                 "Qwen3.5 was checked with a small reference model, not with trained weights",
             );
         }
+        if config.architecture == Architecture::Nanbeige {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Nanbeige was checked with small reference models, not with the official weights",
+            );
+        }
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -789,6 +801,7 @@ fn build_report(
                         | Architecture::Qwen35
                         | Architecture::Granite
                         | Architecture::Lfm3
+                        | Architecture::Nanbeige
                 )
             {
                 ctx.min(512)

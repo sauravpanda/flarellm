@@ -43,6 +43,8 @@ pub enum ChatTemplate {
     Granite,
     /// LFM3 text-only template with enable_thinking=false.
     Lfm3,
+    /// Nanbeige 4.3 text-only template with enable_thinking=false.
+    Nanbeige,
     /// Alpaca-style format
     Alpaca,
     /// Raw — no formatting, just concatenate content
@@ -75,6 +77,7 @@ impl ChatTemplate {
             "gemma2" => ChatTemplate::Gemma,
             "granite" => ChatTemplate::Granite,
             "lfm3" => ChatTemplate::Lfm3,
+            "nanbeige" => ChatTemplate::Nanbeige,
             _ => ChatTemplate::ChatML,
         }
     }
@@ -90,6 +93,8 @@ impl ChatTemplate {
             ChatTemplate::Granite
         } else if arch.eq_ignore_ascii_case("lfm3") && template_str.contains("<|im_start|>") {
             ChatTemplate::Lfm3
+        } else if arch.eq_ignore_ascii_case("nanbeige") && template_str.contains("<|im_start|>") {
+            ChatTemplate::Nanbeige
         } else if template_str.contains("<|im_start|>") && template_str.contains(QWEN25_SYSTEM) {
             ChatTemplate::Qwen2
         } else if template_str.contains("<|im_start|>") {
@@ -120,6 +125,7 @@ impl ChatTemplate {
             ChatTemplate::Gemma => format_gemma(messages),
             ChatTemplate::Granite => format_granite(messages),
             ChatTemplate::Lfm3 => format_lfm3(messages),
+            ChatTemplate::Nanbeige => crate::arch::nanbeige::chat_prompt(messages),
             ChatTemplate::Alpaca => format_alpaca(messages),
             ChatTemplate::Raw => format_raw(messages),
         }
