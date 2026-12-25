@@ -330,7 +330,7 @@ fn dot_q4_1_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
 // i8 scales[8n + 2k] / [8n + 2k + 1] for its first / second 16 weights.
 
 /// Scalar Q6_K × Q8_0 dot product for one row of `blocks` super-blocks.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))] // tests; non-NEON targets
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "wasm32"), allow(dead_code))] // tests; targets without SIMD
 pub(crate) fn dot_q6k_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
     let mut sum = 0.0f32;
     for b in 0..blocks {
@@ -455,6 +455,73 @@ unsafe fn dot_q6k_q8_0_neon_impl<const SDOT: bool>(
     sum
 }
 
+/// WASM SIMD128 Q6_K × Q8_0 dot product, block by block as the scalar kernel.
+///
+/// # Safety
+/// simd128. As [`dot_q6k_q8_0_scalar`], `row` must hold `blocks * 210` bytes,
+/// `xs` `blocks * 8` scales and `xq` `blocks * 256` quants.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_q6k_q8_0_simd128(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+    use core::arch::wasm32::*;
+    let m4 = u8x16_splat(0x0F);
+    let m3 = u8x16_splat(0x03);
+    let m32 = i8x16_splat(32);
+    let load = |p: *const u8| v128_load(p as *const v128);
+    let mut sum = 0.0f32;
+    for b in 0..blocks {
+        let blk = row.as_ptr().add(b * Q6K_BLOCK_BYTES);
+        let scales = blk.add(192) as *const i8;
+        let d = f16_to_f32_inline(u16::from_le_bytes([*blk.add(208), *blk.add(209)]));
+        let mut bsum = 0.0f32;
+        for n in 0..2 {
+            // Scaled integer dot of 16 weights, in four lanes. A 6-bit weight
+            // times an i8 is at most 32 * 128, so adding two products in i16
+            // cannot overflow.
+            let dot = |low: v128, high: v128, k: usize, half: usize| {
+                let w = i8x16_sub(v128_or(low, i8x16_shl(v128_and(high, m3), 4)), m32);
+                let xi = b * 8 + n * 4 + k;
+                let x = v128_load(xq.as_ptr().add(xi * Q8_0_BLOCK_SIZE + half * 16) as *const v128);
+                let pairs = i16x8_add(i16x8_extmul_low_i8x16(w, x), i16x8_extmul_high_i8x16(w, x));
+                let scale = *scales.add(n * 8 + 2 * k + half) as i32;
+                i32x4_mul(i32x4_extadd_pairwise_i16x8(pairs), i32x4_splat(scale))
+            };
+            let ql = blk.add(n * 64);
+            let qh = blk.add(128 + n * 32);
+            let (ql0, ql1) = (load(ql), load(ql.add(16)));
+            let (ql2, ql3) = (load(ql.add(32)), load(ql.add(48)));
+            let (qh0, qh1) = (load(qh), load(qh.add(16)));
+            let quarters = [
+                i32x4_add(
+                    dot(v128_and(ql0, m4), qh0, 0, 0),
+                    dot(v128_and(ql1, m4), qh1, 0, 1),
+                ),
+                i32x4_add(
+                    dot(v128_and(ql2, m4), u8x16_shr(qh0, 2), 1, 0),
+                    dot(v128_and(ql3, m4), u8x16_shr(qh1, 2), 1, 1),
+                ),
+                i32x4_add(
+                    dot(u8x16_shr(ql0, 4), u8x16_shr(qh0, 4), 2, 0),
+                    dot(u8x16_shr(ql1, 4), u8x16_shr(qh1, 4), 2, 1),
+                ),
+                i32x4_add(
+                    dot(u8x16_shr(ql2, 4), u8x16_shr(qh0, 6), 3, 0),
+                    dot(u8x16_shr(ql3, 4), u8x16_shr(qh1, 6), 3, 1),
+                ),
+            ];
+            for (k, &v) in quarters.iter().enumerate() {
+                let isum = i32x4_extract_lane::<0>(v)
+                    + i32x4_extract_lane::<1>(v)
+                    + i32x4_extract_lane::<2>(v)
+                    + i32x4_extract_lane::<3>(v);
+                bsum += *xs.get_unchecked(b * 8 + n * 4 + k) * isum as f32;
+            }
+        }
+        sum += d * bsum;
+    }
+    sum
+}
+
 #[inline]
 fn dot_q6k_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -463,7 +530,15 @@ fn dot_q6k_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
         // dispatched; NEON is baseline on aarch64.
         unsafe { dot_q6k_q8_0_neon(row, xs, xq, blocks) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with simd128; lengths are checked as above.
+        unsafe { dot_q6k_q8_0_simd128(row, xs, xq, blocks) }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         dot_q6k_q8_0_scalar(row, xs, xq, blocks)
     }
@@ -822,6 +897,7 @@ mod tests {
     }
 
     /// Random weight bytes with small positive scales, `cols` = 512.
+    #[cfg(not(target_arch = "wasm32"))]
     fn random_weight(format: WeightFormat, rows: usize, rng: &mut Lcg) -> RawWeight {
         let cols = 512;
         let row_bytes = packed_row_bytes(format, cols).unwrap();
@@ -848,6 +924,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     const FORMATS: [WeightFormat; 5] = [
         WeightFormat::Q8_0,
         WeightFormat::Q4_0,
@@ -856,6 +933,7 @@ mod tests {
         WeightFormat::Q6K,
     ];
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn bits(values: &[f32]) -> Vec<u32> {
         values.iter().map(|v| v.to_bits()).collect()
     }
