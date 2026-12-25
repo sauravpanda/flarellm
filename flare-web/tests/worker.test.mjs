@@ -24,7 +24,7 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
     set_rng_seed: seed => calls.push(['seed', seed]),
     begin_stream_chunked: (...args) => { calls.push(['prefill', ...args]); prefilled = 0; },
     begin_stream_reusing: (...args) => { calls.push(['prefill', ...args]); prefilled = 0; return overrides.reused ?? 0; },
-    prefill_step: chunk => { calls.push(['step', chunk]); prefilled += chunk; return prefilled >= prefillLength; },
+    prefill_step_async: async chunk => { calls.push(['step', chunk]); prefilled += chunk; return prefilled >= prefillLength; },
     next_token_async: async () => cursor++,
     get stream_done() { return cursor === 3; },
     decode_token_chunk: id => ['a', 'b', 'c'][id], flush_decode: () => '', stream_stop_reason: 'length',

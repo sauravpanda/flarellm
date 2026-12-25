@@ -89,7 +89,36 @@ SDK's cancellable prefill against one pass). Output:
 
 TTFT in the SDK rows includes tokenization, the chat template and the SDK's
 chunked prefill; engine and native rows start from token IDs. With
-`backend: 'webgpu'` the SDK prefills on the CPU and decodes on the GPU.
+`backend: 'webgpu'` the SDK prefills and decodes on the GPU.
+
+### GPU prefill (#510), provisional
+
+Measured on 2026-12-24 on an M1 Max that was busy with other work (load average
+above 200), so read these as rough ratios. A clean run is still to come.
+
+Chromium 145, Metal WebGPU, SmolLM2-135M Q8_0, engine API with the SDK's chunk
+sizing, before and after interleaved. Each value is the median of three runs;
+ranges span two rounds:
+
+| Prompt | Time to first token, CPU prefill (before) | GPU prefill (after) |
+|---|---|---|
+| 32 tokens | 174–176 ms | 35 ms |
+| 128 tokens | 774–840 ms | 57 ms |
+| 512 tokens | 3.6–3.7 s | 218–223 ms |
+
+The generated tokens were the same, and decode time per token did not change
+beyond noise.
+
+Native `flare-bench` prefill, tok/s, GPU (wgpu) against the CPU path (8 threads):
+
+| Model | Prompt | CPU | GPU |
+|---|---|---|---|
+| Llama-3.2-1B Q8_0 | 32 / 128 / 512 | 259 / 294 / 353 | 330 / 361 / 302 |
+| Llama-3.2-1B Q4_K_M | 32 / 128 / 512 | 226 / 322 / 133 | 439 / 484 / 452 |
+
+The CPU numbers suffer most from the other work on the machine: an earlier run
+recorded 509 (Q8_0) and 456 (Q4_K_M) tok/s at 512 tokens. On an idle M1 Max the
+native CPU may therefore match or beat the GPU on long prompts.
 
 ### Peak memory: method and limits
 

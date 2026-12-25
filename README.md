@@ -83,9 +83,9 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    llama.cpp reference fixture and a lifecycle fixture. A real SmolLM2-360M
    Q8_0 run (ten decisions match llama.cpp) is a manual, opt-in check
    ([tests/browser/README.md](flare-web/tests/browser/README.md)).
-4. The weekly SwiftShader job compares WebGPU decode logits with CPU (f16 and
-   forced-f32 KV) and runs fault regressions. **Prefill runs on CPU.** WebGPU
-   prefill parity, other quantizations, physical GPUs in CI, and WebGPU in
+4. The SwiftShader job (weekly, and on pull requests that change the GPU path)
+   compares WebGPU prefill and decode logits with CPU (f16 and forced-f32 KV)
+   and runs fault regressions. Physical GPUs in CI and WebGPU in
    Firefox and Safari are not covered.
 5. Native and WASM CPU match a pinned llama.cpp reference on a small
    redistributable fixture in CI (`flare-loader/tests/qwen3.rs`, browser runner).
@@ -582,7 +582,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Private text-assistant example with task evaluations ([#531](../../issues/531), #548)
 
 ### Partial / experimental
-- [ ] WebGPU decode. CPU prefill is still used everywhere, and no physical-GPU CI exists ([#510](../../issues/510))
+- [ ] WebGPU prefill and decode ([#510](../../issues/510)). Llama-family models only, and no physical-GPU CI exists
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))

@@ -180,7 +180,7 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
         vendor: adapter.info?.vendor, architecture: adapter.info?.architecture,
         device: adapter.info?.device, description: adapter.info?.description },
         features: [...adapter.features], storage: adapter.limits.maxComputeWorkgroupStorageSize };
-      for (const mode of ['fixture', 'fixture-f32', 'adapter16', 'device16', 'pipeline', 'dispatch']) {
+      for (const mode of ['fixture', 'fixture-f32', 'adapter16', 'device16', 'pipeline', 'dispatch', 'dispatch-decode']) {
         const result = await workerRun(mode);
         if (mode === 'fixture') {
           report.coverage.shaderF16 = result.devices.some(device => device.features.includes('shader-f16'))

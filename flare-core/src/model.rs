@@ -27,6 +27,24 @@ pub enum ComputeError {
     Gpu(String),
 }
 
+/// Prompt tokens for a GPU-resident prefill
+/// ([`ComputeBackend::forward_prefill_gpu`]).
+#[derive(Clone, Copy, Debug)]
+pub struct GpuPrefillInput<'a> {
+    /// Token embeddings `[seq_len * dim]`, row-major.
+    pub embeddings: &'a [f32],
+    /// Position of the first token. The GPU KV cache already holds every
+    /// earlier position.
+    pub start_pos: usize,
+    pub seq_len: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    /// Rotary inverse frequencies `[head_dim / 2]`, scaling factors applied.
+    pub rope_inv_freqs: &'a [f32],
+}
+
 /// Ensure rayon's global thread pool is sized for CPU inference, not the
 /// host's total logical CPU count.
 ///
@@ -667,6 +685,31 @@ pub trait ComputeBackend: Send + Sync {
                 )
                 .await)
         })
+    }
+
+    /// GPU-resident prefill: processes every prompt token without copying
+    /// intermediate results back, writes K/V straight into the GPU KV cache
+    /// and returns the last token's logits.
+    ///
+    /// Returns `Ok(None)`, having changed nothing, when the backend cannot run
+    /// this input; the caller then uses the CPU path. On wasm32 the sync
+    /// variant always does, because a readback needs the event loop.
+    fn forward_prefill_gpu(
+        &self,
+        _input: GpuPrefillInput<'_>,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        Ok(None)
+    }
+
+    /// Async variant of [`Self::forward_prefill_gpu`], for browsers.
+    fn forward_prefill_gpu_async<'a>(
+        &'a self,
+        input: GpuPrefillInput<'a>,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Option<Vec<f32>>, ComputeError>> + 'a>,
+    > {
+        let result = self.forward_prefill_gpu(input);
+        Box::pin(async move { result })
     }
 
     /// Short identifier for this backend, used in diagnostics.
@@ -1549,6 +1592,12 @@ pub struct Model {
     /// skipping). `None` when the content is unknown. See
     /// [`Self::retain_kv_prefix`].
     kv_tokens: Option<Vec<u32>>,
+    /// First cached position that only the GPU KV cache holds, if any.
+    /// GPU-resident passes do not copy K/V back to `kv_cache`.
+    gpu_only_from: Option<usize>,
+    /// The backend was replaced mid-conversation, so its KV cache lacks the
+    /// entries cached before that.
+    gpu_kv_incomplete: bool,
     backend: Box<dyn ComputeBackend>,
     /// Pre-allocated buffers for the forward() hot path to avoid per-token
     /// heap allocations. Initialized in `new()`.
@@ -1684,6 +1733,8 @@ impl Model {
             kv_cache,
             quantized_kv_cache,
             kv_tokens: Some(Vec::new()),
+            gpu_only_from: None,
+            gpu_kv_incomplete: false,
             backend,
             forward_buffers,
             layers_loaded: None,
@@ -2079,6 +2130,7 @@ impl Model {
             backend
         };
         let old = std::mem::replace(&mut self.backend, backend);
+        self.gpu_kv_incomplete = !self.kv_cache.is_empty();
         // Cap GPU KV cache to fit within wgpu max_storage_buffer_binding_size
         // (128 MB). Each KV buffer is max_seq_len × num_kv_heads × head_dim × 4 bytes.
         let bytes_per_pos = self.config.num_kv_heads * self.config.head_dim * 4;
@@ -2129,6 +2181,8 @@ impl Model {
             qkv.clear();
         }
         self.kv_tokens = Some(Vec::new());
+        self.gpu_only_from = None;
+        self.gpu_kv_incomplete = false;
     }
 
     /// Note that a full forward pass is about to add `token` at `pos` to the
@@ -2315,6 +2369,7 @@ impl Model {
             record_decode!(self, t_gpu, gpu_forward_ms);
             if let Some(mut logits) = gpu_logits {
                 // Advance KV cache position counter
+                self.gpu_only_from.get_or_insert(self.kv_cache.len());
                 self.kv_cache.advance();
 
                 // Gemma 2: apply final logit soft-cap
@@ -2461,6 +2516,7 @@ impl Model {
                 }
             };
             if let Some(mut logits) = maybe_logits {
+                self.gpu_only_from.get_or_insert(self.kv_cache.len());
                 self.kv_cache.advance();
                 if self.config.final_logit_softcap > 0.0 {
                     let cap = self.config.final_logit_softcap;
@@ -3261,7 +3317,11 @@ impl Model {
             !tokens.is_empty(),
             "forward_prefill requires at least one token"
         );
-        self.forward_prefill_at(tokens, 0)
+        match self.prefill_resident(tokens, 0) {
+            Ok(Some(logits)) => logits,
+            Ok(None) => self.forward_prefill_at(tokens, 0),
+            Err(error) => self.prefill_after_gpu_failure(tokens, &error),
+        }
     }
 
     /// Batched prefill of the next part of a prompt, continuing from the
@@ -3281,7 +3341,41 @@ impl Model {
     /// Returns [`ModelError::InvalidConfig`] for an empty chunk and
     /// [`ModelError::ContextLengthExceeded`] when the chunk would wrap the
     /// KV ring buffer (chunked prefill needs the whole prefix in the cache).
+    /// Returns [`ModelError::GpuContextLost`] when the cached context cannot be
+    /// continued; see [`Self::forward_prefill_chunk_async`].
     pub fn forward_prefill_chunk(&mut self, tokens: &[u32]) -> Result<Tensor, ModelError> {
+        let start = self.check_prefill_chunk(tokens)?;
+        match self.prefill_resident(tokens, start) {
+            Ok(Some(logits)) => Ok(logits),
+            Ok(None) => self.prefill_chunk_on_cpu(tokens, start),
+            Err(error) if start == 0 => Ok(self.prefill_after_gpu_failure(tokens, &error)),
+            Err(error) => Err(self.discard_gpu_context(&error)),
+        }
+    }
+
+    /// Async variant of [`Self::forward_prefill_chunk`]. In browsers this is
+    /// the one that can run on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward_prefill_chunk`]. After
+    /// [`ModelError::GpuContextLost`] the cache is empty, so prefill the whole
+    /// prompt again. If the GPU failed, the model also switched to the CPU.
+    pub async fn forward_prefill_chunk_async(
+        &mut self,
+        tokens: &[u32],
+    ) -> Result<Tensor, ModelError> {
+        let start = self.check_prefill_chunk(tokens)?;
+        match self.prefill_resident_async(tokens, start).await {
+            Ok(Some(logits)) => Ok(logits),
+            Ok(None) => self.prefill_chunk_on_cpu(tokens, start),
+            Err(error) if start == 0 => Ok(self.prefill_after_gpu_failure(tokens, &error)),
+            Err(error) => Err(self.discard_gpu_context(&error)),
+        }
+    }
+
+    /// Validate a prefill chunk and return the position it starts at.
+    fn check_prefill_chunk(&self, tokens: &[u32]) -> Result<usize, ModelError> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidConfig(
                 "forward_prefill_chunk requires at least one token".into(),
@@ -3295,10 +3389,139 @@ impl Model {
                 max,
             });
         }
+        Ok(start)
+    }
+
+    fn prefill_chunk_on_cpu(&mut self, tokens: &[u32], start: usize) -> Result<Tensor, ModelError> {
+        if self.gpu_only_from.is_some() {
+            // Attention would read K/V that never reached the CPU cache.
+            self.reset();
+            return Err(ModelError::GpuContextLost(
+                "the cached context is only on the GPU".into(),
+            ));
+        }
         Ok(self.forward_prefill_at(tokens, start))
     }
 
-    /// Shared prefill body. `start_pos` is 0 for a whole-prompt prefill (the
+    /// Drop a conversation whose GPU state is unknown and continue on the CPU.
+    fn discard_gpu_context(&mut self, error: &ComputeError) -> ModelError {
+        self.set_backend(Box::new(CpuBackend));
+        self.reset();
+        ModelError::GpuContextLost(error.to_string())
+    }
+
+    /// Prefill a whole prompt on the CPU after the GPU failed to.
+    fn prefill_after_gpu_failure(&mut self, tokens: &[u32], error: &ComputeError) -> Tensor {
+        log::warn!("GPU prefill failed, continuing on the CPU: {error}");
+        self.discard_gpu_context(error);
+        self.forward_prefill_at(tokens, 0)
+    }
+
+    /// Embeddings for a GPU-resident prefill of `len` tokens at `start_pos`,
+    /// or `None` when this model or cache state needs the per-operation path.
+    fn resident_prefill_embeddings(&self, tokens: &[u32], start_pos: usize) -> Option<Vec<f32>> {
+        let config = &self.config;
+        let supported = self.backend.has_gpu_weights()
+            && self.backend.has_gpu_kv_cache()
+            // The GPU kernels have neither GELU nor the attention soft-cap.
+            && config.architecture != Architecture::Gemma2
+            && config.attn_logit_softcap == 0.0
+            && !config.moe
+            && self.quantized_kv_cache.is_none();
+        let continues = self.kv_cache.position() == start_pos
+            && self.kv_cache.len() == start_pos
+            && start_pos + tokens.len() <= config.max_seq_len
+            && !self.gpu_kv_incomplete;
+        if !supported || !continues {
+            return None;
+        }
+        let mut embeddings = vec![0.0; tokens.len() * config.hidden_dim];
+        for (row, &token) in embeddings.chunks_exact_mut(config.hidden_dim).zip(tokens) {
+            self.embed_token_into(token, row);
+        }
+        Some(embeddings)
+    }
+
+    fn gpu_prefill_input<'a>(
+        &'a self,
+        embeddings: &'a [f32],
+        start_pos: usize,
+    ) -> GpuPrefillInput<'a> {
+        let config = &self.config;
+        GpuPrefillInput {
+            embeddings,
+            start_pos,
+            seq_len: embeddings.len() / config.hidden_dim,
+            num_heads: config.num_heads,
+            num_kv_heads: config.num_kv_heads,
+            head_dim: config.head_dim,
+            rms_norm_eps: config.rms_norm_eps,
+            rope_inv_freqs: &self.rope_table.inv_freqs,
+        }
+    }
+
+    /// Prefill on the GPU with a single readback. `Ok(None)` leaves the model
+    /// unchanged and means the caller must use the per-operation path.
+    fn prefill_resident(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Option<Tensor>, ComputeError> {
+        let t_total = self.tick();
+        let Some(embeddings) = self.resident_prefill_embeddings(tokens, start_pos) else {
+            return Ok(None);
+        };
+        let logits = self
+            .backend
+            .forward_prefill_gpu(self.gpu_prefill_input(&embeddings, start_pos))?;
+        Ok(logits.map(|l| self.finish_resident_prefill(tokens, start_pos, l, t_total)))
+    }
+
+    async fn prefill_resident_async(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Option<Tensor>, ComputeError> {
+        let t_total = self.tick();
+        let Some(embeddings) = self.resident_prefill_embeddings(tokens, start_pos) else {
+            return Ok(None);
+        };
+        let logits = self
+            .backend
+            .forward_prefill_gpu_async(self.gpu_prefill_input(&embeddings, start_pos))
+            .await?;
+        Ok(logits.map(|l| self.finish_resident_prefill(tokens, start_pos, l, t_total)))
+    }
+
+    /// Account for K/V that a GPU-resident prefill wrote, and finish its logits.
+    fn finish_resident_prefill(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        mut logits: Vec<f32>,
+        t_total: Option<f64>,
+    ) -> Tensor {
+        self.gpu_only_from.get_or_insert(start_pos);
+        for (i, &token) in tokens.iter().enumerate() {
+            self.record_kv_token(token, start_pos + i);
+            self.kv_cache.advance();
+        }
+        if self.config.final_logit_softcap > 0.0 {
+            let cap = self.config.final_logit_softcap;
+            for l in &mut logits {
+                *l = (*l / cap).tanh() * cap;
+            }
+        }
+        record_phase!(self, t_total, total_ms);
+        if let Some(profile) = self.prefill_profile.as_mut() {
+            profile.seq_len = tokens.len();
+            profile.num_layers = self.config.num_layers;
+        }
+        let vocab = logits.len();
+        Tensor::from_vec(logits, &[vocab]).unwrap()
+    }
+
+    /// Per-operation prefill body. `start_pos` is 0 for a whole-prompt prefill (the
     /// historical behaviour, which ignores any cached context) or the cached
     /// length for a continuation chunk.
     fn forward_prefill_at(&mut self, tokens: &[u32], start_pos: usize) -> Tensor {
@@ -3828,480 +4051,19 @@ impl Model {
         Tensor::from_vec(logits, &[config.vocab_size]).unwrap()
     }
 
-    /// Async variant of [`Self::forward_prefill`].  Routes the per-layer
-    /// dequant matmul dispatches through
-    /// [`ComputeBackend::batched_dequant_matmul_async`] so the WebGPU
-    /// `map_async` readback can fire between projections instead of
-    /// deadlocking the JS event loop on wasm32 browsers.  Other backend
-    /// methods stay sync — they don't do GPU readback on wasm32 (the
-    /// WebGpuBackend override delegates to the CPU SIMD path), so the
-    /// mixed async/sync flow is safe.
-    ///
-    /// **Note: this method duplicates the body of `forward_prefill`.**  The
-    /// duplication is tracked in a follow-up refactor issue — factoring the
-    /// matmul dispatch into a closure parameterising both variants is the
-    /// right fix but orthogonal to unblocking GPU prefill.
+    /// Async variant of [`Self::forward_prefill`]. In browsers this is the one
+    /// that can run on the GPU, because the readback needs the event loop.
+    /// Everything the GPU cannot run uses the same CPU path as the sync variant.
     pub async fn forward_prefill_async(&mut self, tokens: &[u32]) -> Tensor {
         assert!(
             !tokens.is_empty(),
             "forward_prefill_async requires at least one token"
         );
-
-        let t_total = self.tick();
-
-        let config = self.config.clone();
-        let dim = config.hidden_dim;
-        let head_dim = config.head_dim;
-        let num_heads = config.num_heads;
-        let num_kv_heads = config.num_kv_heads;
-        let kv_dim = num_kv_heads * head_dim;
-        let q_dim = num_heads * head_dim;
-        let seq_len = tokens.len();
-
-        let t_embed = self.tick();
-        let mut x_batch: Vec<f32> = vec![0.0; seq_len * dim];
-        for (row, &tok) in x_batch.chunks_exact_mut(dim).zip(tokens) {
-            self.embed_token_into(tok, row);
+        match self.prefill_resident_async(tokens, 0).await {
+            Ok(Some(logits)) => logits,
+            Ok(None) => self.forward_prefill_at(tokens, 0),
+            Err(error) => self.prefill_after_gpu_failure(tokens, &error),
         }
-        record_phase!(self, t_embed, embed_ms);
-
-        let num_layers = config.num_layers;
-        let mut k_all: Vec<Vec<f32>> = vec![vec![0.0; seq_len * kv_dim]; num_layers];
-        let mut v_all: Vec<Vec<f32>> = vec![vec![0.0; seq_len * kv_dim]; num_layers];
-
-        for layer_idx in 0..num_layers {
-            // --- Attention block ---
-            let t_attn_norm = self.tick();
-            let normed_batch: Vec<f32> = {
-                let attn_norm: Vec<f32> = self.weights.layers[layer_idx].attn_norm.data().to_vec();
-                self.backend.batched_rmsnorm(
-                    &x_batch,
-                    &attn_norm,
-                    dim,
-                    seq_len,
-                    config.rms_norm_eps,
-                )
-            };
-            record_phase!(self, t_attn_norm, attn_norm_ms);
-
-            let use_raw = self.backend.supports_dequant_matmul() && self.raw_weights.is_some();
-            let mut q_batch = vec![0.0f32; seq_len * q_dim];
-            {
-                let q_bias: Option<Vec<f32>> = self.weights.layers[layer_idx]
-                    .attn_q_bias
-                    .as_ref()
-                    .map(|t| t.data().to_vec());
-                let k_bias: Option<Vec<f32>> = self.weights.layers[layer_idx]
-                    .attn_k_bias
-                    .as_ref()
-                    .map(|t| t.data().to_vec());
-                let v_bias: Option<Vec<f32>> = self.weights.layers[layer_idx]
-                    .attn_v_bias
-                    .as_ref()
-                    .map(|t| t.data().to_vec());
-
-                let t_qkv = self.tick();
-                // Raw-layer ownership must not straddle an .await; scope each
-                // matmul to a narrow block so the borrow of self ends before
-                // we await the returned future.
-                let q_proj = {
-                    let raw_layer_q = if use_raw {
-                        Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                    } else {
-                        None
-                    };
-                    if let Some(rw) = raw_layer_q.filter(|l| raw_weight_cpu_dispatchable(&l.wq)) {
-                        self.backend
-                            .batched_dequant_matmul_async(&rw.wq, &normed_batch, seq_len)
-                            .await
-                    } else {
-                        let wq: Vec<f32> = self.weights.layers[layer_idx].wq.data().to_vec();
-                        self.backend
-                            .batched_matmul(&wq, &normed_batch, q_dim, dim, seq_len)
-                    }
-                };
-                let k_proj = {
-                    let raw_layer_k = if use_raw {
-                        Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                    } else {
-                        None
-                    };
-                    if let Some(rw) = raw_layer_k.filter(|l| raw_weight_cpu_dispatchable(&l.wk)) {
-                        self.backend
-                            .batched_dequant_matmul_async(&rw.wk, &normed_batch, seq_len)
-                            .await
-                    } else {
-                        let wk: Vec<f32> = self.weights.layers[layer_idx].wk.data().to_vec();
-                        self.backend
-                            .batched_matmul(&wk, &normed_batch, kv_dim, dim, seq_len)
-                    }
-                };
-                let v_proj = {
-                    let raw_layer_v = if use_raw {
-                        Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                    } else {
-                        None
-                    };
-                    if let Some(rw) = raw_layer_v.filter(|l| raw_weight_cpu_dispatchable(&l.wv)) {
-                        self.backend
-                            .batched_dequant_matmul_async(&rw.wv, &normed_batch, seq_len)
-                            .await
-                    } else {
-                        let wv: Vec<f32> = self.weights.layers[layer_idx].wv.data().to_vec();
-                        self.backend
-                            .batched_matmul(&wv, &normed_batch, kv_dim, dim, seq_len)
-                    }
-                };
-                record_phase!(self, t_qkv, qkv_proj_ms);
-
-                let mut q_proj = q_proj;
-                let mut k_proj = k_proj;
-                let mut v_proj = v_proj;
-                if let Some(ref b) = q_bias {
-                    for t in 0..seq_len {
-                        let row = &mut q_proj[t * q_dim..(t + 1) * q_dim];
-                        for (qi, &bi) in row.iter_mut().zip(b.iter()) {
-                            *qi += bi;
-                        }
-                    }
-                }
-                if let Some(ref b) = k_bias {
-                    for t in 0..seq_len {
-                        let row = &mut k_proj[t * kv_dim..(t + 1) * kv_dim];
-                        for (ki, &bi) in row.iter_mut().zip(b.iter()) {
-                            *ki += bi;
-                        }
-                    }
-                }
-                if let Some(ref b) = v_bias {
-                    for t in 0..seq_len {
-                        let row = &mut v_proj[t * kv_dim..(t + 1) * kv_dim];
-                        for (vi, &bi) in row.iter_mut().zip(b.iter()) {
-                            *vi += bi;
-                        }
-                    }
-                }
-
-                let t_rope = self.tick();
-                normalize_attention_heads(
-                    &mut q_proj,
-                    self.weights.layers[layer_idx].attn_q_norm.as_ref(),
-                    head_dim,
-                    config.rms_norm_eps,
-                );
-                scale_queries(&mut q_proj, config.query_scale());
-                normalize_attention_heads(
-                    &mut k_proj,
-                    self.weights.layers[layer_idx].attn_k_norm.as_ref(),
-                    head_dim,
-                    config.rms_norm_eps,
-                );
-                let q_roped = batched_rope_with_table(
-                    self.backend.as_ref(),
-                    &self.rope_table,
-                    &q_proj,
-                    num_heads,
-                    head_dim,
-                    seq_len,
-                    0,
-                    config.rope_theta,
-                );
-                let k_roped = batched_rope_with_table(
-                    self.backend.as_ref(),
-                    &self.rope_table,
-                    &k_proj,
-                    num_kv_heads,
-                    head_dim,
-                    seq_len,
-                    0,
-                    config.rope_theta,
-                );
-                record_phase!(self, t_rope, rope_ms);
-
-                q_batch.copy_from_slice(&q_roped);
-                for t in 0..seq_len {
-                    k_all[layer_idx][t * kv_dim..(t + 1) * kv_dim]
-                        .copy_from_slice(&k_roped[t * kv_dim..(t + 1) * kv_dim]);
-                    v_all[layer_idx][t * kv_dim..(t + 1) * kv_dim]
-                        .copy_from_slice(&v_proj[t * kv_dim..(t + 1) * kv_dim]);
-                }
-            }
-
-            let t_attn = self.tick();
-            let attn_out_batch = self.backend.prefill_attention_gpu(
-                &q_batch,
-                &k_all[layer_idx],
-                &v_all[layer_idx],
-                seq_len,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                config.attn_logit_softcap,
-            );
-            record_phase!(self, t_attn, attention_ms);
-
-            // Output projection + optional post-attention norm + residual
-            {
-                let post_attn_norm: Option<Vec<f32>> = self.weights.layers[layer_idx]
-                    .post_attn_norm
-                    .as_ref()
-                    .map(|t| t.data().to_vec());
-
-                let t_attn_out = self.tick();
-                let proj_batch = {
-                    let raw_layer_o = if use_raw {
-                        Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                    } else {
-                        None
-                    };
-                    if let Some(rw) = raw_layer_o.filter(|l| raw_weight_cpu_dispatchable(&l.wo)) {
-                        self.backend
-                            .batched_dequant_matmul_async(&rw.wo, &attn_out_batch, seq_len)
-                            .await
-                    } else {
-                        let wo: Vec<f32> = self.weights.layers[layer_idx].wo.data().to_vec();
-                        self.backend
-                            .batched_matmul(&wo, &attn_out_batch, dim, q_dim, seq_len)
-                    }
-                };
-                record_phase!(self, t_attn_out, attn_out_proj_ms);
-
-                let t_resid = self.tick();
-                for t in 0..seq_len {
-                    let proj = proj_batch[t * dim..(t + 1) * dim].to_vec();
-                    let contrib = match &post_attn_norm {
-                        Some(n) => rmsnorm(&proj, n, config.rms_norm_eps),
-                        None => proj,
-                    };
-                    for i in 0..dim {
-                        x_batch[t * dim + i] += contrib[i];
-                    }
-                }
-                record_phase!(self, t_resid, residual_ms);
-            }
-
-            // --- FFN block ---
-            let t_ffn_norm = self.tick();
-            let normed_batch2: Vec<f32> = {
-                let ffn_norm: Vec<f32> = self.weights.layers[layer_idx].ffn_norm.data().to_vec();
-                self.backend
-                    .batched_rmsnorm(&x_batch, &ffn_norm, dim, seq_len, config.rms_norm_eps)
-            };
-            record_phase!(self, t_ffn_norm, ffn_norm_ms);
-
-            {
-                let inter = config.intermediate_dim;
-                let post_ffn_norm: Option<Vec<f32>> = self.weights.layers[layer_idx]
-                    .post_ffn_norm
-                    .as_ref()
-                    .map(|t| t.data().to_vec());
-
-                let down_batch = if config.moe {
-                    if let Some(ref moe_weights) = self.weights.layers[layer_idx].moe {
-                        let mut result = vec![0.0f32; seq_len * dim];
-                        for t in 0..seq_len {
-                            let x_t = &normed_batch2[t * dim..(t + 1) * dim];
-                            let out = moe_forward(
-                                x_t,
-                                moe_weights,
-                                dim,
-                                inter,
-                                config.num_experts_per_token,
-                            );
-                            result[t * dim..(t + 1) * dim].copy_from_slice(&out);
-                        }
-                        result
-                    } else {
-                        vec![0.0f32; seq_len * dim]
-                    }
-                } else {
-                    let t_gate_up = self.tick();
-                    let gate_batch = {
-                        let raw_layer_g = if use_raw {
-                            Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                        } else {
-                            None
-                        };
-                        if let Some(rw) =
-                            raw_layer_g.filter(|l| raw_weight_cpu_dispatchable(&l.w_gate))
-                        {
-                            self.backend
-                                .batched_dequant_matmul_async(&rw.w_gate, &normed_batch2, seq_len)
-                                .await
-                        } else {
-                            let w_gate: Vec<f32> =
-                                self.weights.layers[layer_idx].w_gate.data().to_vec();
-                            self.backend.batched_matmul(
-                                &w_gate,
-                                &normed_batch2,
-                                inter,
-                                dim,
-                                seq_len,
-                            )
-                        }
-                    };
-                    let up_batch = {
-                        let raw_layer_u = if use_raw {
-                            Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                        } else {
-                            None
-                        };
-                        if let Some(rw) =
-                            raw_layer_u.filter(|l| raw_weight_cpu_dispatchable(&l.w_up))
-                        {
-                            self.backend
-                                .batched_dequant_matmul_async(&rw.w_up, &normed_batch2, seq_len)
-                                .await
-                        } else {
-                            let w_up: Vec<f32> =
-                                self.weights.layers[layer_idx].w_up.data().to_vec();
-                            self.backend
-                                .batched_matmul(&w_up, &normed_batch2, inter, dim, seq_len)
-                        }
-                    };
-                    record_phase!(self, t_gate_up, gate_up_ms);
-
-                    let t_silu = self.tick();
-                    let mut ffn_hidden_batch = vec![0.0f32; seq_len * inter];
-                    for_each_row_mut(&mut ffn_hidden_batch, inter, |t, dst| {
-                        let gate_t = &gate_batch[t * inter..(t + 1) * inter];
-                        let up_t = &up_batch[t * inter..(t + 1) * inter];
-                        if config.architecture == Architecture::Gemma2 {
-                            gelu_mul_into(gate_t, up_t, dst);
-                        } else {
-                            dense_silu_mul_into(config.architecture, gate_t, up_t, dst);
-                        }
-                    });
-                    record_phase!(self, t_silu, silu_mul_ms);
-
-                    let t_down = self.tick();
-                    let down_result = {
-                        let raw_layer_d = if use_raw {
-                            Some(&self.raw_weights.as_ref().unwrap()[layer_idx])
-                        } else {
-                            None
-                        };
-                        if let Some(rw) =
-                            raw_layer_d.filter(|l| raw_weight_cpu_dispatchable(&l.w_down))
-                        {
-                            self.backend
-                                .batched_dequant_matmul_async(
-                                    &rw.w_down,
-                                    &ffn_hidden_batch,
-                                    seq_len,
-                                )
-                                .await
-                        } else {
-                            let w_down: Vec<f32> =
-                                self.weights.layers[layer_idx].w_down.data().to_vec();
-                            self.backend.batched_matmul(
-                                &w_down,
-                                &ffn_hidden_batch,
-                                dim,
-                                inter,
-                                seq_len,
-                            )
-                        }
-                    };
-                    record_phase!(self, t_down, down_ms);
-                    down_result
-                };
-
-                let t_resid_ffn = self.tick();
-                for t in 0..seq_len {
-                    let down = down_batch[t * dim..(t + 1) * dim].to_vec();
-                    let contrib = match &post_ffn_norm {
-                        Some(n) => rmsnorm(&down, n, config.rms_norm_eps),
-                        None => down,
-                    };
-                    for i in 0..dim {
-                        x_batch[t * dim + i] += contrib[i];
-                    }
-                }
-                record_phase!(self, t_resid_ffn, residual_ms);
-            }
-        }
-
-        let t_kv_write = self.tick();
-        let cache_pos = self.kv_cache.position();
-        for t in 0..seq_len {
-            for layer_idx in 0..num_layers {
-                let k_slice = &k_all[layer_idx][t * kv_dim..(t + 1) * kv_dim];
-                let v_slice = &v_all[layer_idx][t * kv_dim..(t + 1) * kv_dim];
-                self.kv_cache.write(layer_idx, k_slice, v_slice);
-                if let Some(ref mut qkv) = self.quantized_kv_cache {
-                    qkv.write(layer_idx, k_slice, v_slice);
-                }
-                self.backend.gpu_kv_write(
-                    layer_idx,
-                    cache_pos + t,
-                    num_kv_heads,
-                    head_dim,
-                    k_slice,
-                    v_slice,
-                );
-            }
-            self.record_kv_token(tokens[t], t);
-            self.kv_cache.advance();
-            if let Some(ref mut qkv) = self.quantized_kv_cache {
-                qkv.advance();
-            }
-        }
-        record_phase!(self, t_kv_write, kv_write_ms);
-
-        let t_final_norm = self.tick();
-        let last = seq_len - 1;
-        let last_x = &x_batch[last * dim..(last + 1) * dim];
-        let normed_final =
-            self.backend
-                .rmsnorm_vec(last_x, self.weights.output_norm.data(), config.rms_norm_eps);
-        record_phase!(self, t_final_norm, final_norm_ms);
-
-        let use_output_packed = self.raw_output_weight.as_ref().is_some_and(|rw| {
-            rw.format != WeightFormat::Q8_0 && packed::is_cpu_packed_format(rw.format)
-        });
-        let use_output_q8 = self
-            .raw_output_weight
-            .as_ref()
-            .is_some_and(|rw| rw.format == WeightFormat::Q8_0);
-        let t_lm_head = self.tick();
-        let mut logits = if use_output_packed {
-            let row = self.raw_output_weight.as_ref().unwrap();
-            let mut out = vec![0.0f32; config.vocab_size];
-            let preq = quantize_input_q8_0(&normed_final);
-            matvec_packed_q8_into(row, &preq, &mut out);
-            out
-        } else if use_output_q8 {
-            let row = self.raw_output_weight.as_ref().unwrap();
-            let preq = quantize_input_q8_0(&normed_final);
-            let mut out = vec![0.0f32; config.vocab_size];
-            matvec_q8_0_preq_into(&row.data, &preq, row.num_rows, &mut out);
-            out
-        } else {
-            output_matvec(
-                self.quantized_output.as_ref(),
-                self.weights.output_weight.data(),
-                &normed_final,
-                config.vocab_size,
-                dim,
-            )
-        };
-
-        if config.final_logit_softcap > 0.0 {
-            let cap = config.final_logit_softcap;
-            for l in &mut logits {
-                *l = (*l / cap).tanh() * cap;
-            }
-        }
-        record_phase!(self, t_lm_head, lm_head_ms);
-
-        record_phase!(self, t_total, total_ms);
-        if let Some(profile) = self.prefill_profile.as_mut() {
-            profile.seq_len = seq_len;
-            profile.num_layers = num_layers;
-        }
-
-        Tensor::from_vec(logits, &[config.vocab_size]).unwrap()
     }
 
     /// Returns the number of transformer layers that currently have weights loaded.
@@ -5586,6 +5348,9 @@ impl Model {
         }
         if let Some(tokens) = &mut self.kv_tokens {
             tokens.truncate(self.kv_cache.len());
+        }
+        if self.gpu_only_from >= Some(self.kv_cache.len()) {
+            self.gpu_only_from = None;
         }
     }
 }

@@ -94,7 +94,7 @@ reprocess the whole conversation.
   prefill body instead of two ([#507]).
 - **Non-goals:** Qwen3, Qwen2.5 or Granite on GPU; new decode kernels; WebNN.
 - **Exit criteria:**
-  - [ ] GPU prefill logits match CPU on the software adapters in CI.
+  - [x] GPU prefill logits match CPU on the software adapters in CI.
   - [ ] GPU beats the current CPU path at 128 tokens or more, by a margin that
         grows with length, on named hardware.
   - [ ] Decode stays within 5% of the baseline; no new `unsafe`.
@@ -134,8 +134,8 @@ llama.cpp comparison shows that a gap remains.
 | [#525] sessions | Done | Core #576, SDK and server #581. The native engine still resets on every request |
 | [#522] documentation | Mostly done | #546 added the matrix; it and the guides now cover 4-bit models and Qwen3-1.7B. Remaining: a quick start from the published package |
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
-| [#510] GPU prefill | Not started | The browser sends prefill to the CPU (`begin_stream_with_params_async`, `WebGpuBackend::batched_dequant_matmul`) |
-| [#507] duplicate prefill | Not started | `forward_prefill_at` and `forward_prefill_async` are separate bodies in `flare-core/src/model.rs`. Only tests call the async one |
+| [#510] GPU prefill | Implemented | The whole prompt runs on the GPU with one readback (`flare-gpu/src/backend/prefill.rs`), in browsers too. Remaining: the before/after comparison on an idle machine; the numbers so far are provisional |
+| [#507] duplicate prefill | Done | `forward_prefill_at` in `flare-core/src/model.rs` is the only CPU body; the async variants share it |
 | [#449] gallery | Not started | The demo has one Qwen3 preset button. Caching and preflight exist in `ModelManager` and `inspectModel` |
 | [#447] npm package | Partly done | Workflow, tarball checks and OIDC publishing exist (#556, #564). npm still serves 0.2.21. The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
@@ -168,7 +168,7 @@ No issue by the owner covers these.
 |---|---|---|---|---|
 | 1 | Publish a new npm version from `main` after the owner's setup | [#447] | S | `flare-web/package.json`, `CHANGELOG.md` |
 | 2 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
-| 3 | GPU prefill with one readback, one prefill body | [#510], [#507] | L | `flare-gpu/src/backend.rs`, `flare-gpu/shaders/`, `flare-core/src/model.rs` |
+| 3 | Compare GPU prefill with the clean baseline | [#510] | S | `benchmarks/`, `BENCHMARKS.md` |
 | 4 | Model gallery | [#449] | S | `flare-web/demo/` |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
