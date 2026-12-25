@@ -186,7 +186,7 @@ No issue by the owner covers these.
 | 1 | Model gallery in the demo, small model first | [#449] | S | Milestone 5's boxes are ticked on the deployed page |
 | 2 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
 | 3 | Browser tests for the remaining 4-bit and F16 formats | [#441] | S | Milestone 2's browser box is ticked |
-| 4 | Faster Q4_K_M in WASM | [#441] | M | Decode reaches at least 0.8× of Q8_0 in ten paired rounds |
+| 4 | Faster Q4_K_M in WASM (Q6_K done, Q4_K next) | [#441] | M | Decode reaches at least 0.8× of Q8_0 in ten paired rounds |
 | 5 | One prefill body instead of two | [#507] | M | Same output, no native slowdown in paired rounds |
 | 6 | GPU prefill with one readback | [#510] | L | Milestone 4's boxes are ticked |
 
@@ -199,7 +199,8 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 |---|---|---|
 | Follow-up messages | How much sooner does the first word come, by conversation length? | Done: 4.5× to 13.5× less work, ten rounds each |
 | Browser 4-bit | Is Q4_K_M as fast as Q8_0 in WASM, as it nearly is natively? | Done: no, 0.31× in decode and 0.46× in prefill |
-| 4-bit by step | Which 4-bit step costs the most in WASM? | Next |
+| Q6_K in WASM | Does a SIMD kernel fix the 4-bit slowness? | Done: 1.9× faster; decode is now about 0.57× of Q8_0 |
+| Q4_K in WASM | Can a faster kernel close the rest of the gap? | Next |
 | Harder tool calls | Does forcing a valid format help with sampling and nested details? | Queued |
 | Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 5 |
 | GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 6 |

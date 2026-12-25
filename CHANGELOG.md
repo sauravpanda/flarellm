@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - The SDK refuses a model before downloading it when its estimated memory at the chosen `contextLength` exceeds the 4 GiB WASM limit (`MODEL_TOO_LARGE`), and names a context length that fits. Before, loading trapped after the whole download. `preflight: false` skips the check.
 
+### Changed
+- Q4_K_M models run about 1.9× faster in WASM, in both prefill and decode (Qwen3-0.6B), with SIMD128 kernels for their Q6_K tensors.
+
 ## [@sauravpanda/flare 0.4.0]
 
 The first npm release with the worker-backed SDK (#447). It includes everything

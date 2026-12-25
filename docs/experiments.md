@@ -21,6 +21,7 @@ python3 benchmarks/experiment_stats.py
 | 6 | Does Flare give the same answers as llama.cpp? | Yes on 22 of 22 tokens, and 31 of 32 decisions | Good, small set |
 | 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
 | 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
+| 9 | Did new browser code for 4-bit models help? | **Yes.** They read and write about 1.9× faster | Strong |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -249,7 +250,7 @@ computer was very busy. Below 1× means 4-bit was slower.
 
 **What it means.** We expected them to be equal, and they aren't. The likely reason
 is that some 4-bit steps have fast code for Mac processors but only basic code
-for browsers. That is now on the work list.
+for browsers. Experiment 9 confirms it for one of those steps.
 
 **When 4-bit is still the right choice.** Memory can decide it. Llama-3.2-1B in
 8-bit crashes in the browser engine, because it needs more than the 4 GB limit. In
@@ -257,7 +258,33 @@ for browsers. That is now on the work list.
 checks first, and its verdict matched what really happened in six test loads.
 
 **What we can't say.** We made the 4-bit file from the 8-bit one, so this measures
-speed, not quality. We haven't yet measured which step costs the most.
+speed, not quality.
+
+## 9. Faster 4-bit models in the browser engine
+
+**Question.** A "4-bit" file is really a mix. About a third of our Qwen3-0.6B file,
+including the table read for every written token, is stored in a 6-bit format called
+Q6_K. The browser engine handled Q6_K one number at a time. Does handling 16 at a
+time fix the slowness?
+
+**Test.** The same 4-bit file on the engine before and after the change, ten rounds
+in turns, with the same work and processor-time clock as experiment 8. Above 1×
+means the new engine was faster.
+
+| Test | New speed against old | 95% CI | Verdict |
+|---|---:|---:|---|
+| Read 64 tokens | **1.91×** | 1.87–1.95 | Faster |
+| Write 16 tokens | **1.87×** | 1.84–1.91 | Faster |
+
+**Are the answers the same?** Nearly always. On three real questions of 40 tokens
+each, two answers were identical, and the third changed at its 33rd token. The cause
+is rounding: the new code adds the same numbers in another order when it reads
+several tokens together. The old engine also changes that answer when it reads the
+same prompt one token at a time. Read that way, old and new match on all 120 tokens.
+
+**What is left.** A shorter check of six rounds puts 4-bit at about 0.9× of 8-bit
+speed for reading and 0.57× for writing. It was 0.46× and 0.31×. The rest of the gap
+is in the main 4-bit format, Q4_K.
 
 ## How the statistics work
 
@@ -271,7 +298,7 @@ speed, not quality. We haven't yet measured which step costs the most.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5 and 8 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8 and 9 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -299,3 +326,4 @@ speed, not quality. We haven't yet measured which step costs the most.
 | 6 | [QWEN3.md](../QWEN3.md), "Reference results", and [BENCHMARKS.md](../BENCHMARKS.md) |
 | 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
 | 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |
+| 9 | [`2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json), from the same script |

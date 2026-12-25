@@ -97,6 +97,9 @@ pub(super) fn gemm_q6k_with(
             // SDOT; `gemm_unpacked` passes rows of `acts.blocks` blocks and
             // `g < acts.groups`.
             Kernel::Sdot | Kernel::Smmla => unsafe { with_sdot!(q6k_2x4_neon(a, b, acts, g)) },
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            // SAFETY: compiled with simd128; shapes as above.
+            Kernel::Simd128 => unsafe { q6k_2x4_simd128(a, b, acts, g) },
             _ => [q6k_1x4(a, acts, g), q6k_1x4(b, acts, g)],
         },
     );
@@ -306,6 +309,62 @@ unsafe fn q6k_2x4_neon<const SDOT: bool>(
     let mut out = [[0.0f32; TG]; 2];
     vst1q_f32(out[0].as_mut_ptr(), acc[0]);
     vst1q_f32(out[1].as_mut_ptr(), acc[1]);
+    out
+}
+
+/// Two unpacked Q6_K rows × four tokens, in two 2 × 2 passes like the Q8_0
+/// `simd128::dot_2x4`. Lane partial sums are reduced once at the end.
+///
+/// # Safety
+/// simd128. Rows hold `acts.blocks` blocks, scales and aux values;
+/// `g < acts.groups`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn q6k_2x4_simd128(
+    a: &UnpackedRow,
+    b: &UnpackedRow,
+    acts: &PackedActivations,
+    g: usize,
+) -> [[f32; TG]; 2] {
+    use core::arch::wasm32::*;
+    let cols = acts.cols();
+    let q = acts.quants.as_ptr().add(g * TG * cols);
+    let s4 = scales4(acts, g).as_ptr();
+    // 16 weights: |w * t| <= 32 * 128, so two products fit in i16.
+    let dot16 = |w: v128, t: v128| {
+        f32x4_convert_i32x4(i32x4_extadd_pairwise_i16x8(i16x8_add(
+            i16x8_extmul_low_i8x16(w, t),
+            i16x8_extmul_high_i8x16(w, t),
+        )))
+    };
+    let mut out = [[0.0f32; TG]; 2];
+    for pair in 0..TG / 2 {
+        let mut acc = [[f32x4_splat(0.0); 2]; 2];
+        for k in 0..acts.blocks {
+            let x = |t: usize, at: usize| {
+                v128_load(q.add((2 * pair + t) * cols + k * QK + at) as *const v128)
+            };
+            let tokens = [(x(0, 0), x(0, 16)), (x(1, 0), x(1, 16))];
+            for (row, acc) in [a, b].into_iter().zip(&mut acc) {
+                let w = row.quants.as_ptr().add(k * BLOCK_BYTES + 2);
+                let w0 = v128_load(w as *const v128);
+                let w1 = v128_load(w.add(16) as *const v128);
+                let lo = f32x4_splat(*row.scales.get_unchecked(k));
+                let hi = f32x4_splat(*row.aux.get_unchecked(k));
+                for (t, (&(x0, x1), acc)) in tokens.iter().zip(acc).enumerate() {
+                    let dot = f32x4_add(f32x4_mul(dot16(w0, x0), lo), f32x4_mul(dot16(w1, x1), hi));
+                    let scale = f32x4_splat(*s4.add(k * TG + 2 * pair + t));
+                    *acc = f32x4_add(*acc, f32x4_mul(dot, scale));
+                }
+            }
+        }
+        for (out, acc) in out.iter_mut().zip(acc) {
+            for (t, v) in acc.into_iter().enumerate() {
+                out[2 * pair + t] = (f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v))
+                    + (f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v));
+            }
+        }
+    }
     out
 }
 
