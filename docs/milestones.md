@@ -1,8 +1,8 @@
 # Milestones
 
 Approved by the owner. Last reviewed on 2026-12-25, after `@sauravpanda/flare`
-0.4.0 reached npm. Nothing here changes an issue or creates a GitHub milestone.
-Sizes are relative (S/M/L), not dates. "Done" means code and tests on `main`,
+0.5.0 reached npm and the new small models were added. Nothing here changes an
+issue or creates a GitHub milestone. Sizes are relative (S/M/L), not dates. "Done" means code and tests on `main`,
 not a ticked box or a closed issue.
 
 ## The plan at a glance
@@ -15,8 +15,9 @@ one npm package, and can trust what we say about its speed and answers.
 | **Foundation** | Correct answers, a worker SDK, 4-bit models, live multi-turn chat, an npm release | 1, 2, 3 | Mostly done |
 | **Now: launch-ready** | A demo that starts quickly on a small model, and an npm package proven in a real browser | 1, 5 | In progress |
 | **Now: evidence** | Speed claims backed by repeated tests, then a clean baseline | 1, [experiments](experiments.md) | In progress |
-| **Next: faster first word** | Prompts read on the GPU in the browser | 4 | Started |
-| **Later: wider reach** | More models on the GPU, newer models, a fuller native engine | [Proposed](#proposed-needs-owner-approval) | Needs approval |
+| **Next: faster first word** | Prompts read on the GPU in the browser | 4 | Works; needs the clean baseline |
+| **Now: wider reach** | Newer small models, on the GPU where possible | [Next work items](#next-work-items) | Code done; real weights not run |
+| **Later: native engine** | Sampling, JSON and tools for apps that embed Flare | [Proposed](#proposed-needs-owner-approval) | Needs approval |
 
 **Why this order.** The demo is the first thing a new user sees, and until now its only
 one-click model was a 639 MB download. Fixing that is small and helps every visitor.
@@ -184,9 +185,19 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | A 3B model in the browser | None | M | Granite 4.2 3B now fits the memory limit and runs on the GPU; so far only a stand-in with filler weights has been run | The real 4-bit model answers in Chromium on the GPU, with memory and speed recorded |
-| 2 | New small models: Qwen3.5, LFM3, Gemma 4 E2B, Nanbeige 4.3 | None | L | The recent small models do not run yet | Each matches llama.cpp on a fixture and on the real model. Qwen3.5 and LFM3 also run in the browser |
+| 1 | Prove the new models with their real weights | None | M | All five run in code, but four have only been tested as tiny random models, and Granite 4.2 3B has not been run in a browser. The downloads (0.8 to 2.8 GB each) need the owner's OK | Each answers in Chromium and matches llama.cpp, with memory and speed recorded. Granite 4.2 3B on the GPU goes first |
+| 2 | Release 0.6.0 | [#532] | S | npm still has 0.5.0, without the new models or the halved memory use | Published after item 1 has covered at least one new model; needs the owner's OK |
 | 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+
+Where the new models run. "Tested" means that a small test model matches llama.cpp:
+
+| Model | Native CPU | Browser CPU | WebGPU | Real weights run |
+|---|---|---|---|---|
+| Granite 4.2 3B | Tested | Tested | Tested | Native only (Q8_0) |
+| Qwen3.5 0.8B, 2B | Tested | Tested | Tested | No |
+| LFM3 1.7B | Tested | Tested | Tested | No |
+| Nanbeige 4.3 3B | Tested | Tested | Tested | No |
+| Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Refused | No |
 
 0.5.0 was published on 2026-12-25; a clean install answered in Chromium. Item 3 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).

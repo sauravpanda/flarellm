@@ -536,6 +536,34 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     }
 }
 
+/// The loader turns Q5_K into Q8_0 on every target.
+#[test]
+fn own_graphs_count_converted_matrices_natively() {
+    let model: &[u8] = include_bytes!("../../tests/fixtures/nanbeige/q4km.gguf");
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(model)).unwrap();
+    let q5 = gguf.tensors.iter().filter(|t| t.dtype == QuantFormat::Q5K);
+    assert!(q5.count() > 0);
+    let expected: u64 = gguf
+        .tensors
+        .iter()
+        .map(|t| match (crate::gguf::can_pack_for_cpu(t), t.dtype) {
+            (true, QuantFormat::Q5K) => t.numel() / 32 * 34,
+            (true, _) => t.byte_size(),
+            (false, _) => t.numel() * 4,
+        })
+        .sum();
+    for target in [Target::Native, Target::Browser] {
+        let options = InspectOptions {
+            target,
+            ..Default::default()
+        };
+        let report = complete(model, Some(model.len() as u64), &options);
+        assert_eq!(report.memory.unwrap().weights_bytes, expected);
+        let converted = |w: &String| w.contains("converted to Q8_0");
+        assert!(report.warnings.iter().any(converted));
+    }
+}
+
 /// Bytes that the loaded model hands to the GPU, and preflight's estimate.
 fn uploaded_and_estimated(model: &[u8]) -> (u64, u64) {
     use flare_core::arch::gpu::GpuMatrix;

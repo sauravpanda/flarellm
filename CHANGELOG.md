@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replacement characters, and `GgufVocab::decode` joins SentencePiece byte tokens into
   characters. New: `Utf8Stream`, `Tokenizer::decode_bytes`, `GgufVocab::decode_bytes`.
 - Preflight no longer applies the 4 GiB WebAssembly limit to native targets.
+- The native memory estimate of LFM3, Nanbeige, Qwen3.5 and Gemma 4 counts matrices that
+  are converted to Q8_0 while loading (such as Q5_K) at their converted size.
 - A GGUF tensor that claims to be larger than the file is an error before any memory is allocated for it.
 
 ## [@sauravpanda/flare 0.5.0]

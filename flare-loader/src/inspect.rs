@@ -654,9 +654,12 @@ fn build_report(
             }
         }
     }
-    // What the browser loader keeps in memory (see `weights::matmul_skip_set`).
+    // What the browser loader (see `weights::matmul_skip_set`) and, on every
+    // target, a model with its own graph keep in memory.
     let mut resident_raw_bytes = raw_bytes;
-    if browser {
+    if browser || own_packed.is_some() {
+        // This table is never converted.
+        let in_file = crate::weights::file_backed_tensor(gguf).map(|t| t.name.as_str());
         let matmul = || gguf.tensors.iter().filter(|t| is_matmul(&t.name));
         if matmul().any(|t| !crate::gguf::can_pack_for_cpu(t)) {
             resident_raw_bytes = 0;
@@ -668,7 +671,7 @@ fn build_report(
             let mut converted: Vec<String> = Vec::new();
             resident_raw_bytes = matmul()
                 .map(|t| {
-                    if crate::gguf::has_cpu_kernel(t.dtype) {
+                    if crate::gguf::has_cpu_kernel(t.dtype) || in_file == Some(t.name.as_str()) {
                         return tensor_bytes(t).unwrap_or(0);
                     }
                     let name = format_name(t.dtype);
