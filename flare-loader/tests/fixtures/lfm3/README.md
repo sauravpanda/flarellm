@@ -38,6 +38,15 @@ Greedy tokens must be equal. The largest accepted logit error is:
   exact arithmetic both engines are about equally far off. Single 32-wide blocks
   and random weights amplify this; it says little about a trained model.
 
+- **WebGPU: 5e-3**, for both files. Observed: 1.3e-3 on an Apple GPU, which
+  keeps keys and values as f16, and 5e-6 in Chromium with `shader-f16` turned
+  off, where the bound is 5e-5. The GPU does not round activations, so Q8_0 is
+  compared with `reference-decoded.json`: llama.cpp on the weights of `q8_0.gguf`
+  decoded to F32. The two references differ by up to the Q8_0 bound above and
+  choose different tokens at one close step of the 9-token prompt.
+  `wrong_window_gate_or_convolution_state_fails_the_reference` shows that each of
+  these errors fails it.
+
 ## Real model
 
 `real-prompts.json` holds three rendered prompts with their IDs, one longer than
@@ -66,6 +75,7 @@ c++ -std=c++17 -O2 flare-loader/tests/fixtures/lfm3/reference.cpp \
 python3 flare-loader/tests/fixtures/lfm3/generate.py
 python3 flare-loader/tests/fixtures/lfm3/export_reference.py /tmp/llama-lfm3 /tmp/lfm3-reference
 cargo test -p flarellm-loader --test lfm3
+cargo test -p flarellm-gpu --test lfm3_fixture -- --ignored
 ```
 
 Opt-in, with files you downloaded yourself:

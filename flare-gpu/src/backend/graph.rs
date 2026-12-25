@@ -1,0 +1,489 @@
+//! GPU-resident pass of a model with its own graph.
+//!
+//! Runs the operations a [`GpuGraph`] lists, in batches of up to
+//! [`GPU_MAX_BATCH`] tokens with one readback at the end, like the shared pass
+//! in `prefill.rs`, whose kernels it reuses. State stays in GPU buffers.
+
+use flare_core::arch::gpu::{
+    GpuAttention, GpuGraph, GpuMatrix, GpuOp, GpuStateBuffer, ScratchId, GPU_MAX_BATCH,
+};
+
+use super::prefill::TOKEN_GROUP;
+use super::*;
+
+const SIGMOID_GATE_SHADER: &str = include_str!("../../shaders/graph/sigmoid_gate.wgsl");
+const SHORT_CONV_SHADER: &str = include_str!("../../shaders/graph/short_conv.wgsl");
+const SHORT_CONV_SAVE_SHADER: &str = include_str!("../../shaders/graph/short_conv_save.wgsl");
+
+/// Kernel name and shader for f32 and for f16 state.
+type StateKernels = [(&'static str, &'static str); 2];
+
+macro_rules! state_kernels {
+    ($name:literal) => {
+        [
+            (
+                concat!("graph_", $name, "_f32"),
+                concat!(
+                    "alias StateElem = f32;\n",
+                    include_str!(concat!("../../shaders/graph/", $name, ".wgsl"))
+                ),
+            ),
+            (
+                concat!("graph_", $name, "_f16"),
+                concat!(
+                    "enable f16;\nalias StateElem = f16;\n",
+                    include_str!(concat!("../../shaders/graph/", $name, ".wgsl"))
+                ),
+            ),
+        ]
+    };
+}
+const APPEND: StateKernels = state_kernels!("append");
+const ATTENTION: StateKernels = state_kernels!("attention");
+
+/// Workgroups that one dimension of a dispatch can have.
+const MAX_WORKGROUPS: usize = 65_535;
+
+enum Matrix {
+    Packed(GpuWeightBuffer),
+    Dense {
+        buf: wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+struct State {
+    buf: wgpu::Buffer,
+    shape: GpuStateBuffer,
+    f16: bool,
+}
+
+/// An uploaded [`GpuGraph`]. The output norm and head are in
+/// [`GpuResidentWeights`], which has no layers then.
+pub(super) struct ResidentGraph {
+    matrices: Vec<Matrix>,
+    vectors: Vec<(wgpu::Buffer, usize)>,
+    state: Vec<State>,
+    scratch: Vec<usize>,
+    ops: Vec<GpuOp>,
+    input: ScratchId,
+    hidden: ScratchId,
+    output_norm_eps: f32,
+    /// Intermediate buffers of a one-token pass, created on first use.
+    decode: std::sync::OnceLock<Vec<wgpu::Buffer>>,
+}
+
+/// What the operations of one batch share.
+struct Batch<'a> {
+    graph: &'a ResidentGraph,
+    scratch: &'a [wgpu::Buffer],
+    /// Position of the first token.
+    start: usize,
+    tokens: usize,
+}
+
+impl Batch<'_> {
+    fn buffer(&self, id: ScratchId) -> &wgpu::Buffer {
+        &self.scratch[id.0]
+    }
+
+    fn width(&self, id: ScratchId) -> usize {
+        self.graph.scratch[id.0]
+    }
+}
+
+/// Whether the kernels can run `graph` within the device limits.
+fn check_graph(graph: &GpuGraph<'_>, limits: &wgpu::Limits) -> Result<(), String> {
+    graph.validate()?;
+    let max_bytes = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    let fits = |what: &str, values: usize, bytes: usize| {
+        let size = (values as u64).saturating_mul(bytes as u64);
+        if size <= max_bytes {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} needs a {size}-byte buffer; the device allows {max_bytes}"
+            ))
+        }
+    };
+    for matrix in &graph.matrices {
+        match matrix {
+            GpuMatrix::Packed(raw) => fits("a weight matrix", raw.data.len(), 1)?,
+            GpuMatrix::Dense { data, .. } => fits("a weight matrix", data.len(), 4)?,
+        }
+        if matrix.rows() > MAX_WORKGROUPS {
+            return Err("a weight matrix has too many rows".into());
+        }
+    }
+    for state in &graph.state {
+        // As f32: whether f16 is used is up to the device.
+        fits("the context", state.rows.saturating_mul(state.width), 4)?;
+    }
+    for &width in &graph.scratch {
+        fits("a batch", width.saturating_mul(GPU_MAX_BATCH), 4)?;
+        if width.saturating_mul(GPU_MAX_BATCH).div_ceil(256) > MAX_WORKGROUPS {
+            return Err("a batch is too large for one dispatch".into());
+        }
+    }
+    if let GpuOutputHead::F32(data) = graph.output_head {
+        let shard = (data.len() * 4).min(WebGpuBackend::MAX_BUFFER_BYTES);
+        fits("the output head", shard, 1)?;
+    }
+    for op in &graph.ops {
+        let ok = match *op {
+            // One workgroup per piece and token.
+            GpuOp::RmsNorm { weight, input, .. } => {
+                let pieces = graph.scratch[input.0] / graph.vectors[weight.0].len();
+                pieces * GPU_MAX_BATCH <= MAX_WORKGROUPS
+            }
+            GpuOp::Attention(a) => a.head_dim.is_multiple_of(4) && a.head_dim <= 256,
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("no kernel for these sizes: {op:?}"));
+        }
+    }
+    Ok(())
+}
+
+impl WebGpuBackend {
+    /// Upload a model graph and allocate its state.
+    pub(super) fn upload_resident_graph(&self, graph: &GpuGraph<'_>) -> Result<(), String> {
+        check_graph(graph, &self.device.limits())?;
+        let matrix = |m: &GpuMatrix<'_>| match *m {
+            GpuMatrix::Packed(raw) => Matrix::Packed(self.upload_raw_weight(raw)),
+            GpuMatrix::Dense { data, rows, cols } => Matrix::Dense {
+                buf: self.upload_f32_buffer(data),
+                rows,
+                cols,
+            },
+        };
+        let state = |shape: &GpuStateBuffer| {
+            let f16 = shape.half && self.supports_shader_f16();
+            let values = shape.rows * shape.width;
+            State {
+                buf: self.create_intermediate_buffer(if f16 { values.div_ceil(2) } else { values }),
+                shape: *shape,
+                f16,
+            }
+        };
+        let resident = ResidentGraph {
+            matrices: graph.matrices.iter().map(matrix).collect(),
+            vectors: graph
+                .vectors
+                .iter()
+                .map(|v| (self.upload_f32_buffer(v), v.len()))
+                .collect(),
+            state: graph.state.iter().map(state).collect(),
+            scratch: graph.scratch.clone(),
+            ops: graph.ops.clone(),
+            input: graph.input,
+            hidden: graph.hidden,
+            output_norm_eps: graph.output_norm_eps,
+            decode: std::sync::OnceLock::new(),
+        };
+        // The output projection is the shared one, without any shared layers.
+        self.upload_weights_to_gpu(&[], &[], graph.output_norm, graph.output_head);
+        *self.graph.lock().expect("graph mutex poisoned") = Some(resident);
+        Ok(())
+    }
+
+    /// Run `input` rows from position `start`; the last token's logits.
+    pub(super) async fn run_resident_graph(
+        &self,
+        input: &[f32],
+        start: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        self.submit_checked(|| self.submit_graph(input, start))
+            .await
+    }
+
+    fn submit_graph(&self, input: &[f32], start: usize) -> wgpu::Buffer {
+        let graph = self.graph.lock().expect("graph mutex poisoned");
+        let graph = graph.as_ref().expect("a graph was uploaded");
+        let weights = self.gpu_weights.lock().expect("gpu_weights mutex poisoned");
+        let weights = weights.as_ref().expect("uploaded with the graph");
+        let forward = self
+            .gpu_forward_buffers
+            .lock()
+            .expect("gpu_forward_buffers mutex poisoned");
+        let forward = forward.as_ref().expect("allocated with the weights");
+        let mut arena = self
+            .uniform_arena
+            .lock()
+            .expect("uniform_arena mutex poisoned");
+
+        let width = graph.scratch[graph.input.0];
+        let tokens = input.len() / width;
+        let capacity = tokens.min(GPU_MAX_BATCH).next_multiple_of(TOKEN_GROUP);
+        let create = || -> Vec<wgpu::Buffer> {
+            let buffer = |width: &usize| self.create_intermediate_buffer(capacity * width);
+            graph.scratch.iter().map(buffer).collect()
+        };
+        // Decoding allocates its buffers once, not for every token.
+        let prompt_buffers;
+        let scratch: &[wgpu::Buffer] = if capacity == TOKEN_GROUP {
+            graph.decode.get_or_init(create)
+        } else {
+            prompt_buffers = create();
+            &prompt_buffers
+        };
+        let logits_size = (weights.vocab_size * 4) as u64;
+        let staging = self.pool.get_staging(&self.device, logits_size);
+
+        for (index, rows) in input.chunks(GPU_MAX_BATCH * width).enumerate() {
+            let batch = Batch {
+                graph,
+                scratch,
+                start: start + index * GPU_MAX_BATCH,
+                tokens: rows.len() / width,
+            };
+            arena.reset();
+            if capacity == TOKEN_GROUP {
+                arena.keep_bind_groups();
+            }
+            self.queue
+                .write_buffer(batch.buffer(graph.input), 0, bytemuck::cast_slice(rows));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("graph_gpu"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("graph"),
+                    timestamp_writes: None,
+                });
+                for op in &graph.ops {
+                    self.record_graph_op(&mut pass, &mut arena, &batch, op);
+                }
+            }
+            if index * GPU_MAX_BATCH + batch.tokens == tokens {
+                let row_bytes = (weights.dim * 4) as u64;
+                encoder.copy_buffer_to_buffer(
+                    batch.buffer(graph.hidden),
+                    (batch.tokens as u64 - 1) * row_bytes,
+                    &forward.x,
+                    0,
+                    row_bytes,
+                );
+                self.record_output_head(
+                    &mut encoder,
+                    &mut arena,
+                    weights,
+                    forward,
+                    graph.output_norm_eps,
+                );
+                encoder.copy_buffer_to_buffer(&forward.logits, 0, &staging, 0, logits_size);
+            }
+            arena.upload(&self.queue);
+            self.queue.submit(Some(encoder.finish()));
+        }
+        staging
+    }
+
+    fn record_graph_op(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        b: &Batch<'_>,
+        op: &GpuOp,
+    ) {
+        let (start, tokens) = (b.start as u32, b.tokens as u32);
+        match *op {
+            GpuOp::MatMul {
+                matrix,
+                input,
+                output,
+            } => {
+                let (input, output) = (b.buffer(input), b.buffer(output));
+                match &b.graph.matrices[matrix.0] {
+                    Matrix::Packed(weight) => {
+                        self.dispatch_prefill_matmul(pass, arena, weight, input, output, b.tokens)
+                    }
+                    Matrix::Dense { buf, rows, cols } => {
+                        let (name, shader) = self.batched_matvec_shader_pair();
+                        self.dispatch_kernel(
+                            pass,
+                            arena,
+                            (name, shader, "batched_matvec"),
+                            &Self::standard_layout(),
+                            &[buf, input, output].map(wgpu::Buffer::as_entire_buffer_binding),
+                            &[*rows as u32, *cols as u32, tokens],
+                            [*rows as u32, tokens],
+                        );
+                    }
+                }
+            }
+            GpuOp::RmsNorm {
+                weight,
+                input,
+                output,
+                eps,
+            } => {
+                let (weight, len) = &b.graph.vectors[weight.0];
+                let rows = b.tokens * (b.width(input) / len);
+                let (input, output) = (b.buffer(input), b.buffer(output));
+                self.dispatch_rmsnorm(pass, arena, input, weight, output, *len, rows, eps);
+            }
+            GpuOp::Rope { inv_freqs, data } => {
+                let (freqs, half) = &b.graph.vectors[inv_freqs.0];
+                let heads = b.width(data) / (2 * half);
+                let data = b.buffer(data);
+                self.dispatch_prefill_rope(
+                    pass,
+                    arena,
+                    freqs,
+                    data,
+                    heads,
+                    2 * half,
+                    b.start,
+                    b.tokens,
+                );
+            }
+            GpuOp::Append { input, state } => {
+                let state = &b.graph.state[state.0];
+                let (name, shader) = APPEND[usize::from(state.f16)];
+                let width = state.shape.width as u32;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    (name, shader, "graph_append"),
+                    &Self::single_input_layout(),
+                    &[b.buffer(input), &state.buf].map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, state.shape.rows as u32],
+                    [width.div_ceil(64), tokens],
+                );
+            }
+            GpuOp::Attention(attention) => {
+                self.record_graph_attention(pass, arena, b, &attention);
+            }
+            GpuOp::SigmoidGate { gate, data } => {
+                let (heads, width) = (b.width(gate) as u32, b.width(data) as u32);
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    (
+                        "graph_sigmoid_gate",
+                        SIGMOID_GATE_SHADER,
+                        "graph_sigmoid_gate",
+                    ),
+                    &Self::single_input_layout(),
+                    &[gate, data].map(|id| b.buffer(id).as_entire_buffer_binding()),
+                    &[heads, width / heads],
+                    [width.div_ceil(64), tokens],
+                );
+            }
+            GpuOp::SiluMul { gate, up, output } => {
+                let size = b.tokens * b.width(output);
+                let [gate, up, output] = [gate, up, output].map(|id| b.buffer(id));
+                self.dispatch_silu_mul(pass, arena, gate, up, output, size);
+            }
+            GpuOp::Add { input, data } => {
+                let size = b.tokens * b.width(data);
+                self.dispatch_add_residual(pass, arena, b.buffer(input), b.buffer(data), size);
+            }
+            GpuOp::ShortConv {
+                input,
+                kernel,
+                state,
+                output,
+            } => {
+                let state = &b.graph.state[state.0];
+                let (rows, width) = (state.shape.rows as u32, state.shape.width as u32);
+                let input = b.buffer(input);
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_short_conv", SHORT_CONV_SHADER, "graph_short_conv"),
+                    // Three inputs and an output, like attention.
+                    &Self::attention_layout(),
+                    &[
+                        input,
+                        &b.graph.vectors[kernel.0].0,
+                        &state.buf,
+                        b.buffer(output),
+                    ]
+                    .map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, rows + 1],
+                    [width.div_ceil(64), tokens],
+                );
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    (
+                        "graph_short_conv_save",
+                        SHORT_CONV_SAVE_SHADER,
+                        "graph_short_conv_save",
+                    ),
+                    &Self::single_input_layout(),
+                    &[input, &state.buf].map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, rows, tokens],
+                    [width.div_ceil(64), tokens.min(rows)],
+                );
+            }
+        }
+    }
+
+    fn record_graph_attention(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        b: &Batch<'_>,
+        a: &GpuAttention,
+    ) {
+        // `validate` made sure that both have the same shape.
+        let (keys, values) = (&b.graph.state[a.keys.0], &b.graph.state[a.values.0]);
+        let (name, shader) = ATTENTION[usize::from(keys.f16)];
+        let params = [
+            b.start as u32,
+            a.num_heads as u32,
+            a.num_kv_heads as u32,
+            a.head_dim as u32,
+            a.window as u32,
+            keys.shape.rows as u32,
+            a.scale.to_bits(),
+        ];
+        self.dispatch_kernel(
+            pass,
+            arena,
+            (name, shader, "graph_attention"),
+            &Self::attention_layout(),
+            &[
+                b.buffer(a.query),
+                &keys.buf,
+                &values.buf,
+                b.buffer(a.output),
+            ]
+            .map(wgpu::Buffer::as_entire_buffer_binding),
+            &params,
+            [b.tokens as u32, a.num_heads as u32],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_shaders_pass_naga_validation() {
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let others = [
+            ("sigmoid gate", SIGMOID_GATE_SHADER),
+            ("short conv", SHORT_CONV_SHADER),
+            ("short conv save", SHORT_CONV_SAVE_SHADER),
+        ];
+        for (name, source) in others.into_iter().chain(APPEND).chain(ATTENTION) {
+            let source = crate::pipeline::native_wgsl(source);
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+            Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
+        }
+    }
+}

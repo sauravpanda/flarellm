@@ -7,6 +7,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::type_complexity)]
 
+use crate::arch::gpu::GpuGraph;
 use crate::arch::ArchGraph;
 use crate::config::{Architecture, ModelConfig};
 use crate::error::ModelError;
@@ -738,6 +739,36 @@ pub trait ComputeBackend: Send + Sync {
         Box<dyn core::future::Future<Output = Result<Option<Vec<f32>>, ComputeError>> + 'a>,
     > {
         let result = self.forward_prefill_gpu(input);
+        Box::pin(async move { result })
+    }
+
+    /// Upload a model graph ([`crate::arch::ArchGraph::gpu_graph`]) and allocate
+    /// its state. Returns `false`, having changed nothing, when the backend
+    /// cannot run it.
+    fn upload_graph(&self, _graph: &GpuGraph<'_>) -> bool {
+        false
+    }
+
+    /// Run the uploaded graph on `input`, one row per token, from position
+    /// `start`, and return the last token's logits. `start` is 0 or continues
+    /// the previous call. `Ok(None)` as for [`Self::forward_prefill_gpu`].
+    fn forward_graph_gpu(
+        &self,
+        _input: &[f32],
+        _start: usize,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        Ok(None)
+    }
+
+    /// Async variant of [`Self::forward_graph_gpu`], for browsers.
+    fn forward_graph_gpu_async<'a>(
+        &'a self,
+        input: &'a [f32],
+        start: usize,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Option<Vec<f32>>, ComputeError>> + 'a>,
+    > {
+        let result = self.forward_graph_gpu(input, start);
         Box::pin(async move { result })
     }
 
@@ -1641,6 +1672,9 @@ pub struct Model {
     /// First cached position that only the GPU KV cache holds, if any.
     /// GPU-resident passes do not copy K/V back to `kv_cache`.
     gpu_only_from: Option<usize>,
+    /// Tokens the backend has processed for a model with its own graph, not
+    /// counting evictions; 0 when the context is empty or on the CPU.
+    graph_gpu_len: usize,
     /// The backend was replaced mid-conversation, so its KV cache lacks the
     /// entries cached before that.
     gpu_kv_incomplete: bool,
@@ -1788,6 +1822,7 @@ impl Model {
             quantized_kv_cache,
             kv_tokens: Some(Vec::new()),
             gpu_only_from: None,
+            graph_gpu_len: 0,
             gpu_kv_incomplete: false,
             backend,
             forward_buffers,
@@ -2095,7 +2130,8 @@ impl Model {
     /// path: a single command encoder submission with no intermediate CPU
     /// readback, reading logits only at the end.
     pub fn upload_weights_to_gpu(&self) {
-        if !self.backend.supports_gpu_forward() {
+        // `set_backend` uploads a model's own graph.
+        if !self.backend.supports_gpu_forward() || self.has_own_graph() {
             return;
         }
         if !self
@@ -2181,14 +2217,18 @@ impl Model {
             // which changes the first greedy token of the Qwen2 fixture.
             log::warn!("models with attention biases use CPU: GPU paths do not apply them");
             Box::new(CpuBackend) as Box<dyn ComputeBackend>
-        } else if backend.supports_gpu_forward() && self.has_own_graph() {
-            log::warn!("models with their own graph run on the CPU");
+        } else if backend.supports_gpu_forward() && !self.upload_graph_to(backend.as_ref()) {
+            log::warn!("this model's own graph runs on the CPU: the GPU cannot run it");
             Box::new(CpuBackend) as Box<dyn ComputeBackend>
         } else {
             backend
         };
         let old = std::mem::replace(&mut self.backend, backend);
         self.gpu_kv_incomplete = !self.kv_cache.is_empty();
+        if self.has_own_graph() {
+            // Its state was allocated with the graph.
+            return old;
+        }
         // Cap GPU KV cache to fit within wgpu max_storage_buffer_binding_size
         // (128 MB). Each KV buffer is max_seq_len × num_kv_heads × head_dim × 4 bytes.
         let bytes_per_pos = self.config.num_kv_heads * self.config.head_dim * 4;
@@ -2221,10 +2261,52 @@ impl Model {
     }
 
     /// Whether the model runs on its own [`ArchGraph`] instead of the shared
-    /// layers. Such a model runs on the CPU, and may be unable to drop recent
-    /// tokens without starting over.
+    /// layers. Such a model may be unable to drop recent tokens without starting
+    /// over.
     pub fn has_own_graph(&self) -> bool {
         self.weights.graph.is_some()
+    }
+
+    /// Whether the model's own graph, if it has one, can run on a GPU.
+    pub fn graph_supports_gpu(&self) -> bool {
+        let graph = self.weights.graph.as_ref();
+        graph.is_none_or(|g| g.gpu_graph().is_some())
+    }
+
+    /// Upload the model's own graph, if it has one; `false` if it cannot run.
+    fn upload_graph_to(&self, backend: &dyn ComputeBackend) -> bool {
+        self.weights.graph.as_ref().is_none_or(|graph| {
+            graph
+                .gpu_graph()
+                .is_some_and(|gpu_graph| backend.upload_graph(&gpu_graph))
+        })
+    }
+
+    /// Input rows and first position for the GPU version of the model's own
+    /// graph, or `None` when `tokens` must run on the CPU. `start` 0 begins a new
+    /// context.
+    fn graph_gpu_input(&mut self, tokens: &[u32], start: usize) -> Option<(Vec<f32>, usize)> {
+        if !self.has_own_graph() || !self.backend.has_gpu_weights() {
+            return None;
+        }
+        if start == 0 && !self.kv_cache.is_empty() {
+            self.reset();
+        }
+        // Continue only a context that is on the GPU. Several tokens at once must
+        // not evict: the first would need a position the last one overwrote.
+        let position = self.graph_gpu_len;
+        let continues = position > 0 || self.kv_cache.is_empty();
+        let fits = tokens.len() == 1 || position + tokens.len() <= self.config.max_seq_len;
+        if !continues || !fits {
+            return None;
+        }
+        Some((self.weights.graph.as_ref()?.gpu_input(tokens), position))
+    }
+
+    /// Account for tokens that the GPU version of the model's own graph ran.
+    fn finish_graph_gpu(&mut self, tokens: &[u32], start: usize, logits: Vec<f32>) -> Tensor {
+        self.graph_gpu_len += tokens.len();
+        self.finish_resident(tokens, start, logits)
     }
 
     /// Run a chunk on the model's own graph; `None` for the shared layers.
@@ -2234,6 +2316,10 @@ impl Model {
         if start == 0 && !self.kv_cache.is_empty() {
             self.reset();
         }
+        assert!(
+            self.graph_gpu_len == 0,
+            "the context is on the GPU; continue it with the async methods in a browser"
+        );
         let logits = self.weights.graph.as_mut()?.forward(tokens, start);
         for (i, &token) in tokens.iter().enumerate() {
             self.record_kv_token(token, start + i);
@@ -2266,6 +2352,7 @@ impl Model {
         }
         self.kv_tokens = Some(Vec::new());
         self.gpu_only_from = None;
+        self.graph_gpu_len = 0;
         self.gpu_kv_incomplete = false;
     }
 
@@ -2418,8 +2505,13 @@ impl Model {
 
     #[allow(clippy::needless_range_loop)]
     fn forward_inner(&mut self, token_id: u32, pos: usize) -> Tensor {
-        if let Some(logits) = self.forward_graph(&[token_id], pos) {
-            return logits;
+        if self.has_own_graph() {
+            let on_gpu = self
+                .forward_resident(&[token_id], pos)
+                .expect("GPU forward failed");
+            if let Some(logits) = on_gpu.or_else(|| self.forward_graph(&[token_id], pos)) {
+                return logits;
+            }
         }
         // Copy config values we need for the GPU fast path (avoids holding
         // a borrow on self.config across the forward_layers call below).
@@ -3529,7 +3621,8 @@ impl Model {
     /// or `None` when this model or cache state needs the per-operation path.
     fn resident_embeddings(&self, tokens: &[u32], start_pos: usize) -> Option<Vec<f32>> {
         let config = &self.config;
-        let supported = self.backend.has_gpu_weights()
+        let supported = !self.has_own_graph()
+            && self.backend.has_gpu_weights()
             && self.backend.has_gpu_kv_cache()
             // The GPU kernels have neither GELU nor the attention soft-cap.
             && config.architecture != Architecture::Gemma2
@@ -3576,6 +3669,10 @@ impl Model {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
+        if let Some((input, position)) = self.graph_gpu_input(tokens, start_pos) {
+            let logits = self.backend.forward_graph_gpu(&input, position)?;
+            return Ok(logits.map(|l| self.finish_graph_gpu(tokens, start_pos, l)));
+        }
         let Some(embeddings) = self.resident_embeddings(tokens, start_pos) else {
             return Ok(None);
         };
@@ -3590,6 +3687,13 @@ impl Model {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
+        if let Some((input, position)) = self.graph_gpu_input(tokens, start_pos) {
+            let logits = self
+                .backend
+                .forward_graph_gpu_async(&input, position)
+                .await?;
+            return Ok(logits.map(|l| self.finish_graph_gpu(tokens, start_pos, l)));
+        }
         let Some(embeddings) = self.resident_embeddings(tokens, start_pos) else {
             return Ok(None);
         };
@@ -5495,7 +5599,14 @@ impl Model {
         let target_len = match &mut self.weights.graph {
             Some(graph) => {
                 let len = target_len.min(self.kv_cache.len());
-                let kept = graph.keep_prefix(len).min(len);
+                let kept = if self.graph_gpu_len == 0 {
+                    graph.keep_prefix(len).min(len)
+                } else if len == self.kv_cache.len() {
+                    len
+                } else {
+                    // State on the GPU is not rolled back.
+                    0
+                };
                 if kept == 0 {
                     self.reset();
                     return 0;
@@ -8014,6 +8125,11 @@ impl RopeTable {
     /// memory usage. Positions beyond the cap must use [`apply_rope`] instead.
     pub fn new(head_dim: usize, max_seq_len: usize, rope_theta: f32) -> Self {
         Self::with_factors(head_dim, max_seq_len, rope_theta, None)
+    }
+
+    /// Radians per position of each pair, scaling factors included.
+    pub(crate) fn inv_freqs(&self) -> &[f32] {
+        &self.inv_freqs
     }
 
     /// Like [`RopeTable::new`], with each frequency divided by its entry in

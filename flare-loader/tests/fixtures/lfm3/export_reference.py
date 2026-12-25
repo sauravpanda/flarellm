@@ -1,5 +1,8 @@
 """Package llama.cpp output for the LFM3 fixtures; expectations never come from Flare.
 
+Writes reference.json for the two files, and reference-decoded.json for the
+weights of q8_0.gguf decoded to F32.
+
 Usage: python3 export_reference.py /path/to/pinned/llama.cpp /path/to/reference-client
 """
 import hashlib
@@ -35,10 +38,8 @@ def run(model, ids, chunk):
         return json.loads(output.read_text())['steps']
 
 
-cases, spread, margin = [], 0, {name: 9 for name in MODELS}
-for name, digest in MODELS.items():
-    model = root / name
-    assert hashlib.sha256(model.read_bytes()).hexdigest() == digest
+def reference(name, model):
+    cases, spread, margin = [], 0, 9
     for prompt in PROMPTS:
         steps = run(model, prompt, CONTEXT)
         # The reference itself must not depend on how the prompt is split.
@@ -48,13 +49,26 @@ for name, digest in MODELS.items():
             spread = max(spread, *(abs(a - b) for s, o in zip(steps, other) for a, b in zip(s['logits'], o['logits'])))
         for s in steps:
             top = sorted(s['logits'])[-2:]
-            margin[name] = min(margin[name], top[1] - top[0])
+            margin = min(margin, top[1] - top[0])
             s['logits'] = [float(f'{v:.7g}') for v in s['logits']]
         cases.append(dict(model=name, prompt=prompt, steps=steps))
         print(name, len(prompt), [s['token'] for s in steps])
-print('largest logit', max(abs(v) for c in cases for s in c['steps'] for v in s['logits']))
-print('reference difference between prompt splits', spread, '; smallest greedy margin', margin)
-reference = dict(schema=1, referenceImplementation=dict(
-    name='llama.cpp', commit=COMMIT, backend='CPU, flash attention disabled, f32 KV', context=CONTEXT),
-    modelSha256=MODELS, cases=cases)
-(root / 'reference.json').write_text(json.dumps(reference, separators=(',', ':')) + '\n')
+    print('largest logit', max(abs(v) for c in cases for s in c['steps'] for v in s['logits']))
+    print('reference difference between prompt splits', spread, '; smallest greedy margin', margin)
+    return cases
+
+
+def write(filename, cases, digests):
+    contents = dict(schema=1, referenceImplementation=dict(
+        name='llama.cpp', commit=COMMIT, backend='CPU, flash attention disabled, f32 KV', context=CONTEXT),
+        modelSha256=digests, cases=cases)
+    (root / filename).write_text(json.dumps(contents, separators=(',', ':')) + '\n')
+
+
+for name, digest in MODELS.items():
+    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
+write('reference.json', [c for name in MODELS for c in reference(name, root / name)], MODELS)
+with tempfile.TemporaryDirectory() as tmp:
+    decoded = Path(tmp) / 'decoded.gguf'
+    subprocess.run([sys.executable, str(root / 'generate.py'), str(decoded)], check=True)
+    write('reference-decoded.json', reference('q8_0.gguf', decoded), {'q8_0.gguf': MODELS['q8_0.gguf']})

@@ -1,0 +1,321 @@
+//! Description of a model graph for a GPU backend.
+//!
+//! An [`ArchGraph`](super::ArchGraph) lists its weights, its state and the
+//! operations of one batch of tokens; the backend uploads the weights once and
+//! runs the operations for every batch without copying anything back but the
+//! logits. An architecture that needs a new kind of layer adds a [`GpuOp`].
+//!
+//! State is addressed by position: position `p` is in row `p % rows`. No
+//! operation reads a position before 0, so starting over at position 0 needs no
+//! clearing. An operation with recurrent state must take it as zero when the
+//! batch starts at 0.
+
+use crate::model::{GpuOutputHead, RawWeight};
+
+/// Most tokens in one batch. A state buffer that a batch both writes and looks
+/// back in needs room for it; see [`GpuGraph::window_rows`].
+pub const GPU_MAX_BATCH: usize = 512;
+
+/// A weight matrix, `rows` outputs by `cols` inputs.
+#[derive(Clone, Copy)]
+pub enum GpuMatrix<'a> {
+    Packed(&'a RawWeight),
+    Dense {
+        data: &'a [f32],
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl GpuMatrix<'_> {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Packed(raw) => raw.num_rows,
+            Self::Dense { rows, .. } => *rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Packed(raw) => raw.blocks_per_row * raw.format.weights_per_block(),
+            Self::Dense { cols, .. } => *cols,
+        }
+    }
+}
+
+/// A buffer kept from one batch to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuStateBuffer {
+    pub rows: usize,
+    pub width: usize,
+    /// Store f16 where the device can, as the shared K/V cache does.
+    pub half: bool,
+}
+
+/// Index of a matrix in [`GpuGraph::matrices`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatrixId(pub usize);
+/// Index of a vector in [`GpuGraph::vectors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorId(pub usize);
+/// Index of a state buffer in [`GpuGraph::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateId(pub usize);
+/// Index of an intermediate buffer in [`GpuGraph::scratch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScratchId(pub usize);
+
+/// Attention of the batch over keys and values that it already appended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuAttention {
+    pub query: ScratchId,
+    pub keys: StateId,
+    pub values: StateId,
+    pub output: ScratchId,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// Positions a query sees, its own included.
+    pub window: usize,
+    /// Factor on the scores, usually `1 / sqrt(head_dim)`.
+    pub scale: f32,
+}
+
+/// One step of a batch. Buffers hold one row per token.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GpuOp {
+    /// `output = matrix * input`.
+    MatMul {
+        matrix: MatrixId,
+        input: ScratchId,
+        output: ScratchId,
+    },
+    /// RMSNorm of each consecutive piece as long as `weight`.
+    RmsNorm {
+        weight: VectorId,
+        input: ScratchId,
+        output: ScratchId,
+        eps: f32,
+    },
+    /// Split-half rotary embedding in place, for heads of twice as many values
+    /// as `inv_freqs` has.
+    Rope {
+        inv_freqs: VectorId,
+        data: ScratchId,
+    },
+    /// Write the rows of `input` to their positions in `state`.
+    Append {
+        input: ScratchId,
+        state: StateId,
+    },
+    Attention(GpuAttention),
+    /// Multiply each head of `data` by the sigmoid of its value in `gate`.
+    SigmoidGate {
+        gate: ScratchId,
+        data: ScratchId,
+    },
+    /// `output = silu(gate) * up`.
+    SiluMul {
+        gate: ScratchId,
+        up: ScratchId,
+        output: ScratchId,
+    },
+    /// `data += input`.
+    Add {
+        input: ScratchId,
+        data: ScratchId,
+    },
+    /// Gated causal depthwise convolution. A row of `input` is `[b, c, v]`;
+    /// `output = c * conv(b * v)`. `kernel` is `[steps][width]`, oldest first,
+    /// and `state` holds `b * v` of the last `steps - 1` tokens.
+    ShortConv {
+        input: ScratchId,
+        kernel: VectorId,
+        state: StateId,
+        output: ScratchId,
+    },
+}
+
+/// A model graph: everything but the lookup of the input rows.
+pub struct GpuGraph<'a> {
+    pub matrices: Vec<GpuMatrix<'a>>,
+    pub vectors: Vec<&'a [f32]>,
+    pub state: Vec<GpuStateBuffer>,
+    /// Values per token of each intermediate buffer.
+    pub scratch: Vec<usize>,
+    pub ops: Vec<GpuOp>,
+    /// Receives the rows of [`ArchGraph::gpu_input`](super::ArchGraph::gpu_input).
+    pub input: ScratchId,
+    /// Holds the last hidden states once all `ops` ran.
+    pub hidden: ScratchId,
+    pub output_norm: &'a [f32],
+    pub output_norm_eps: f32,
+    pub output_head: GpuOutputHead<'a>,
+}
+
+impl<'a> GpuGraph<'a> {
+    /// An empty graph whose input rows are the first hidden states.
+    pub fn new(
+        hidden_dim: usize,
+        output_norm: &'a [f32],
+        output_norm_eps: f32,
+        output_head: GpuOutputHead<'a>,
+    ) -> Self {
+        Self {
+            matrices: Vec::new(),
+            vectors: Vec::new(),
+            state: Vec::new(),
+            scratch: vec![hidden_dim],
+            ops: Vec::new(),
+            input: ScratchId(0),
+            hidden: ScratchId(0),
+            output_norm,
+            output_norm_eps,
+            output_head,
+        }
+    }
+
+    /// Add a matrix and multiply `input` by it.
+    pub fn mat_mul(&mut self, matrix: GpuMatrix<'a>, input: ScratchId, output: ScratchId) {
+        self.matrices.push(matrix);
+        self.ops.push(GpuOp::MatMul {
+            matrix: MatrixId(self.matrices.len() - 1),
+            input,
+            output,
+        });
+    }
+
+    /// Add norm weights and normalize `input` with them.
+    pub fn rms_norm(&mut self, weight: &'a [f32], input: ScratchId, output: ScratchId, eps: f32) {
+        let weight = self.vector(weight);
+        self.ops.push(GpuOp::RmsNorm {
+            weight,
+            input,
+            output,
+            eps,
+        });
+    }
+
+    pub fn vector(&mut self, data: &'a [f32]) -> VectorId {
+        self.vectors.push(data);
+        VectorId(self.vectors.len() - 1)
+    }
+
+    pub fn state(&mut self, rows: usize, width: usize, half: bool) -> StateId {
+        self.state.push(GpuStateBuffer { rows, width, half });
+        StateId(self.state.len() - 1)
+    }
+
+    pub fn scratch(&mut self, width: usize) -> ScratchId {
+        self.scratch.push(width);
+        ScratchId(self.scratch.len() - 1)
+    }
+
+    /// Rows of a state buffer in which every token of a batch sees `window`
+    /// positions. A batch of several tokens never goes past `max_seq_len`.
+    pub fn window_rows(window: usize, max_seq_len: usize) -> usize {
+        window
+            .saturating_add(GPU_MAX_BATCH - 1)
+            .min(max_seq_len)
+            .max(1)
+    }
+
+    /// Check that every index and size fits together.
+    pub fn validate(&self) -> Result<(), String> {
+        let scratch = |id: ScratchId| self.scratch.get(id.0).copied().ok_or("unknown buffer");
+        let vector = |id: VectorId| {
+            self.vectors
+                .get(id.0)
+                .map(|v| v.len())
+                .ok_or("unknown vector")
+        };
+        let state = |id: StateId| self.state.get(id.0).copied().ok_or("unknown state buffer");
+        let check = |op: &GpuOp| -> Result<bool, &'static str> {
+            Ok(match *op {
+                GpuOp::MatMul {
+                    matrix,
+                    input,
+                    output,
+                } => {
+                    let m = self.matrices.get(matrix.0).ok_or("unknown matrix")?;
+                    input != output && (m.cols(), m.rows()) == (scratch(input)?, scratch(output)?)
+                }
+                GpuOp::RmsNorm {
+                    weight,
+                    input,
+                    output,
+                    ..
+                } => {
+                    let width = vector(weight)?;
+                    input != output
+                        && width > 0
+                        && scratch(input)?.is_multiple_of(width)
+                        && scratch(input)? == scratch(output)?
+                }
+                GpuOp::Rope { inv_freqs, data } => {
+                    let half = vector(inv_freqs)?;
+                    half > 0 && scratch(data)?.is_multiple_of(2 * half)
+                }
+                GpuOp::Append { input, state: to } => {
+                    let to = state(to)?;
+                    to.rows > 0 && scratch(input)? == to.width
+                }
+                GpuOp::Attention(a) => {
+                    let (keys, values) = (state(a.keys)?, state(a.values)?);
+                    a.query != a.output
+                        && a.num_kv_heads > 0
+                        && a.num_heads.is_multiple_of(a.num_kv_heads)
+                        && a.head_dim > 0
+                        && a.window > 0
+                        && a.window <= keys.rows
+                        && keys == values
+                        && keys.width == a.num_kv_heads * a.head_dim
+                        && scratch(a.query)? == a.num_heads * a.head_dim
+                        && scratch(a.output)? == a.num_heads * a.head_dim
+                }
+                GpuOp::SigmoidGate { gate, data } => {
+                    let heads = scratch(gate)?;
+                    gate != data && heads > 0 && scratch(data)?.is_multiple_of(heads)
+                }
+                GpuOp::SiluMul { gate, up, output } => {
+                    gate != output
+                        && up != output
+                        && scratch(gate)? == scratch(up)?
+                        && scratch(gate)? == scratch(output)?
+                }
+                GpuOp::Add { input, data } => input != data && scratch(input)? == scratch(data)?,
+                GpuOp::ShortConv {
+                    input,
+                    kernel,
+                    state: past,
+                    output,
+                } => {
+                    let (width, past) = (scratch(output)?, state(past)?);
+                    input != output
+                        && !past.half
+                        && past.rows > 0
+                        && past.width == width
+                        && scratch(input)? == 3 * width
+                        && vector(kernel)? == (past.rows + 1) * width
+                }
+            })
+        };
+        for (i, op) in self.ops.iter().enumerate() {
+            match check(op) {
+                Ok(true) => {}
+                Ok(false) => return Err(format!("operation {i} has mismatched sizes: {op:?}")),
+                Err(what) => return Err(format!("operation {i} names an {what}: {op:?}")),
+            }
+        }
+        let hidden = scratch(self.hidden)?;
+        scratch(self.input)?;
+        let head = match self.output_head {
+            GpuOutputHead::F32(data) => hidden > 0 && data.len().is_multiple_of(hidden),
+            GpuOutputHead::Packed(raw) => GpuMatrix::Packed(raw).cols() == hidden,
+        };
+        if !head || self.output_norm.len() != hidden {
+            return Err("the output norm or head does not match the hidden state".into());
+        }
+        Ok(())
+    }
+}

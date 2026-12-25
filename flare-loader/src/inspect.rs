@@ -503,7 +503,10 @@ fn build_report(
 
         if is_matmul(&t.name) {
             raw_bytes = raw_bytes.saturating_add(bytes);
-            largest_raw = largest_raw.max(bytes);
+            // The GPU splits the output projection, and embeds on the CPU.
+            if !matches!(t.name.as_str(), "token_embd.weight" | "output.weight") {
+                largest_raw = largest_raw.max(bytes);
+            }
             *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
             if !matmul_formats.contains(&t.dtype) {
                 matmul_formats.push(t.dtype);
@@ -693,7 +696,7 @@ fn build_report(
     };
     let architecture_supported = config.is_some();
     if let Some(config) = &config {
-        if own_packed.is_some() {
+        if own_packed.is_some() && !crate::arch::supports_webgpu(gguf) {
             webgpu.downgrade(
                 SupportLevel::Unsupported,
                 format!(
@@ -706,6 +709,10 @@ fn build_report(
             cpu.downgrade(
                 SupportLevel::Experimental,
                 "LFM3 was checked with a small reference model, not with the official weights",
+            );
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "LFM3 on WebGPU was checked with a small reference model, not with the official weights",
             );
         }
         if config.architecture == Architecture::Qwen3 {

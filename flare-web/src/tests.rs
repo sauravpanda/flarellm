@@ -365,7 +365,7 @@ fn granite_async_prefill_and_decode_match_independent_fixture() {
 }
 
 #[test]
-fn lfm3_async_generation_matches_independent_fixture_and_refuses_webgpu() {
+fn lfm3_async_generation_matches_independent_fixture() {
     let bytes = include_bytes!("../../flare-loader/tests/fixtures/lfm3/q8_0.gguf");
     let mut reader = std::io::Cursor::new(bytes);
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
@@ -374,7 +374,7 @@ fn lfm3_async_generation_matches_independent_fixture_and_refuses_webgpu() {
     let (weights, _) =
         flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
     let mut model = Model::new(config, weights);
-    assert!(browser_gpu_refusal(&model).is_some());
+    assert!(browser_gpu_refusal(&model).is_none());
     let reference: serde_json::Value = serde_json::from_str(include_str!(
         "../../flare-loader/tests/fixtures/lfm3/reference.json"
     ))

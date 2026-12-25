@@ -391,8 +391,7 @@ fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
     if model.has_attention_biases() {
         return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
     }
-    model
-        .has_own_graph()
+    (!model.graph_supports_gpu())
         .then_some("this architecture uses WASM CPU: its graph has no WebGPU version")
 }
 
@@ -869,7 +868,8 @@ impl FlareEngine {
                 // the WebGPU init.  No-ops if raw weights aren't present or
                 // the backend doesn't support GPU forward.
                 self.model.upload_weights_to_gpu();
-                true
+                // The model may have refused, e.g. a context beyond the limits.
+                self.model.backend().supports_gpu_forward()
             }
             Err(_) => false,
         }
@@ -916,7 +916,8 @@ impl FlareEngine {
                 // See `init_gpu` — upload raw quantized weights to GPU buffers
                 // so forward() takes the fused single-encoder path.
                 self.model.upload_weights_to_gpu();
-                true
+                // The model may have refused, e.g. a context beyond the limits.
+                self.model.backend().supports_gpu_forward()
             }
             Err(_) => false,
         }
