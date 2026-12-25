@@ -11,7 +11,7 @@ from statistics import mean, median, stdev
 
 ROOT = Path(__file__).resolve().parent.parent
 # Two-sided 95% critical values of Student's t, by degrees of freedom.
-T95 = {2: 4.303, 3: 3.182, 4: 2.776}
+T95 = {2: 4.303, 3: 3.182, 4: 2.776, 9: 2.262}
 
 
 def load(path):
@@ -100,7 +100,19 @@ for commit, count in single.items():
     print(f"  {commit[:12]:<14} {count / 1e9:.1f} billion instructions"
           f" ({100 * (count / single['d409693'] - 1):+.1f}% vs April)")
 
-print("\n5. Pass rates")
+print("\n5. Follow-up messages, first token without reuse / with reuse")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-reuse-ttft.json")
+for case in data["cases"]:
+    rounds = case["rounds"]
+    prompt = median(r["prompt_tokens"] for r in rounds)
+    for clock in ("cpu_ms", "wall_ms"):
+        show_ratio(f"  {prompt:.0f}-token prompt, {clock}", [r["full"][clock] / r["reuse"][clock] for r in rounds])
+        print(f"      median {median(r['full'][clock] for r in rounds):.0f} ms without,"
+              f" {median(r['reuse'][clock] for r in rounds):.0f} ms with")
+    same = sum(r["full"]["tokens"] == r["reuse"]["tokens"] for r in rounds)
+    print(f"      reused {rounds[0]['reuse']['reused']} tokens; same reply in {same}/{len(rounds)} rounds")
+
+print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),
     ("no-tool cases answered in text", 4, 4),
