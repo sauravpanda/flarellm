@@ -42,6 +42,8 @@ fn q8_0(rows: usize, cols: usize, seed: u32) -> RawWeight {
     }
 }
 
+// `as_chunks` needs a newer Rust than the workspace supports.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn dequantize(raw: &RawWeight) -> Tensor {
     let values: Vec<f32> = raw
         .data
