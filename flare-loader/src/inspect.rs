@@ -354,7 +354,7 @@ fn file_type_name(id: u64) -> String {
 
 /// Whether the loader can dequantize this format to f32 (needed for
 /// embeddings, norms and the output head).
-fn can_dequantize(format: QuantFormat) -> bool {
+pub(crate) fn can_dequantize(format: QuantFormat) -> bool {
     matches!(
         format,
         QuantFormat::F32
@@ -671,6 +671,25 @@ fn build_report(
                 "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
             );
         }
+        if config.architecture == Architecture::Gemma4 {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                "Gemma 4 has no WebGPU implementation",
+            );
+            if browser {
+                // Advice about layer formats would not help.
+                cpu.reasons.clear();
+                cpu.downgrade(
+                    SupportLevel::Unsupported,
+                    "Gemma 4 runs only in the native engine, not in the browser",
+                );
+            } else {
+                cpu.downgrade(
+                    SupportLevel::Experimental,
+                    "Gemma 4 is checked against llama.cpp on small test models, not yet on released weights",
+                );
+            }
+        }
         if config.moe {
             cpu.downgrade(
                 SupportLevel::Experimental,
@@ -764,7 +783,7 @@ fn build_report(
                 .unwrap_or(WEBGPU_DEFAULT_MAX_BUFFER),
             budget_bytes: options.gpu_budget_bytes,
         });
-        let input = PeakMemoryInput {
+        let mut input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
@@ -784,7 +803,30 @@ fn build_report(
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
+        let own_footprint = config
+            .as_ref()
+            .filter(|c| c.architecture == Architecture::Gemma4)
+            .and_then(|_| crate::arch::gemma4::footprint(gguf, estimated).ok());
+        if let Some(footprint) = &own_footprint {
+            input.shape = footprint.shape;
+            input.resident_raw_bytes = footprint.packed_bytes;
+            input.resident_f32_bytes = footprint.f32_bytes;
+            if !browser {
+                // Packed tensors are read from the mapped file, not copied.
+                input.file_bytes = 0;
+            }
+        }
         let estimate = estimate_peak_memory(&input);
+        if browser && own_footprint.is_some() && estimate.wasm_peak_bytes > input.wasm_limit_bytes {
+            cpu.downgrade(
+                SupportLevel::Unsupported,
+                format!(
+                    "loading this file in the browser would need {} of WASM memory, above the {} limit",
+                    format_bytes_u64(estimate.wasm_peak_bytes),
+                    format_bytes_u64(input.wasm_limit_bytes)
+                ),
+            );
+        }
         if estimate.gpu_fits == Some(false) {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -794,7 +836,9 @@ fn build_report(
                 ),
             );
         }
-        if !estimate.fits {
+        // No context or format makes an unsupported architecture load.
+        let refused = browser && own_footprint.is_some();
+        if !estimate.fits && !refused {
             recommendation = Some(recommend(&input, &estimate, &quantization, browser));
         }
         memory = Some(estimate);

@@ -18,7 +18,9 @@ use tokio::time::timeout;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tower_http::cors::{Any, CorsLayer};
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
+use flare_core::config::Architecture;
 use flare_core::generate::Generator;
 use flare_core::json_constraint::{
     JsonConstraint, JsonSchema, TokenBytes, ToolCallStyle, ToolGrammar,
@@ -29,7 +31,9 @@ use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_core::tools::{self, OrderedJson, RenderOptions, ToolChoice};
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
-use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
+use flare_loader::weights::{
+    attach_quantized_output_weight, load_model_weights_with_raw, load_model_weights_zero_copy,
+};
 
 use api::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat};
 
@@ -67,6 +71,7 @@ struct Args {
 enum TokenizerState {
     Bpe(BpeTokenizer),
     Gguf(GgufVocab),
+    Gemma4(Gemma4Tokenizer),
 }
 
 /// Shared server state.
@@ -186,8 +191,15 @@ fn load_model_from_path(
     );
 
     eprintln!("Loading weights...");
-    let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut reader)
-        .map_err(|e| format!("Error loading weights: {e}"))?;
+    let gemma4 = config.architecture == Architecture::Gemma4;
+    let loaded = if gemma4 {
+        flare_loader::mmap::open_gguf(model_path)
+            .and_then(|(gguf, source)| load_model_weights_zero_copy(&gguf, source))
+            .map(|loaded| (loaded.weights, None))
+    } else {
+        load_model_weights_with_raw(&gguf, &mut reader)
+    };
+    let (weights, raw_layers) = loaded.map_err(|e| format!("Error loading weights: {e}"))?;
 
     let mut model = Model::new(config, weights);
     // Packed weights drive the int8 SIMD matvec kernels; without them every
@@ -197,6 +209,7 @@ fn load_model_from_path(
             model.set_raw_weights(raw);
             eprintln!("Quantized layer weights attached");
         }
+        None if gemma4 => eprintln!("Weights stay memory-mapped where possible"),
         None => eprintln!("Layer weights stay f32 (no uniformly packed format)"),
     }
     match attach_quantized_output_weight(&gguf, &mut reader, &mut model) {
@@ -209,9 +222,12 @@ fn load_model_from_path(
     // Load tokenizer: prefer external tokenizer.json, fall back to GGUF vocab
     let tokenizer = if let Some(path) = tokenizer_path {
         eprintln!("Loading tokenizer from {path}...");
-        let bpe =
-            BpeTokenizer::from_file(path).map_err(|e| format!("Error loading tokenizer: {e}"))?;
-        TokenizerState::Bpe(bpe)
+        let loaded = if gemma4 {
+            Gemma4Tokenizer::from_file(path).map(TokenizerState::Gemma4)
+        } else {
+            BpeTokenizer::from_file(path).map(TokenizerState::Bpe)
+        };
+        loaded.map_err(|e| format!("Error loading tokenizer: {e}"))?
     } else {
         match GgufTokenizer::from_gguf(&gguf).map_err(|e| format!("No tokenizer available: {e}"))? {
             GgufTokenizer::ByteLevelBpe(bpe) => {
@@ -222,6 +238,13 @@ fn load_model_from_path(
                     bpe.eos_token_id()
                 );
                 TokenizerState::Bpe(bpe)
+            }
+            GgufTokenizer::Gemma4(bpe) => {
+                eprintln!(
+                    "Using GGUF-embedded Gemma 4 BPE ({} tokens)",
+                    bpe.vocab_size()
+                );
+                TokenizerState::Gemma4(bpe)
             }
             GgufTokenizer::SentencePiece(vocab) => {
                 eprintln!(
@@ -417,6 +440,7 @@ fn single_token(tokenizer: &TokenizerState, text: &str) -> Option<u32> {
             .filter(|ids| ids.len() == 1)
             .map(|ids| ids[0]),
         TokenizerState::Gguf(vocab) => vocab.encode_token(text),
+        TokenizerState::Gemma4(bpe) => bpe.token_id(text),
     }
 }
 
@@ -458,6 +482,7 @@ fn constraint_vocab(
         .get_or_init(|| {
             Arc::new(TokenBytes::new(match tokenizer {
                 TokenizerState::Bpe(bpe) => bpe.token_bytes_table(len),
+                TokenizerState::Gemma4(bpe) => bpe.token_bytes_table(len),
                 TokenizerState::Gguf(vocab) => {
                     use flare_loader::tokenizer::TokenType;
                     let skip: Vec<bool> = vocab
@@ -745,6 +770,10 @@ fn encode_prompt(text: &str, tokenizer: &TokenizerState) -> Vec<u32> {
             }
         },
         TokenizerState::Gguf(vocab) => vocab.encode(text),
+        TokenizerState::Gemma4(bpe) => bpe.encode(text).unwrap_or_else(|e| {
+            eprintln!("Tokenization error: {e}");
+            Vec::new()
+        }),
     }
 }
 
@@ -758,24 +787,24 @@ struct TextStream {
 impl TextStream {
     /// Decode one token, returning any newly completed text.
     fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
-        match tokenizer {
-            TokenizerState::Bpe(bpe) => {
-                self.pending.extend(bpe.decode_bytes(&[token_id]).ok()?);
-                let valid = match std::str::from_utf8(&self.pending) {
-                    Ok(_) => self.pending.len(),
-                    // Invalid (not merely incomplete) bytes: flush lossily.
-                    Err(e) if e.error_len().is_some() => self.pending.len(),
-                    Err(e) => e.valid_up_to(),
-                };
-                if valid == 0 {
-                    return None;
-                }
-                let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                Some(text)
-            }
-            TokenizerState::Gguf(vocab) => Some(vocab.decode(&[token_id])),
+        let bytes = match tokenizer {
+            TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]).ok()?,
+            TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]).ok()?,
+            TokenizerState::Gguf(vocab) => return Some(vocab.decode(&[token_id])),
+        };
+        self.pending.extend(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            // Invalid (not merely incomplete) bytes: flush lossily.
+            Err(e) if e.error_len().is_some() => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid == 0 {
+            return None;
         }
+        let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+        self.pending.drain(..valid);
+        Some(text)
     }
 }
 
@@ -784,6 +813,7 @@ fn get_eos(tokenizer: &TokenizerState) -> Option<u32> {
     match tokenizer {
         TokenizerState::Bpe(bpe) => bpe.eos_token_id(),
         TokenizerState::Gguf(vocab) => vocab.eos_id,
+        TokenizerState::Gemma4(bpe) => bpe.eos_token_id(),
     }
 }
 

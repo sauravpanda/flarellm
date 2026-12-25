@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Gemma 4 E2B text models (`gemma4` GGUF) on the native CPU, in `flare-cli` and
+  `flare-server` (experimental). Output matches llama.cpp on small test models;
+  released weights have not been run. Preflight refuses these files in the browser.
+
 ## [@sauravpanda/flare 0.5.0]
 
 Prompts and Qwen3 now run on the GPU, 4-bit models are faster in WASM, and

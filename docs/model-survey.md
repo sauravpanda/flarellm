@@ -33,7 +33,7 @@ code but no reference tests.
 |---|---|---|---|---|---|---|---|
 | **IBM Granite 4.2** (`ibm-granite/granite-4.2-3b-GGUF`, official) | 2026-08 | 3B (40 layers, 2560 wide, GQA 40/8, head 64) | Apache-2.0 | `granite` | Llama graph plus `attention.scale` = 1/head_dim (not 1/√head_dim). Embedding, residual and logit multipliers are all 1.0. RoPE base 1e7, untied head, ChatML tokens with an empty `<think></think>` generation prompt, lone GPT-2 ByteLevel tokenizer | Unsupported architecture | **Small changes (done, see below)** |
 | Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | New ops |
-| Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also a tensor type 30 that Flare cannot dequantize) | New ops |
+| Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also tensor type 30, BF16, which Flare has decoded since #578) | New ops (**E2B text on native CPU done, real weights unverified, see below**) |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
 | Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | New ops, restrictive license |
 | Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop |
@@ -69,8 +69,10 @@ available to evaluate.
    small, Apache-2.0 and strong. It needs Gated DeltaNet (a recurrent state per
    layer), short convolutions, output gating and partial M-RoPE. This is a
    significant CPU and WGSL project. Track it as its own issue.
-4. **Defer:** Gemma 4 E2B/E4B (per-layer embeddings and KV sharing; E2B's Q8_0
-   is 5 GB), LFM3 (convolution layers and a revenue-limited license),
+4. **Gemma 4 E2B: native CPU, text only.** Checked against llama.cpp on small
+   untrained fixtures; no released weights have been run. The browser refuses it
+   ([below](#gemma-4-e2b-in-the-browser)).
+5. **Defer:** Gemma 4 E4B (untested), LFM3 (convolution layers and a revenue-limited license),
    Nanbeige 4.3 (layer looping is feasible, but 3B with a 166k vocabulary is
    native-only), Aion and olmicro (no GGUF yet).
 
@@ -88,6 +90,33 @@ available to evaluate.
   `\s+` alternative of the Hugging Face ByteLevel regex. Flare therefore
   requires the original `tokenizer.json` for Granite, which preflight already
   reports.
+
+## Gemma 4 E2B in the browser
+
+Tensor sizes come from the headers (first 24 MiB) of the published files. No
+weights were downloaded.
+
+| File | Tensor bytes | Token embedding | Per-layer table | Layers |
+|---|---|---|---|---|
+| `ggml-org` Q4_0 | 2,825,664,652 (2.63 GiB) | Q8_0, 427,819,008 | Q4_0, 1,321,205,760 | Q4_0, 1,047,969,792 |
+| `ggml-org` Q8_0 | 4,951,677,068 (4.61 GiB) | Q8_0, 427,819,008 | Q8_0, 2,495,610,880 | Q8_0, 1,999,552,512 |
+| `unsloth` Q4_0 | 3,025,557,644 (2.82 GiB) | Q4_K, 226,492,416 | Q5_K, 1,614,807,040 | Q4_0 and Q4_1, 1,045,463,040 |
+| `unsloth` Q4_K_M | 3,090,917,516 (2.88 GiB) | Q4_K, 226,492,416 | Q5_K, 1,614,807,040 | Q4_K and Q6_K, 1,110,822,912 |
+| `unsloth` Q4_K_S | 3,028,113,548 (2.82 GiB) | Q4_K, 226,492,416 | Q5_K, 1,614,807,040 | Q4_K and Q5_K, 1,048,018,944 |
+| NVIDIA Bolt Q4_K_M | 4,078,430,348 (3.80 GiB) | Q8_0, 427,819,008 | Q8_0, 2,495,610,880 | Q4_K and Q6_K, 1,126,305,792 |
+
+The rest of each file is a BF16 projection (27,525,120 bytes, 55 MB as f32),
+norms, and in the `unsloth` files 111 MB of F32 matrices.
+
+- **The weights of every 4-bit file fit 4 GiB on paper.** The official Q4_0 needs
+  2.63 GiB, plus 75.5 MB of keys and values at 4096 tokens.
+- **The current browser loader cannot load any of them.** It holds the whole file in
+  WASM memory together with the weights: preflight estimates 5.4 GiB for
+  the official Q4_0, 5.8–5.9 GiB for the `unsloth` files. Preflight therefore refuses Gemma 4 before the download.
+- **A browser version is possible with a different loader.** Streaming each tensor
+  directly into place removes the second copy. Keeping the per-layer table
+  outside WASM (it is read one row per token, for example from OPFS) would leave
+  about 1.4 GiB. Neither is implemented.
 
 ## Sources
 

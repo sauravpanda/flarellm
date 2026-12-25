@@ -76,14 +76,19 @@ pub enum Architecture {
     /// attention scale. Embedding/residual/logit multipliers other than 1 are
     /// rejected at load time.
     Granite,
+    /// Gemma 4 dense text models, on their own graph ([`crate::arch::gemma4`]).
+    Gemma4,
 }
 
 impl ModelConfig {
     /// Recognize the configured EOS plus Qwen3's secondary end-of-text token.
-    /// The official Qwen3 generation config uses both 151645 and 151643.
+    /// The official Qwen3 generation config uses both 151645 and 151643. Gemma 4
+    /// files name one of three end tokens.
     pub fn is_eos_token(&self, token: u32, configured_eos: Option<u32>) -> bool {
         configured_eos == Some(token)
             || (self.architecture == Architecture::Qwen3 && token == 151643)
+            || (self.architecture == Architecture::Gemma4
+                && crate::arch::gemma4::GEMMA4_END_TOKENS.contains(&token))
     }
 
     /// Factor applied to query vectors so that the standard

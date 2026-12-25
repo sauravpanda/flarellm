@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab};
 
 use crate::gguf::{GgufError, GgufFile, MetadataValue};
@@ -27,6 +28,8 @@ pub enum GgufTokenizer {
     SentencePiece(GgufVocab),
     /// Byte-level BPE (`tokenizer.ggml.model == "gpt2"`), e.g. SmolLM2, Qwen.
     ByteLevelBpe(BpeTokenizer),
+    /// Gemma 4 BPE (`tokenizer.ggml.model == "gemma4"`).
+    Gemma4(Gemma4Tokenizer),
 }
 
 impl GgufTokenizer {
@@ -35,12 +38,13 @@ impl GgufTokenizer {
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         match gguf_tokenizer_model(gguf) {
             Some("gpt2") => bpe_tokenizer_from_gguf(gguf).map(Self::ByteLevelBpe),
+            Some("gemma4") => crate::arch::gemma4::tokenizer(gguf).map(Self::Gemma4),
             _ => GgufVocab::from_gguf(gguf).map(Self::SentencePiece),
         }
     }
 }
 
-fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>, GgufError> {
+pub(crate) fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>, GgufError> {
     match gguf.metadata.get(key) {
         Some(MetadataValue::Array(arr)) => arr
             .iter()
@@ -672,7 +676,7 @@ mod tests {
         let gguf = make_gpt2_gguf("smollm");
         let tok = match GgufTokenizer::from_gguf(&gguf).unwrap() {
             GgufTokenizer::ByteLevelBpe(t) => t,
-            GgufTokenizer::SentencePiece(_) => panic!("gpt2 must not use SentencePiece"),
+            _ => panic!("gpt2 must use byte-level BPE"),
         };
         assert_eq!(tok.encode("hi hi\n<|endoftext|>").unwrap(), [4, 5, 6, 0]);
         assert_eq!(tok.decode(&[4, 5, 6]).unwrap(), "hi hi\n");

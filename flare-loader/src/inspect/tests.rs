@@ -541,3 +541,38 @@ fn report_serializes_with_camel_case_keys() {
     assert_eq!(options.context_length, Some(512));
     assert_eq!(options.kv_dtype, Some(KvDtype::F16));
 }
+
+#[test]
+fn gemma4_is_native_only() {
+    let model = include_bytes!("../../tests/fixtures/gemma4/e2b-q4_0.gguf");
+    let size = Some(model.len() as u64);
+    let native = InspectOptions {
+        target: Target::Native,
+        ..InspectOptions::default()
+    };
+    let native = complete(model, size, &native);
+    assert!(native.architecture_supported && native.loadable);
+    assert_eq!(native.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(
+        native.compatibility.webgpu.status,
+        SupportLevel::Unsupported
+    );
+    // Two global layers of one 64-wide head, keys and values.
+    let memory = native.memory.unwrap();
+    assert_eq!(memory.kv_cache_bytes, 1024 * 2 * 64 * 2 * 4);
+
+    let browser = InspectOptions::default();
+    let report = complete(model, size, &browser);
+    assert!(!report.loadable);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    assert!(reasons.contains("only in the native engine"), "{reasons}");
+    let limited = InspectOptions {
+        wasm_limit_bytes: Some(1 << 18),
+        ..browser
+    };
+    let report = complete(model, size, &limited);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    assert!(reasons.contains("above the 256"), "{reasons}");
+    assert!(!reasons.contains("Q4_0"), "{reasons}");
+    assert!(report.recommendation.is_none());
+}

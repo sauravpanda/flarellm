@@ -2,14 +2,18 @@ use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::time::Instant;
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
+use flare_core::config::Architecture;
 use flare_core::generate::Generator;
 use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_loader::gguf::GgufFile;
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
-use flare_loader::weights::{attach_quantized_output_weight, load_model_weights_with_raw};
+use flare_loader::weights::{
+    attach_quantized_output_weight, load_model_weights_with_raw, load_model_weights_zero_copy,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -77,7 +81,14 @@ fn main() {
     eprintln!("Context:      {}", config.max_seq_len);
 
     eprintln!("Loading weights...");
-    let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut file).unwrap_or_else(|e| {
+    let loaded = if config.architecture == Architecture::Gemma4 {
+        flare_loader::mmap::open_gguf(model_path)
+            .and_then(|(gguf, source)| load_model_weights_zero_copy(&gguf, source))
+            .map(|loaded| (loaded.weights, None))
+    } else {
+        load_model_weights_with_raw(&gguf, &mut file)
+    };
+    let (weights, raw_layers) = loaded.unwrap_or_else(|e| {
         eprintln!("Error loading weights: {}", e);
         std::process::exit(1);
     });
@@ -93,9 +104,14 @@ fn main() {
     eprintln!("Model loaded in {:.1}s", start.elapsed().as_secs_f32());
 
     // Load tokenizer (from file or GGUF metadata)
-    let mut tokenizer: Option<BpeTokenizer> = tokenizer_path.map(|path| {
+    let mut tokenizer: Option<Box<dyn Tokenizer>> = tokenizer_path.map(|path| {
         eprintln!("Loading tokenizer from {}...", path);
-        BpeTokenizer::from_file(path).unwrap_or_else(|e| {
+        let loaded: Result<Box<dyn Tokenizer>, _> = if config.architecture == Architecture::Gemma4 {
+            Gemma4Tokenizer::from_file(path).map(|t| Box::new(t) as _)
+        } else {
+            BpeTokenizer::from_file(path).map(|t| Box::new(t) as _)
+        };
+        loaded.unwrap_or_else(|e| {
             eprintln!("Error loading tokenizer: {}", e);
             std::process::exit(1);
         })
@@ -111,7 +127,15 @@ fn main() {
                     bpe.bos_token_id(),
                     bpe.eos_token_id()
                 );
-                tokenizer = Some(bpe);
+                tokenizer = Some(Box::new(bpe));
+                None
+            }
+            Ok(GgufTokenizer::Gemma4(bpe)) => {
+                eprintln!(
+                    "Using GGUF-embedded Gemma 4 BPE ({} tokens)",
+                    bpe.vocab_size()
+                );
+                tokenizer = Some(Box::new(bpe));
                 None
             }
             Ok(GgufTokenizer::SentencePiece(vocab)) => {
@@ -184,7 +208,7 @@ fn main() {
             let formatted = template.apply(&messages);
             generate_text(
                 &mut model,
-                tokenizer.as_ref(),
+                tokenizer.as_deref(),
                 gguf_vocab.as_ref(),
                 &formatted,
                 &params,
@@ -194,7 +218,7 @@ fn main() {
         } else {
             generate_text(
                 &mut model,
-                tokenizer.as_ref(),
+                tokenizer.as_deref(),
                 gguf_vocab.as_ref(),
                 prompt_text,
                 &params,
@@ -250,7 +274,7 @@ fn main() {
             io::stderr().flush().ok();
             let response = generate_and_collect(
                 &mut model,
-                tokenizer.as_ref(),
+                tokenizer.as_deref(),
                 gguf_vocab.as_ref(),
                 &formatted,
                 &params,
@@ -286,7 +310,7 @@ fn main() {
             model.reset();
             generate_text(
                 &mut model,
-                tokenizer.as_ref(),
+                tokenizer.as_deref(),
                 gguf_vocab.as_ref(),
                 input,
                 &params,
@@ -308,7 +332,7 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
 /// Encode text to tokens using available tokenizer, or byte-level fallback.
 fn encode_prompt(
     text: &str,
-    tokenizer: Option<&BpeTokenizer>,
+    tokenizer: Option<&dyn Tokenizer>,
     vocab: Option<&GgufVocab>,
 ) -> Vec<u32> {
     if let Some(tok) = tokenizer {
@@ -334,7 +358,7 @@ fn encode_prompt(
 /// Decode a token ID to text using available tokenizer.
 fn decode_token(
     token_id: u32,
-    tokenizer: Option<&BpeTokenizer>,
+    tokenizer: Option<&dyn Tokenizer>,
     vocab: Option<&GgufVocab>,
 ) -> Option<String> {
     if let Some(tok) = tokenizer {
@@ -344,7 +368,7 @@ fn decode_token(
 }
 
 /// Get EOS token ID from available tokenizer.
-fn get_eos(tokenizer: Option<&BpeTokenizer>, vocab: Option<&GgufVocab>) -> Option<u32> {
+fn get_eos(tokenizer: Option<&dyn Tokenizer>, vocab: Option<&GgufVocab>) -> Option<u32> {
     if let Some(tok) = tokenizer {
         return tok.eos_token_id();
     }
@@ -353,7 +377,7 @@ fn get_eos(tokenizer: Option<&BpeTokenizer>, vocab: Option<&GgufVocab>) -> Optio
 
 fn generate_text(
     model: &mut Model,
-    tokenizer: Option<&BpeTokenizer>,
+    tokenizer: Option<&dyn Tokenizer>,
     vocab: Option<&GgufVocab>,
     prompt: &str,
     params: &SamplingParams,
@@ -394,7 +418,7 @@ fn generate_text(
 /// Like generate_text but collects the output string for chat history.
 fn generate_and_collect(
     model: &mut Model,
-    tokenizer: Option<&BpeTokenizer>,
+    tokenizer: Option<&dyn Tokenizer>,
     vocab: Option<&GgufVocab>,
     prompt: &str,
     params: &SamplingParams,

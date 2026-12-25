@@ -36,6 +36,7 @@ where
     R: Read + Seek,
     F: Fn(usize, usize),
 {
+    crate::arch::check_streamable(gguf)?;
     let mut tensors = gguf.load_all_tensors(reader)?;
     if let Some(weights) = crate::arch::assemble(gguf, &mut tensors, &mut HashMap::new())? {
         return Ok(weights);
@@ -173,6 +174,7 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     reader: &mut R,
     skip_f32_for_matmul: bool,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
+    crate::arch::check_streamable(gguf)?;
     let (tensors, raw_map) = if skip_f32_for_matmul {
         let skip = matmul_skip_set(gguf)?;
         if skip.is_empty() {
@@ -218,11 +220,20 @@ const OUTPUT: &str = "output.weight";
 /// `Model::set_quantized_output_weight`. The views keep `source` alive.
 ///
 /// Every tensor range is bounds-checked against `source`, so a truncated or
-/// malformed file is an error rather than a panic.
+/// malformed file is an error rather than a panic. Gemma 4 loads only through
+/// this function.
 pub fn load_model_weights_zero_copy(
     gguf: &GgufFile,
     source: ByteSource,
 ) -> Result<ZeroCopyWeights, GgufError> {
+    if let Some(weights) = crate::arch::load_mapped(gguf, &source)? {
+        return Ok(ZeroCopyWeights {
+            weights,
+            raw_layers: None,
+            token_embedding: None,
+            output: None,
+        });
+    }
     let file_len = (*source).as_ref().len();
     let matmul = matmul_skip_set(gguf)?;
     let mut tensors = HashMap::with_capacity(gguf.tensors.len());
