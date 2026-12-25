@@ -1,7 +1,12 @@
 # Flare browser SDK
 
-Build with `npm install && npm run build`. The build generates WASM bindings first,
-then compiles and typechecks the TypeScript SDK against those bindings.
+```bash
+npm install @sauravpanda/flare   # 0.4.0 or later; earlier versions lack this SDK
+```
+
+To build from a checkout instead, run `npm install && npm run build`. The build
+generates WASM bindings first, then compiles and typechecks the TypeScript SDK
+against those bindings.
 
 ```js
 import { Flare } from '@sauravpanda/flare';

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.4.0]
+
+The first npm release with the worker-backed SDK (#447). It includes everything
+under 0.3.0 below, which was tagged but never reached npm. Upgrading from 0.2.21:
+
+- New: the worker-backed SDK (`import { Flare } from '@sauravpanda/flare'`) and
+  the `./worker` entry. 0.2.x shipped only the low-level WASM bindings.
+- The package root still exports the low-level bindings (including the default
+  `init`), now alongside the SDK; `@sauravpanda/flare/wasm` exports only the
+  bindings.
+- Browser WebGPU decoding must use the async API (`next_token_async`).
+- Browser Q4_0 models are refused at preflight (#529).
+
+The entries below also cover the Rust crates, which are versioned separately.
+
 ### Added
 - The native engine and FlareKit accept contexts up to 4,096 tokens (was 512). The default stays 512, now `DEFAULT_CONTEXT`; `MAX_CONTEXT` is 4,096. With a 3,736-token prompt, Qwen3-0.6B Q8_0 and Qwen3-1.7B Q4_K_M reproduce llama.cpp's 24 greedy tokens (opt-in test). New: `count_tokens` for a prompt or templated chat, `prefill_step` so that long prompts can be cancelled between 256-token steps (`generate` and FlareKit do this), and `kv_bytes_per_token`. The C ABI gains `flare_native_count_tokens` and `flare_native_prefill_step`, FlareKit `countTokens`.
 - Follow-up messages start faster (#525). The browser SDK keeps the processed context between requests and processes only what a new prompt adds; `reset()` drops it and `reuseContext: false` turns it off. `timings` gains `promptTokens` and `reusedTokens`, and `prefillTokens` now counts only the tokens a request processed. A cancelled request keeps the part of the prompt already processed. `flare-server --reuse-context` does the same for one conversation at a time and reports `usage.prompt_tokens_details.cached_tokens`; it is off by default because response times then reveal whether a prompt starts like the previous client's. The WASM engine gains `reset_stream` and `begin_stream_reusing`.
@@ -40,19 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - npm publish workflow authenticates with npm Trusted Publishing (GitHub OIDC) instead of an `NPM_TOKEN` secret, and installs npm 11.5.1 or later for it.
 - One benchmark harness (#557 and #556 merged): `flare-bench` gains `--chunked` (`ppN-chunked`, the TTFT cost of the SDK's cancellable prefill) and peak RSS / macOS footprint per model; the browser bench (`run.mjs --bench`) adds cold vs cached load, memory (process-tree RSS, WASM heap, `measureUserAgentSpecificMemory`) and engine-level rows for tokenizer-free models and one-pass vs chunked prefill. CI's `perf` job runs both on a synthetic fixture, and `benchmarks/check.mjs` gates on a variance-derived `ci` baseline once one is recorded (report-only until then). `benchmarks/run.mjs` and the `release_bench` example are removed.
 
-## [@sauravpanda/flare 0.3.0] - not yet published
+## [@sauravpanda/flare 0.3.0] - tagged, never published to npm
 
-Release candidate for the npm package (#447). The version is set in
-`flare-web/package.json`; publishing happens when a `flare-web-v0.3.0` GitHub
-release is created. Upgrading from 0.2.21:
-
-- New: the worker-backed SDK (`import { Flare } from '@sauravpanda/flare'`) and
-  the `./worker` entry. 0.2.x shipped only the low-level WASM bindings.
-- The package root still exports the low-level bindings (including the default
-  `init`), now alongside the SDK; `@sauravpanda/flare/wasm` exports only the
-  bindings.
-- Browser WebGPU decoding must use the async API (`next_token_async`).
-- Browser Q4_0 models are refused at preflight (#529).
+The publish of tag `flare-web-v0.3.0` failed; 0.4.0 replaces it.
 
 The entries below also cover the Rust crates, which are versioned separately.
 

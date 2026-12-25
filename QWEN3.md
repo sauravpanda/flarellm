@@ -23,8 +23,7 @@ console.log(answer.text);
 flare.dispose();
 ```
 
-The published npm package (0.2.21) does not include this support yet, so build
-and install the package from source. See [SDK setup](flare-web/README.md) for module workers,
+This needs `@sauravpanda/flare` 0.4.0 or later; 0.2.21 does not include it. See [SDK setup](flare-web/README.md) for module workers,
 import maps/bundlers, CORS and serving `dist/` and `pkg/`. The sample uses greedy
 sampling to reproduce the recorded reference, not as a universal sampling
 recommendation. No model weights are included in the package or repository.
