@@ -171,21 +171,28 @@ No issue by the owner covers these.
    are done (#579). `NativeEngine` is still limited to Qwen3 and greedy output,
    with no JSON or tool constraints or context reuse, although core supports
    them. Embedding apps need these. `flare-native/src/`.
-3. **Fix the live demo's routing link (S).** The Pages workflow publishes only
-   `index.html`, so `routing.html` returns 404.
-   `.github/workflows/deploy-pages.yml`.
-4. **Models on GPU beyond Llama (L).** Q/K normalization for Qwen3 and Q/K/V biases
+3. **Fix the live demo's routing link (S).** Done in #589.
+4. **Models on GPU beyond Llama (L).** Qwen3 was approved on 2026-12-25; Qwen2.5
+   still needs approval. Q/K normalization for Qwen3 and Q/K/V biases
    for Qwen2.5, after milestone 4. `flare-gpu/`, `flare-core/src/model.rs`.
 5. **Qwen3.5 (L).** The next browser-sized architecture according to the
    [survey](model-survey.md); it needs new operators on CPU and GPU.
 
 ## Next work items
 
-| Rank | Item | Issue | Size | Done when |
-|---|---|---|---|---|
-| 1 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
-| 2 | One prefill body instead of two | [#507] | M | Same output, no native slowdown in paired rounds |
-| 3 | GPU prefill with one readback | [#510] | L | Milestone 4's boxes are ticked |
+Re-ranked on 2026-12-25, when GPU prompt processing reached review ([#592]).
+
+| Rank | Item | Issue | Size | Why now | Done when |
+|---|---|---|---|---|---|
+| 1 | Merge GPU prompt processing | [#510], [#507] | S | The largest gain in sight: 3.7 s to 0.22 s before the first word at 512 tokens (provisional) | [#592] is on `main` and CI is green |
+| 2 | Publish the next npm version | [#532] | S | 0.4.0 lacks the faster 4-bit kernels, the "model too large" error and item 1 | Owner approves; a clean install answers in a real browser |
+| 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine. Record it after item 1, or again |
+| 4 | Measure in a real browser page | [#510] | M | The 4-bit and context reuse results come from Node, not a page | GPU against CPU prompts, 4-bit against 8-bit, and reuse, ten rounds each |
+| 5 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
+| 6 | Qwen3 on the GPU | None | L | Our best small model, and the one that calls tools, runs only on the CPU in browsers. Item 1 does not help it | Approved 2026-12-25, see proposal 4. Tokens match the CPU; faster in paired rounds |
+| 7 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+
+Items 1 to 5 finish milestones 1 and 4. Item 6 is the next milestone.
 
 ## Experiment queue
 
@@ -198,9 +205,10 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Browser 4-bit | Is Q4_K_M as fast as Q8_0 in WASM, as it nearly is natively? | Done: no, 0.31× in decode and 0.46× in prefill |
 | Q6_K in WASM | Does a SIMD kernel fix the 4-bit slowness? | Done: 1.9× faster |
 | Q4_K in WASM | Can a faster kernel close the rest of the gap? | Done: decode 1.36× faster, now 0.80× of Q8_0 |
-| Harder tool calls | Does forcing a valid format help with sampling and nested details? | Queued |
-| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 2 |
-| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
+| Harder tool calls | Does forcing a valid format help with sampling and nested details? | Done: 220 of 220 calls usable, against 203 of 220; the details are no more often right |
+| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 1 |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 4 |
+| 4-bit and reuse in a page | Do the Node results hold in Chromium? | With item 4 |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441
@@ -214,3 +222,4 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 [#525]: https://github.com/sauravpanda/flarellm/issues/525
 [#529]: https://github.com/sauravpanda/flarellm/issues/529
 [#532]: https://github.com/sauravpanda/flarellm/issues/532
+[#592]: https://github.com/sauravpanda/flarellm/pull/592

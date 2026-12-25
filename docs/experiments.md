@@ -22,6 +22,7 @@ python3 benchmarks/experiment_stats.py
 | 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
 | 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
 | 9 | Did new browser code for 4-bit models help? | **Yes.** Reading is about 1.9× faster and writing about 2.5×, close to 8-bit speed | Strong |
+| 10 | Does forcing a valid format help on harder tool calls? | **Yes.** Every call was usable (220 of 220, against 203 of 220), but the details were no more often right | Good, one model |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -230,8 +231,8 @@ should check them before acting. Even 16 of 16 only shows that the true rate is
 probably above about 80%, because 16 is a small test.
 
 **No effect found.** Flare can force replies into a valid format. Here it changed
-nothing, because the model already got the format right every time. A harder test
-is needed to see whether it helps.
+nothing, because the model already got the format right every time. Experiment 10
+is the harder test.
 
 ## 8. 4-bit models in the browser engine
 
@@ -299,6 +300,51 @@ also from rounding.
 So 4-bit is still a little slower than 8-bit in the browser engine, and uses 29% less
 memory.
 
+## 10. Harder tool calls
+
+**Question.** Experiment 7 was too easy to show whether forcing a valid format
+helps. Does it help when the details are nested, the request paraphrases the
+allowed values ("top secret" for `confidential`), and the reply is partly random,
+as in a normal chat?
+
+**Test.** Qwen3-0.6B, 12 requests that each need one tool. Each ran with 10 random
+seeds at two settings, with and without the format rules: 480 replies. Both sides
+of a pair had the same prompt and the same random numbers.
+
+- *Recommended:* the settings Qwen suggests (temperature 0.7, top-p 0.8, top-k 20).
+- *Plain:* the model's own probabilities (temperature 1), so more varied replies.
+
+The model tried to call a tool in 220 of 240 replies on each side. In the other 20,
+all for the same request, it answered in text instead.
+
+| Attempted calls an app could use | With the rules | Without |
+|---|---:|---:|
+| Recommended settings | 110 of 110 | 107 of 110 |
+| Plain settings | 110 of 110 | 96 of 110 |
+| Both | **220 of 220 (98–100%)** | **203 of 220 (88–95%)** |
+
+| All the details right, of all replies | With the rules | Without |
+|---|---:|---:|
+| Both settings | 57 of 240 (19–30%) | 54 of 240 (18–28%) |
+
+**Why the free calls failed.** Most missed a closing bracket. Others left out a
+required field, invented a value that isn't on the list (`urgent`), or wrote
+`60 * 60` where a number belongs.
+
+**How sure are we?** In 17 pairs only the rules gave a usable call; the opposite
+never happened. Seeds of one request resemble each other, so the fairer count is
+by request: 6 of 12 requests had such failures, all in the same direction. Chance
+alone would do that about 3% of the time (sign test). At the recommended settings
+alone, 3 failures are too few to claim a difference.
+
+**What it means.** The rules remove a real failure. They do not make the model
+understand better: three quarters of replies still had a wrong detail, such as
+`3600` minutes for one hour, or an invented address for an order to pick up. Apps
+should check the values, or ask the user to confirm them.
+
+**Limits.** One small model and 12 requests written by us. The percentages
+describe this set, not tool calling in general.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -324,7 +370,7 @@ memory.
 
 1. Record a clean baseline on an idle machine, with at least 10 rounds.
 2. Repeat experiment 5 in a real browser; it ran under Node.js.
-3. Test tool calling on 100 or more harder requests.
+3. Test tool calling with a larger model, to see whether the details improve.
 4. Test other hardware: newer Macs, Windows and Linux PCs, and phones.
 
 ## Where the data is
@@ -340,3 +386,4 @@ memory.
 | 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
 | 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |
 | 9 | [`2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json), [`…-q4k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4k-kernel.json) and [`…-q4km-after.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km-after.json), from the same script |
+| 10 | [`results-hard-qwen3-0.6b-q8_0.json`](../evaluations/tools/results-hard-qwen3-0.6b-q8_0.json), from [`qwen3_tool_sampling.rs`](../flare-server/tests/qwen3_tool_sampling.rs) |
