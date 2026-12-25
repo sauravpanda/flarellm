@@ -175,8 +175,8 @@ No issue by the owner covers these.
 4. **Models on GPU beyond Llama (L).** Qwen3 is done (#597). Qwen2.5 needs
    approval and Q/K/V biases on the GPU. `flare-gpu/`, `flare-core/src/model.rs`.
 5. **Qwen3.5 (L).** The next browser-sized architecture according to the
-   [survey](model-survey.md). The CPU path is implemented and fixture-tested.
-   Left: a comparison on a trained model, and WebGPU operators.
+   [survey](model-survey.md). The CPU and WebGPU paths are implemented and
+   fixture-tested. Left: a comparison on a trained model.
 
 ## Next work items
 

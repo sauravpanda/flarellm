@@ -82,6 +82,36 @@ pub struct GpuAttention {
     pub scale: f32,
 }
 
+/// Gated DeltaNet recurrence. For each value head, with unit-length `q` and `k`
+/// of key head `head % key_heads`, every token updates a matrix `S`:
+///
+/// ```text
+/// S    = S * exp(a * softplus(alpha + dt))
+/// S   += sigmoid(beta) * (v - S k) k^T
+/// out  = S q * scale
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuGatedDeltaNet {
+    /// Queries, then keys, `key_heads` heads each, all of unit length. As wide as
+    /// `values`; the rest is not read.
+    pub unit: ScratchId,
+    /// The values follow room for the queries and keys.
+    pub values: ScratchId,
+    /// One value per value head, as is `beta`.
+    pub alpha: ScratchId,
+    pub beta: ScratchId,
+    /// `a` of every value head, then `dt` of every value head.
+    pub decay: VectorId,
+    /// `S` of every value head; row `j` holds the weights of output `j`. The
+    /// whole buffer is rewritten by each token, not addressed by position.
+    pub state: StateId,
+    pub output: ScratchId,
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub head_dim: usize,
+    pub scale: f32,
+}
+
 /// One step of a batch. Buffers hold one row per token.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GpuOp {
@@ -98,11 +128,20 @@ pub enum GpuOp {
         output: ScratchId,
         eps: f32,
     },
-    /// Split-half rotary embedding in place, for heads of twice as many values
-    /// as `inv_freqs` has.
+    /// Split-half rotary embedding in place, on the first `2 * inv_freqs.len()`
+    /// of the `head_dim` values of each head.
     Rope {
         inv_freqs: VectorId,
         data: ScratchId,
+        head_dim: usize,
+    },
+    /// Copy a part of each consecutive piece of `stride` values: `output` gets
+    /// the values from `offset` on, as many of each piece as it has room for.
+    Slice {
+        input: ScratchId,
+        output: ScratchId,
+        stride: usize,
+        offset: usize,
     },
     /// Write the rows of `input` to their positions in `state`.
     Append {
@@ -110,6 +149,7 @@ pub enum GpuOp {
         state: StateId,
     },
     Attention(GpuAttention),
+    GatedDeltaNet(GpuGatedDeltaNet),
     /// Multiply each head of `data` by the sigmoid of its value in `gate`.
     SigmoidGate {
         gate: ScratchId,
@@ -130,6 +170,15 @@ pub enum GpuOp {
     /// `output = c * conv(b * v)`. `kernel` is `[steps][width]`, oldest first,
     /// and `state` holds `b * v` of the last `steps - 1` tokens.
     ShortConv {
+        input: ScratchId,
+        kernel: VectorId,
+        state: StateId,
+        output: ScratchId,
+    },
+    /// Causal depthwise convolution: `output = silu(conv(input))`. `kernel` is
+    /// `[steps][width]`, oldest first, and `state` holds the last `steps - 1`
+    /// rows of `input`.
+    CausalConv {
         input: ScratchId,
         kernel: VectorId,
         state: StateId,
@@ -253,9 +302,29 @@ impl<'a> GpuGraph<'a> {
                         && scratch(input)?.is_multiple_of(width)
                         && scratch(input)? == scratch(output)?
                 }
-                GpuOp::Rope { inv_freqs, data } => {
+                GpuOp::Rope {
+                    inv_freqs,
+                    data,
+                    head_dim,
+                } => {
                     let half = vector(inv_freqs)?;
-                    half > 0 && scratch(data)?.is_multiple_of(2 * half)
+                    half > 0 && 2 * half <= head_dim && scratch(data)?.is_multiple_of(head_dim)
+                }
+                GpuOp::Slice {
+                    input,
+                    output,
+                    stride,
+                    offset,
+                } => {
+                    let (from, to) = (scratch(input)?, scratch(output)?);
+                    let pieces = from.checked_div(stride).unwrap_or(0);
+                    input != output
+                        && pieces > 0
+                        && from.is_multiple_of(stride)
+                        && to > 0
+                        && to.is_multiple_of(pieces)
+                        && offset < stride
+                        && to / pieces <= stride - offset
                 }
                 GpuOp::Append { input, state: to } => {
                     let to = state(to)?;
@@ -273,6 +342,36 @@ impl<'a> GpuGraph<'a> {
                         && keys.width == a.num_kv_heads * a.head_dim
                         && scratch(a.query)? == a.num_heads * a.head_dim
                         && scratch(a.output)? == a.num_heads * a.head_dim
+                }
+                GpuOp::GatedDeltaNet(n) => {
+                    let state = state(n.state)?;
+                    let inner = n.value_heads * n.head_dim;
+                    let row = 2 * n.key_heads * n.head_dim + inner;
+                    ![n.unit, n.values, n.alpha, n.beta].contains(&n.output)
+                        && n.key_heads > 0
+                        && inner > 0
+                        && n.value_heads.is_multiple_of(n.key_heads)
+                        && (scratch(n.unit)?, scratch(n.values)?) == (row, row)
+                        && scratch(n.alpha)? == n.value_heads
+                        && scratch(n.beta)? == n.value_heads
+                        && scratch(n.output)? == inner
+                        && vector(n.decay)? == 2 * n.value_heads
+                        && !state.half
+                        && (state.rows, state.width) == (inner, n.head_dim)
+                }
+                GpuOp::CausalConv {
+                    input,
+                    kernel,
+                    state: past,
+                    output,
+                } => {
+                    let (width, past) = (scratch(output)?, state(past)?);
+                    input != output
+                        && !past.half
+                        && past.rows > 0
+                        && past.width == width
+                        && scratch(input)? == width
+                        && vector(kernel)? == (past.rows + 1) * width
                 }
                 GpuOp::SigmoidGate { gate, data } => {
                     let heads = scratch(gate)?;

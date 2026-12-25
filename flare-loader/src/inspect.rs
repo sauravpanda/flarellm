@@ -732,6 +732,10 @@ fn build_report(
                 SupportLevel::Experimental,
                 "Qwen3.5 was checked with a small reference model, not with trained weights",
             );
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "Qwen3.5 on WebGPU was checked with a small reference model, not with trained weights",
+            );
         }
         if config.architecture == Architecture::Nanbeige {
             cpu.downgrade(

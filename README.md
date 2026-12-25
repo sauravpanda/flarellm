@@ -44,7 +44,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ |
 | Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Unsupported: CPU fallback ¹⁹ | Tested, fixture only ¹⁹ | Unsupported: rejected ¹⁹ |
-| Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Unsupported: CPU fallback ²⁰ | Tested, Q8_0 fixture only ²⁰ | Unsupported: rejected ²⁰ |
+| Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Tested, fixture only ²⁰ | Tested, Q8_0 fixture only ²⁰ | Tested, Q8_0 fixture only ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | Gemma 4 E2B, text only (Q4_0/F32) | Experimental: fixture tested ²¹ | Unsupported: runs on CPU ²¹ | **Unsupported**: refused at preflight ²¹ | **Unsupported**: refused at preflight ²¹ |
@@ -181,7 +181,10 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     gated full-attention layers, partial rotary positions, a tied output and an
     unused MTP block against 16 steps of pinned llama.cpp logits, with Q8_0 and
     with F32 weights. The packaged browser runner repeats the Q8_0 run on WASM
-    CPU on each load path, but not the F32 run. Tokenizer IDs and the
+    CPU on each load path, but not with F32 weights.
+    `flare-gpu/tests/qwen35_fixture.rs` and the same browser runner check prompts
+    and decoding on WebGPU, on an Apple GPU and software adapters; the native
+    test also compares 500 decoded tokens with the CPU. Tokenizer IDs and the
     non-thinking template match Hugging Face on 99 texts. **No trained Qwen3.5
     model has been run**: the opt-in test (`QWEN35_GGUF`) is ready but unused, so
     preflight says experimental. Images, MTP and thinking mode are not supported.
@@ -642,7 +645,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
-- [ ] Qwen3.5 text models on native and WASM CPU. A fixture matches llama.cpp, but no trained model has been compared, and there is no GPU path ([survey](docs/model-survey.md))
+- [ ] Qwen3.5 text models on CPU and WebGPU, native and browser. A fixture matches llama.cpp, but no trained model has been compared ([survey](docs/model-survey.md))
 - [ ] Gemma 4 E2B. The native CPU matches llama.cpp on small fixtures; real weights and the browser are open ([survey](docs/model-survey.md#gemma-4-e2b-in-the-browser))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))

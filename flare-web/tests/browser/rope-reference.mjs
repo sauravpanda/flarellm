@@ -3,8 +3,9 @@ import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
 self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false, qwen35 = false } }) => {
-  // These refuse WebGPU: Qwen2 for its biases, Qwen3.5 for its layers.
-  const refused = qwen2 || qwen35;
+  // Qwen2 refuses WebGPU for its biases.
+  const refused = qwen2;
+  let dispatches = 0;
   const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, q4km, qwen35, paths: [], devices: [], errors: [] };
   let engine;
   try {
@@ -18,12 +19,16 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         device.addEventListener('uncapturederror', ({ error }) => result.errors.push(error.message));
         return device;
       };
+      const dispatch = GPUComputePassEncoder.prototype.dispatchWorkgroups;
+      GPUComputePassEncoder.prototype.dispatchWorkgroups = function (...args) { dispatches++; return dispatch.apply(this, args); };
     }
     const wasm = await init();
     const fixture = qwen ? '/qwen3-reference' : granite ? '/granite-reference' : qwen2 ? '/qwen2-reference' : q4km ? '/q4km-reference' : qwen35 ? '/qwen35-reference' : '/rope-reference';
     const reference = await (await fetch(real ? '/real-reference.json' : `${fixture}/reference.json`)).json();
-    // Every load path keeps the Q8_0 weights of Qwen3.5 packed.
-    if (qwen35) Object.assign(reference, reference.q8_0);
+    // Every load path keeps the Q8_0 weights of Qwen3.5 packed. The GPU does not
+    // round activations: it must match the run on the same weights as F32, within
+    // the bound of flare-gpu/tests/qwen35_fixture.rs.
+    if (qwen35) Object.assign(reference, reference.q8_0, gpu && { steps: reference.f32.steps, tolerance: { absolute: 5e-3, relative: 0 } });
     const model = qwen35 ? `${fixture}/hybrid.gguf` : `${fixture}/gqa.gguf`;
     const url = real ? '/real.gguf' : model;
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -35,8 +40,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       tokenizer.free();
     }
     // Each GPU engine compiles its shaders again, which takes many seconds on a
-    // software adapter. The CPU jobs cover the other load paths of these two.
-    const paths = gpu && (q4km || granite) ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : qwen35 ? ['bulk', 'chunked', 'f32'] : ['bulk', 'chunked', 'f32', 'attached'];
+    // software adapter. The CPU jobs cover the other load paths of these models.
+    const paths = gpu && (q4km || granite || qwen35) ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : qwen35 ? ['bulk', 'chunked', 'f32'] : ['bulk', 'chunked', 'f32', 'attached'];
     for (const path of paths) {
       const loadStart = performance.now();
       if (path === 'bulk') engine = FlareEngine.load(bytes);
@@ -89,34 +94,52 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         steps.push({ token: expected.token, maxAbsoluteError });
       }
       result.paths.push({ path, backend: onGpu && !refused ? 'async WebGPU decode; CPU prefill' : 'CPU/WASM', gpuRejected: onGpu && refused, loadMs, prefillMs, decodeMs: performance.now() - decodeStart, wasmMemoryBytes: wasm.memory.buffer.byteLength, steps });
+      if (onGpu && qwen35) {
+        // The recurrent state goes from one piece of the prompt to the next.
+        for (const chunk of [5, 1]) {
+          engine.reset();
+          dispatches = 0;
+          engine.begin_stream_chunked(new Uint32Array(reference.promptIds), 4, 0, 1, 0, 1, 0);
+          while (!await engine.prefill_step_async(chunk)) { /* next piece */ }
+          for (const [s, expected] of reference.steps.slice(0, 4).entries()) {
+            const token = await engine.next_token_async(), logits = engine.last_logits;
+            assert(token === expected.token, `chunk ${chunk} step ${s} token ${token} != ${expected.token}`);
+            expected.logits.forEach((value, i) => assert(Math.abs(logits[i] - value) <= tolerance.absolute, `chunk ${chunk} step ${s} logit ${i}: ${logits[i]} vs ${value}`));
+          }
+          // The first token's logits come from the prompt.
+          const passes = Math.ceil(reference.promptIds.length / chunk) + 3;
+          assert(dispatches >= 40 * passes, `chunk ${chunk}: only ${dispatches} GPU dispatches`);
+        }
+        const { backend } = JSON.parse(engine.backend_info());
+        assert(backend === 'webgpu', `Qwen3.5 finished on ${backend}`);
+        result.promptChunks = 'passed';
+      }
       engine.free(); engine = undefined;
     }
     if (refused) {
-      // By preflight before the download and, without it, by the worker.
-      for (const preflight of qwen35 ? [true, false] : [true]) {
-        const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false, preflight });
-        let message = 'loaded';
-        try { await requestedGpu.loadModel(model); }
-        catch (error) { message = `${error.code}: ${error.message}`; }
-        finally { requestedGpu.dispose(); }
-        assert((qwen35 ? /^LOAD.*Qwen3\.?5 WebGPU execution is unsupported/ : /^LOAD.*Qwen2 WebGPU execution is unsupported/).test(message),
-          `Explicit SDK GPU request, preflight ${preflight}, must reject with a CPU diagnostic: ${message}`);
-      }
+      const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false });
+      let message = 'loaded';
+      try { await requestedGpu.loadModel(model); }
+      catch (error) { message = `${error.code}: ${error.message}`; }
+      finally { requestedGpu.dispose(); }
+      assert(/^LOAD.*Qwen2 WebGPU execution is unsupported/.test(message), `Explicit SDK Qwen2 GPU request must reject with a CPU diagnostic: ${message}`);
       result.sdkGpuRejection = 'passed';
     }
-    if (qwen35 && !gpu) {
+    if (qwen35 && !forceF32) {
       // The SDK loads tensor by tensor in its worker; same tokens as the engine.
       const tokenizer = FlareTokenizer.from_json(await (await fetch('/tokenizer.json')).text());
       const promptIds = tokenizer.encode('Hel');
       tokenizer.free();
       engine = FlareEngine.load(bytes);
-      engine.begin_stream_with_params(promptIds, 6, 0, 1, 0, 1, 0);
-      const expected = Array.from({ length: 6 }, () => engine.next_token());
+      if (gpu) assert(await engine.init_gpu(), 'Qwen3.5 must run on WebGPU');
+      await engine.begin_stream_with_params_async(promptIds, 6, 0, 1, 0, 1, 0);
+      const expected = [];
+      while (expected.length < 6) expected.push(await engine.next_token_async());
       engine.free(); engine = undefined;
-      const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
+      const flare = await Flare.init({ backend: gpu ? 'webgpu' : 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
       try {
         const { compatibility } = await flare.inspectModel(model);
-        assert(compatibility.cpu.status === 'experimental' && compatibility.webgpu.status === 'unsupported', `Preflight ${JSON.stringify(compatibility)}`);
+        assert(compatibility.cpu.status === 'experimental' && (!gpu || compatibility.webgpu.status === 'experimental'), `Preflight ${JSON.stringify(compatibility)}`);
         await flare.loadModel(model);
         const { tokenIds } = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
         assert(tokenIds.length && JSON.stringify(tokenIds) === JSON.stringify(expected), `SDK Qwen3.5 tokens ${tokenIds} != ${expected}`);

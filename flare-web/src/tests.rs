@@ -461,10 +461,10 @@ fn qwen35_async_prefill_and_decode_match_independent_fixture() {
 }
 
 #[test]
-fn qwen35_engine_refuses_webgpu_and_uses_its_template_and_eos() {
+fn qwen35_engine_allows_webgpu_and_uses_its_template_and_eos() {
     let mut e = engine();
     e.model = qwen35_fixture_model();
-    assert!(browser_gpu_refusal(&e.model).is_some());
+    assert!(browser_gpu_refusal(&e.model).is_none());
     e.chat_template = ChatTemplate::from_gguf_template("<|im_start|>", "qwen35");
     e.architecture = "qwen35".into();
     e.eos_token_id = Some(248046);
