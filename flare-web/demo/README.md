@@ -7,14 +7,25 @@ npm run build
 python3 -m http.server 8000
 ```
 
-Open `http://localhost:8000/demo/`, enter a same-origin or CORS-enabled GGUF URL,
-and load the model. Optionally provide its original tokenizer JSON. Generation,
-loading, and parsing run in the SDK worker; Cancel terminates it immediately.
-The next request reloads the configured model. Dispose releases the instance.
+Open `http://localhost:8000/demo/` and pick a model. Each one is pinned to a
+revision and SHA-256, downloaded once and kept in the browser. To use your own
+model, open "Use your own GGUF model" and enter a same-origin or CORS-enabled URL,
+with its original tokenizer JSON if it needs one. Loading, parsing and generation
+run in the SDK worker. Cancelling a reply keeps the model loaded.
 
 See [the SDK guide](../README.md) for model compatibility limits and supported
 options. `advanced.html` preserves the previous experimental low-level demo.
 
-The **Use Qwen3-0.6B Q8_0** button fills pinned official model/tokenizer URLs
-and selects CPU. See [Qwen3 support](../../QWEN3.md) for the 639 MB download,
-512-token browser limit, Apache-2.0 attribution and measured results.
+All listed models are Apache-2.0 and run on the CPU. See
+[Qwen3 support](../../QWEN3.md) for its memory needs and measured results.
+
+`.github/scripts/assemble_demo_site.mjs` builds the GitHub Pages site, and
+`tests/browser/demo.mjs` tests that site in CI. Run the test with a real model:
+
+```sh
+node .github/scripts/assemble_demo_site.mjs /tmp/flare-site
+DEMO_MODEL_DIR=/path/to/models node flare-web/tests/browser/demo.mjs /tmp/flare-site
+```
+
+`DEMO_MODEL_DIR` holds `SmolLM2-135M-Instruct-Q8_0.gguf` and
+`smollm2-135m-instruct-tokenizer.json`, the pinned files.

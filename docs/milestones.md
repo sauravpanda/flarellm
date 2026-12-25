@@ -1,20 +1,37 @@
 # Milestones
 
-Approved by the owner. Audited against `main` on 2026-12-24, after #582.
-Nothing here changes an issue or creates a GitHub milestone.
+Approved by the owner. Last reviewed on 2026-12-25, after `@sauravpanda/flare`
+0.4.0 reached npm. Nothing here changes an issue or creates a GitHub milestone.
 Sizes are relative (S/M/L), not dates. "Done" means code and tests on `main`,
 not a ticked box or a closed issue.
 
+## The plan at a glance
+
+**Goal:** a web developer can add a private, offline language model to a page with
+one npm package, and can trust what we say about its speed and answers.
+
+| Phase | What people get | Milestones | Status |
+|---|---|---|---|
+| **Foundation** | Correct answers, a worker SDK, 4-bit models, live multi-turn chat, an npm release | 1, 2, 3 | Mostly done |
+| **Now: launch-ready** | A demo that starts quickly on a small model, and an npm package proven in a real browser | 1, 5 | In progress |
+| **Now: evidence** | Speed claims backed by repeated tests, then a clean baseline | 1, [experiments](experiments.md) | In progress |
+| **Next: faster first word** | Prompts read on the GPU in the browser | 4 | Started |
+| **Later: wider reach** | More models on the GPU, newer models, a fuller native engine | [Proposed](#proposed-needs-owner-approval) | Needs approval |
+
+**Why this order.** The demo is the first thing a new user sees, and until now its only
+one-click model was a 639 MB download. Fixing that is small and helps every visitor.
+GPU prompt processing is large and helps only long prompts on some models, and
+without a baseline we couldn't show that it worked.
+
 | # | Milestone | Issues | Size | Status |
 |---|---|---|---|---|
-| 1 | Installable browser release | [#447], [#532], [#522] | S | Waits for the npm setup |
+| 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; clean baseline remains |
 | 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Mostly done |
 | 3 | Live, fast multi-turn chat | [#519], [#525] | L | Done |
-| 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Not started |
-| 5 | Easy model discovery | [#449] | S | Not started |
+| 5 | Easy model discovery | [#449] | S | **Next** |
+| 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Started |
 
-4 needs the baseline from 1. 5 needs 1
-and 2, so that the gallery offers only models that load.
+4 needs the baseline from 1. 5 lists only models that load (2).
 
 ## 1. Installable browser release
 
@@ -25,19 +42,19 @@ worker SDK that the README documents.
   tracker ([#532]) and the documentation pass ([#522]).
 - **Non-goals:** new models, faster kernels, publishing the Rust crates.
 - **Exit criteria:**
-  - [ ] `npm view @sauravpanda/flare version` is 0.3.0 or later.
-  - [ ] The README quick start works in an empty directory from the npm package.
+  - [x] `npm view @sauravpanda/flare version` is 0.3.0 or later (0.4.0).
+  - [x] The README quick start works in an empty directory from the npm package
+        (checked by hand in Chromium with SmolLM2-135M).
   - [ ] `benchmarks/baseline.json` has `_baseline_status: "clean"`, with hardware
         and versions recorded.
   - [x] The README matrix, `QWEN3.md` and `docs/release-status.md` match `main`
         (see the [audit](#issue-audit)).
 - **Depends on:** nothing in code.
-- **Risks:** npm rejects the first trusted publish; the 0.3.0 release tag
-  stops at #556, so publishing it omits later work: tool calling (#567), faster
-  CPU prefill (#570), the F16/Q5_0 load fix (#580) and context reuse (#581).
-- **Owner only:** register `npm-publish.yml` as a trusted publisher on
-  npmjs.com; approve a new version from `main` (recommended over the 0.3.0 tag);
-  provide an idle machine for `scripts/record_baseline.sh`.
+- **Done so far:** 0.4.0 was published with provenance on 2026-12-25. A clean
+  install works, and in Chromium its worker SDK downloads SmolLM2-135M, chats,
+  reuses context, survives a cancel and reloads the model from its cache.
+- **Risks:** the only benchmark machine is rarely idle.
+- **Owner only:** provide an idle machine for `scripts/record_baseline.sh`.
 
 ## 2. 4-bit models work wherever we say they do
 
@@ -137,7 +154,7 @@ llama.cpp comparison shows that a gap remains.
 | [#510] GPU prefill | Implemented | The whole prompt runs on the GPU with one readback (`flare-gpu/src/backend/prefill.rs`), in browsers too. Remaining: the before/after comparison on an idle machine; the numbers so far are provisional |
 | [#507] duplicate prefill | Done | `forward_prefill_at` in `flare-core/src/model.rs` is the only CPU body; the async variants share it |
 | [#449] gallery | Not started | The demo has one Qwen3 preset button. Caching and preflight exist in `ModelManager` and `inspectModel` |
-| [#447] npm package | Partly done | Workflow, tarball checks and OIDC publishing exist (#556, #564). npm still serves 0.2.21. The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
+| [#447] npm package | Done | 0.4.0 is on npm, published by the workflow with OIDC (#564, #586). The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
 | [#436] AMX | Not started | Only Accelerate `cblas_sgemv` is used |
 | [#529] browser Q4_0 (external) | Needs owner's decision | Preflight still refuses it. A requantized SmolLM2-135M loaded and generated in the WASM build under Node; browser behaviour and speed are untested |
@@ -164,12 +181,27 @@ No issue by the owner covers these.
 
 ## Next work items
 
-| Rank | Item | Issue | Size | Touches |
+| Rank | Item | Issue | Size | Done when |
 |---|---|---|---|---|
-| 1 | Publish a new npm version from `main` after the owner's setup | [#447] | S | `flare-web/package.json`, `CHANGELOG.md` |
-| 2 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
-| 3 | Compare GPU prefill with the clean baseline | [#510] | S | `benchmarks/`, `BENCHMARKS.md` |
-| 4 | Model gallery | [#449] | S | `flare-web/demo/` |
+| 1 | Model gallery in the demo, small model first | [#449] | S | Milestone 5's boxes are ticked on the deployed page |
+| 2 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
+| 3 | Browser tests for the remaining 4-bit and F16 formats | [#441] | S | Milestone 2's browser box is ticked |
+| 4 | Faster Q4_K_M in WASM | [#441] | M | Decode reaches at least 0.8× of Q8_0 in ten paired rounds |
+| 5 | Measure GPU prefill against the clean baseline | [#510] | S | Milestone 4's boxes are ticked |
+
+## Experiment queue
+
+Results go in [experiments.md](experiments.md), with raw samples in `benchmarks/`.
+Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
+
+| Experiment | Question | Status |
+|---|---|---|
+| Follow-up messages | How much sooner does the first word come, by conversation length? | Done: 4.5× to 13.5× less work, ten rounds each |
+| Browser 4-bit | Is Q4_K_M as fast as Q8_0 in WASM, as it nearly is natively? | Done: no, 0.31× in decode and 0.46× in prefill |
+| 4-bit by step | Which 4-bit step costs the most in WASM? | Next |
+| Harder tool calls | Does forcing a valid format help with sampling and nested details? | Queued |
+| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 5 |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441

@@ -1,0 +1,301 @@
+# Experiments: what we tried, what happened, and how sure we are
+
+This page explains Flare's main experiments in plain language. Each one lists the
+question, what we did, the result, and how strong the evidence is.
+
+Recompute every statistic here from the committed samples:
+
+```bash
+python3 benchmarks/experiment_stats.py
+```
+
+## Summary
+
+| # | Question | Result | Evidence |
+|---|---|---|---|
+| 1 | Did the new code make 4-bit prompts faster? | Yes, about **3.6×** for 128 tokens or more | Strong |
+| 2 | Is the smaller 4-bit file slower than 8-bit? | Writing replies: no clear difference. Reading prompts: it was about 4× slower, which led to experiment 1 | Strong |
+| 3 | Did reading prompts in blocks help? | Yes, **2.4× to 16×**, more for longer prompts | Strong |
+| 4 | Did our code get slower between April and October? | No sign of it | Good |
+| 5 | Does remembering the conversation speed up follow-ups? | Yes: the first word needs **4.5× to 13.5×** less work, more for longer chats | Strong |
+| 6 | Does Flare give the same answers as llama.cpp? | Yes on 22 of 22 tokens, and 31 of 32 decisions | Good, small set |
+| 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
+| 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
+
+**The main limit:** every speed test ran on one Apple M1 Max that was also doing
+other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
+There is no clean baseline from an idle machine yet.
+
+## How to read the numbers
+
+- **Token:** a piece of text, roughly three quarters of an English word.
+- **Prefill:** the model reading your prompt. It decides how long you wait for
+  the first word.
+- **Decode:** the model writing its reply, one token at a time.
+- **Q8_0 and Q4_K_M:** model files that store each weight in about 8 or 5 bits.
+  Q4_K_M files are smaller but slightly less exact.
+- **Ratio:** new speed divided by old speed. 2× is twice as fast; 1× is no change.
+- **95% confidence interval (CI):** the range of true ratios that fit our
+  measurements. A narrow range means a precise answer.
+
+**The one rule you need:** if the whole range is above 1×, the new version is
+faster. If the range includes 1×, we can't claim a difference.
+
+### Why we ran old and new in turns
+
+A busy computer can make any program look slow. We therefore ran old, new, old,
+new, and compared each pair from the same round. Both versions met similar
+conditions, so most of the disturbance cancels out in the ratio.
+
+## 1. Faster prompts for 4-bit models
+
+**Question.** Q4_K_M models read prompts about four times slower than Q8_0
+(experiment 2). Can we fix that?
+
+**What we did.** The old code unpacked the compressed weights again for every four
+tokens, and handled part of the model one token at a time. The new code unpacks a
+small block of weights once and reuses it for up to 128 tokens.
+
+**Test.** Llama-3.2-1B, three rounds of old and new in turns, two measurements
+per version in each round.
+
+| Test | Speed-up | 95% CI | Each round | Verdict |
+|---|---:|---:|---|---|
+| Read 8 tokens | 1.97× | 1.37–2.83 | 1.74, 2.31, 1.91 | Faster |
+| Read 128 tokens | **3.65×** | 3.58–3.72 | 3.66, 3.67, 3.62 | Faster |
+| Read 512 tokens | **3.57×** | 3.12–4.09 | 3.74, 3.36, 3.62 | Faster |
+| Write 32 tokens | 1.00× | 0.85–1.18 | 1.02, 1.06, 0.93 | No clear difference |
+
+**Why we believe it**
+
+- **The results don't overlap.** At 128 tokens, the old version's best run was
+  119 tokens per second and the new version's worst was 384.
+- **The control didn't move.** The same builds with a Q8_0 model, which this
+  change wasn't aimed at, showed no clear difference in any of the four tests.
+  The faster result isn't just the computer being less busy.
+- **The answers stayed right.** Every token still matched llama.cpp in the
+  real-model test.
+
+**What we can't say.** Three rounds is a small number, and we didn't measure other
+processors or the browser.
+
+## 2. Is a smaller 4-bit model slower?
+
+**Question.** The Q4_K_M file is 808 MB, against 1.32 GB for Q8_0. What does the
+smaller size cost?
+
+**Test.** Llama-3.2-1B, five rounds in turns, before the fix in experiment 1.
+Below 1× means Q4_K_M was slower.
+
+| Test | Q4_K_M speed against Q8_0 | 95% CI | Verdict |
+|---|---:|---:|---|
+| Read 128 tokens | 0.18× | 0.07–0.46 | Slower |
+| Read 512 tokens | 0.25× | 0.21–0.29 | Slower |
+| Write 64 tokens | 0.98× | 0.92–1.04 | No clear difference |
+
+The 128-token range is wide because another program slowed one round to about a
+fifth of normal. We kept that round rather than hiding it. The other four were
+between 0.22× and 0.30×.
+
+**Quality.** On six short texts (723 tokens), Q4_K_M chose the same top token as
+Q8_0 91.6% of the time, and its perplexity was 2.3% worse (8.11 against 7.93;
+lower is better). This is a quick check, not a full quality test.
+
+## 3. Reading prompts in blocks
+
+**Question.** The old code read the whole model from memory again for every few
+tokens. Is it faster to keep a small piece of the model close by and use it for
+many tokens?
+
+**Test.** Two models and three prompt lengths, three rounds in turns.
+
+| Model | Prompt | Speed-up | 95% CI |
+|---|---:|---:|---:|
+| SmolLM2-135M | 128 tokens | 2.4× | 1.6–3.5 |
+| SmolLM2-135M | 512 tokens | 5.7× | 3.9–8.5 |
+| SmolLM2-135M | 2,048 tokens | **11×** | 7–17 |
+| Qwen3-0.6B | 128 tokens | 3.5× | 3.0–4.1 |
+| Qwen3-0.6B | 512 tokens | 4.4× | 4.2–4.7 |
+| Qwen3-0.6B | 2,048 tokens | **16×** | 12–22 |
+
+**Why we believe it.** All 18 rounds were at least twice as fast, and every range
+is well above 1×. The machine was very busy, which is why some ranges are wide.
+These figures use the rounded ratios published in
+[BENCHMARKS.md](../BENCHMARKS.md), because the raw samples weren't saved.
+
+**In the browser** the gain was smaller, because it uses one processor core: the
+first word came 1.4× sooner for 128 tokens and 2.8× sooner for 2,048 (two rounds,
+SmolLM2-135M).
+
+**An idea that failed.** For the browser version we first processed blocks of two
+rows by four tokens. That was about 7% *slower* than the old code. Smaller
+two-by-two blocks were 1.30–1.37× faster, so we kept those.
+
+## 4. The slowdown that wasn't
+
+**Question.** Our notes showed SmolLM2 dropping from about 175 to 54 tokens per
+second between April and October. Did we break something?
+
+**What we did.** We rebuilt the April, October and December versions and ran them
+in turns on the same computer for four rounds. We also counted the processor
+instructions each one used, which barely changes when a computer is busy.
+
+| Version | Speed against April | 95% CI | Instructions against April |
+|---|---:|---:|---:|
+| October | 1.16× | 0.86–1.57 | 5.2% fewer |
+| December | 1.20× | 0.81–1.78 | 4.8% fewer |
+
+**Conclusion.** A real drop from 175 to 54 would show as 0.31×, far below both
+ranges. The old numbers came from two different computers, so they were never
+comparable. This is why we now test versions in turns on one machine.
+
+**What we can't say.** Both ranges include 1×, so this doesn't show that newer
+versions are faster either.
+
+## 5. Remembering the conversation
+
+**Question.** Each chat message used to make the model read the whole conversation
+again. What if it kept what it had already read?
+
+**Test.** Qwen3-0.6B with the browser package from npm (0.4.0), running under
+Node.js. We asked a new question after a chat of one, two or four earlier
+exchanges, ten rounds each, with and without memory in turns.
+
+The computer was extremely busy, so we measured two things. *Work* is the processor
+time used, which background programs barely affect. *Wait* is time on the clock.
+
+| Chat so far | Prompt | Already read | Less work | 95% CI | Shorter wait | 95% CI |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 exchange | 113 tokens | 90 | **4.5×** | 4.4–4.7 | 6.1× | 4.4–8.5 |
+| 2 exchanges | 207 tokens | 184 | **7.8×** | 7.5–8.0 | 9.2× | 6.6–12.7 |
+| 4 exchanges | 378 tokens | 355 | **13.5×** | 13.2–13.8 | 13.7× | 12.8–14.6 |
+
+**In seconds,** after four exchanges the first word took 0.6 s with memory and
+7.6 s without (medians, on the busy computer).
+
+**Why we believe it**
+
+- **The ranges are narrow** and far above 1×, in all 30 rounds.
+- **The pattern fits the explanation.** With memory, the wait stays near half a
+  second because only the new question is read. Without it, the wait grows with
+  the chat.
+- **The replies matched.** All 30 pairs started with the same eight tokens.
+
+**A side effect.** Reusing earlier work changes rounding slightly. In an earlier
+check, three tests with random tokens picked different words where the top choices
+were almost tied.
+
+**What we can't say.** This was one model on one computer, and not yet inside a
+browser page.
+
+## 6. Same answers as llama.cpp
+
+**Question.** Speed is worthless if the answers are wrong. Does Flare agree with
+llama.cpp, a widely used engine we treat as the reference?
+
+**Test.** We gave both the same model file and the same input, then compared the
+chosen tokens.
+
+| Test (Qwen3-0.6B Q8_0) | Match | 95% CI |
+|---|---:|---:|
+| Tokens over three short prompts | 22 of 22 | 85–100% |
+| Multiple-choice decisions | 31 of 32 | 84–99% |
+
+The one different decision was almost a tie between two choices. Tokens in the same
+reply depend on each other, so treat the first range as optimistic.
+
+**What this kind of check caught.** Comparing with outside references exposed bugs
+that produced believable but wrong output. For example, 4-bit weights were read in
+the wrong order, and a fast shortcut in the maths was inaccurate for Llama models.
+Both are fixed, and CI now checks weight decoding against values from ggml, the
+library behind llama.cpp.
+
+## 7. Tool calling
+
+**Question.** Can a small model choose the right tool, such as a calculator or a
+weather lookup, and fill in the details?
+
+**Test.** Qwen3-0.6B, 20 requests: 16 that need a tool and 4 that don't.
+
+| Measure | Result | 95% CI |
+|---|---:|---:|
+| Called a tool in a valid format | 16 of 16 | 81–100% |
+| Chose the right tool | 16 of 16 | 81–100% |
+| Filled in the right details | 11 of 16 | 44–86% |
+| Answered normally when no tool was needed | 4 of 4 | 51–100% |
+
+**What it means.** The format was reliable but the details weren't, so an app
+should check them before acting. Even 16 of 16 only shows that the true rate is
+probably above about 80%, because 16 is a small test.
+
+**No effect found.** Flare can force replies into a valid format. Here it changed
+nothing, because the model already got the format right every time. A harder test
+is needed to see whether it helps.
+
+## 8. 4-bit models in the browser engine
+
+**Question.** On a Mac app, 4-bit models write as fast as 8-bit ones (experiment 2).
+Is that also true in the browser engine?
+
+**Test.** Qwen3-0.6B, npm package 0.4.0 under Node.js, ten rounds in turns: read 64
+tokens, then write 16. As in experiment 5, we measured processor time because the
+computer was very busy. Below 1× means 4-bit was slower.
+
+| Test | 4-bit speed against 8-bit | 95% CI | Verdict |
+|---|---:|---:|---|
+| Read 64 tokens | 0.46× | 0.45–0.47 | Slower |
+| Write 16 tokens | **0.31×** | 0.30–0.32 | Slower |
+| Memory used | 1.49 GiB against 2.10 GiB | | 29% less |
+
+**What it means.** We expected them to be equal, and they aren't. The likely reason
+is that some 4-bit steps have fast code for Mac processors but only basic code
+for browsers. That is now on the work list.
+
+**When 4-bit is still the right choice.** Memory can decide it. Llama-3.2-1B in
+8-bit crashes in the browser engine, because it needs more than the 4 GB limit. In
+4-bit it loads. The SDK used to find this out only after downloading 1.3 GB. It now
+checks first, and its verdict matched what really happened in six test loads.
+
+**What we can't say.** We made the 4-bit file from the 8-bit one, so this measures
+speed, not quality. We haven't yet measured which step costs the most.
+
+## How the statistics work
+
+1. In each round we take the median speed of each version and divide new by old.
+2. We average the rounds' ratios with a geometric mean, the right average for
+   ratios: 2× and 0.5× average to 1×, no change.
+3. The range is a 95% interval from Student's t, calculated on the logarithms of
+   the ratios. It allows for having only a few rounds.
+4. For pass rates such as 11 of 16, we use the Wilson interval, which works for
+   small tests.
+
+**Limits of this method**
+
+- Three to five rounds is few (experiments 5 and 8 have ten). The method assumes that the rounds vary in a
+  regular, bell-shaped way, which so few can't confirm.
+- We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
+  value by chance, so a result close to 1× deserves caution. The speed-ups in
+  experiments 1 and 3 are far from it.
+- The median ratios in [BENCHMARKS.md](../BENCHMARKS.md) differ slightly from
+  these, because that page doesn't average round by round.
+- The results describe one computer, not every device.
+
+## What to test next
+
+1. Record a clean baseline on an idle machine, with at least 10 rounds.
+2. Repeat experiment 5 in a real browser; it ran under Node.js.
+3. Test tool calling on 100 or more harder requests.
+4. Test other hardware: newer Macs, Windows and Linux PCs, and phones.
+
+## Where the data is
+
+| Experiment | Source |
+|---|---|
+| 1 | [`2026-12-24-apple-m1-max-q4km-prefill.json`](../benchmarks/native/2026-12-24-apple-m1-max-q4km-prefill.json) |
+| 2 | [`2026-12-23-apple-m1-max-llama32-q4km.json`](../benchmarks/native/2026-12-23-apple-m1-max-llama32-q4km.json) |
+| 3 | [BENCHMARKS.md](../BENCHMARKS.md), "CPU prefill: blocked GEMM and tiled attention" |
+| 4 | [`2026-12-19-smollm2-apr-vs-oct.json`](../benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json) |
+| 5 | [`2026-12-25-apple-m1-max-reuse-ttft.json`](../benchmarks/browser/2026-12-25-apple-m1-max-reuse-ttft.json), from [`reuse_ttft.mjs`](../benchmarks/reuse_ttft.mjs) |
+| 6 | [QWEN3.md](../QWEN3.md), "Reference results", and [BENCHMARKS.md](../BENCHMARKS.md) |
+| 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
+| 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |

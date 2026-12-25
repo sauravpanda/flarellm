@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Recompute every statistic in docs/experiments.md from the committed samples.
+
+Usage: python3 benchmarks/experiment_stats.py
+Standard library only; reads JSON files and runs no benchmark.
+"""
+import json
+import math
+from pathlib import Path
+from statistics import mean, median, stdev
+
+ROOT = Path(__file__).resolve().parent.parent
+# Two-sided 95% critical values of Student's t, by degrees of freedom.
+T95 = {2: 4.303, 3: 3.182, 4: 2.776, 9: 2.262}
+
+
+def load(path):
+    return json.loads((ROOT / path).read_text())
+
+
+def ratio_summary(ratios):
+    """Geometric mean of per-round ratios with a 95% confidence interval."""
+    logs = [math.log(r) for r in ratios]
+    half = T95[len(logs) - 1] * stdev(logs) / math.sqrt(len(logs))
+    centre = mean(logs)
+    return math.exp(centre), math.exp(centre - half), math.exp(centre + half)
+
+
+def show_ratio(label, ratios):
+    centre, low, high = ratio_summary(ratios)
+    rounds = ", ".join(f"{r:.2f}" for r in ratios)
+    verdict = "no clear difference" if low <= 1 <= high else "clear difference"
+    print(f"{label:<34} {centre:5.2f}x  95% CI {low:.2f}-{high:.2f}  rounds [{rounds}]  {verdict}")
+
+
+def wilson(passed, total, z=1.96):
+    """95% Wilson score interval for a pass rate."""
+    p = passed / total
+    scale = 1 + z * z / total
+    centre = (p + z * z / (2 * total)) / scale
+    half = z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total)) / scale
+    return centre - half, min(1.0, centre + half)
+
+
+def speeds(runs, key):
+    """{(key(run), test): {round: median tok/s}}, plus every raw sample."""
+    medians, samples = {}, {}
+    for run in runs:
+        for result in run["results"]:
+            tokens = result["n_prompt"] or result["n_gen"]
+            slot = (key(run), result["test"])
+            rates = [tokens * 1000 / ms for ms in result["runs_ms"]]
+            medians.setdefault(slot, {})[run["round"]] = median(rates)
+            samples.setdefault(slot, []).extend(rates)
+    return medians, samples
+
+
+def paired(medians, new, old, test):
+    a, b = medians[(new, test)], medians[(old, test)]
+    assert a.keys() == b.keys(), (test, a.keys(), b.keys())
+    return [a[r] / b[r] for r in sorted(a)]
+
+
+print("1. Q4_K_M prompt processing, after / before")
+runs = load("benchmarks/native/2026-12-24-apple-m1-max-q4km-prefill.json")["runs"]
+medians, samples = speeds(runs, lambda r: (r["quant"], r["build"]))
+for quant in ("Q4_K_M", "Q8_0"):
+    for test in ("pp8", "pp128", "pp512", "tg32"):
+        new, old = (quant, "after"), (quant, "before")
+        show_ratio(f"  {quant} {test}", paired(medians, new, old, test))
+        a, b = samples[(new, test)], samples[(old, test)]
+        print(f"      before {min(b):.0f}-{max(b):.0f} tok/s, after {min(a):.0f}-{max(a):.0f} tok/s"
+              f" ({len(b)}+{len(a)} samples, overlap: {'yes' if min(a) <= max(b) else 'no'})")
+
+print("\n2. Llama-3.2-1B before that fix, Q4_K_M / Q8_0")
+runs = load("benchmarks/native/2026-12-23-apple-m1-max-llama32-q4km.json")["runs"]
+medians, _ = speeds(runs, lambda r: r["results"][0]["weight_type"])
+for test in ("pp128", "pp512", "tg64"):
+    show_ratio(f"  {test}", paired(medians, "Q4K", "Q8_0", test))
+
+print("\n3. Blocked prefill, after / before (rounded per-round ratios from BENCHMARKS.md)")
+for label, ratios in {
+    "SmolLM2-135M pp128": [2.6, 2.6, 2.0], "SmolLM2-135M pp512": [6.7, 5.8, 4.9],
+    "SmolLM2-135M pp2048": [9.1, 11.4, 12.8], "Qwen3-0.6B pp128": [3.7, 3.3, 3.6],
+    "Qwen3-0.6B pp512": [4.5, 4.4, 4.3], "Qwen3-0.6B pp2048": [13.9, 16.3, 18.0],
+}.items():
+    show_ratio(f"  {label}", ratios)
+
+print("\n4. Suspected slowdown, SmolLM2 sustained decode / April build")
+data = load("benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json")
+rounds = {}
+for run in data["multi_thread_rounds"]:
+    rounds.setdefault(run["commit"], {})[run["round"]] = run["sustained_512"]
+april = rounds["d409693"]
+for commit, values in rounds.items():
+    if commit != "d409693":
+        show_ratio(f"  {commit[:12]}", [values[r] / april[r] for r in sorted(april)])
+single = {r["commit"]: r["instructions_retired"] for r in data["single_thread"]["runs"]}
+for commit, count in single.items():
+    print(f"  {commit[:12]:<14} {count / 1e9:.1f} billion instructions"
+          f" ({100 * (count / single['d409693'] - 1):+.1f}% vs April)")
+
+print("\n5. Follow-up messages, first token without reuse / with reuse")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-reuse-ttft.json")
+for case in data["cases"]:
+    rounds = case["rounds"]
+    prompt = median(r["prompt_tokens"] for r in rounds)
+    for clock in ("cpu_ms", "wall_ms"):
+        show_ratio(f"  {prompt:.0f}-token prompt, {clock}", [r["full"][clock] / r["reuse"][clock] for r in rounds])
+        print(f"      median {median(r['full'][clock] for r in rounds):.0f} ms without,"
+              f" {median(r['reuse'][clock] for r in rounds):.0f} ms with")
+    same = sum(r["full"]["tokens"] == r["reuse"]["tokens"] for r in rounds)
+    print(f"      reused {rounds[0]['reuse']['reused']} tokens; same reply in {same}/{len(rounds)} rounds")
+
+print("\n8. Qwen3-0.6B in the WASM engine, Q4_K_M speed / Q8_0 speed")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json")
+for step in ("prefill", "decode"):
+    for clock in ("cpu_ms", "wall_ms"):
+        show_ratio(f"  {step}, {clock}", [r["a"][step][clock] / r["b"][step][clock] for r in data["rounds"]])
+for name in ("a", "b"):
+    print(f"  {data[name]['file']}: {data[name]['wasm_heap_bytes'] / 2**30:.2f} GiB WASM memory")
+
+print("\n6-7. Pass rates")
+for label, passed, total in (
+    ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),
+    ("no-tool cases answered in text", 4, 4),
+    ("Qwen3 tokens equal to llama.cpp", 22, 22), ("decisions equal to llama.cpp", 31, 32),
+):
+    low, high = wilson(passed, total)
+    print(f"  {label:<34} {passed}/{total} = {100 * passed / total:.0f}%  95% CI {100 * low:.0f}-{100 * high:.0f}%")

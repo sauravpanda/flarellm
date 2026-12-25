@@ -225,12 +225,34 @@ export async function inspectGguf(source: string | Blob, parse: HeaderParser, re
   }
 }
 
-/** Throw `UNSUPPORTED_MODEL` unless the chosen backend can load the model. */
+/** Largest context that keeps the estimated WASM peak under its limit, or 0. */
+function contextWithinWasmLimit({ wasmPeakBytes, wasmLimitBytes, kvCacheBytes, contextLen }: MemoryEstimate): number {
+  const room = wasmLimitBytes - (wasmPeakBytes - kvCacheBytes);
+  if (room <= 0 || kvCacheBytes <= 0) return 0;
+  // Keep a fifth of the room free: the estimate leaves out fragmentation.
+  return Math.floor(0.8 * room / (kvCacheBytes / contextLen) / 256) * 256;
+}
+
+/**
+ * Throw `UNSUPPORTED_MODEL` unless the chosen backend can load the model, and
+ * `MODEL_TOO_LARGE` when its estimated peak exceeds the WASM memory limit, where
+ * loading would trap after the whole download.
+ */
 export function assertLoadable(report: ModelReport, backend: 'cpu' | 'webgpu' = 'cpu'): void {
   const support = report.compatibility[backend];
   if (support.status === 'unsupported') {
     throw new FlareError('UNSUPPORTED_MODEL',
       `${report.name ?? report.architecture ?? 'Model'} is unsupported on ${backend}: ${support.reasons.join('; ')}`);
+  }
+  const memory = report.memory;
+  if (memory && memory.wasmPeakBytes > memory.wasmLimitBytes) {
+    const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+    const context = contextWithinWasmLimit(memory);
+    throw new FlareError('MODEL_TOO_LARGE',
+      `${report.name ?? report.architecture ?? 'Model'} needs about ${gib(memory.wasmPeakBytes)} of WASM memory with a `
+      + `${memory.contextLen}-token context; the limit is ${gib(memory.wasmLimitBytes)}. `
+      + (context > 0 ? `Set contextLength to ${context} or less` : 'Choose a smaller model or quantization')
+      + ', or pass preflight: false to try anyway');
   }
 }
 

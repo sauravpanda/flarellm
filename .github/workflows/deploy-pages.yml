@@ -54,22 +54,7 @@ jobs:
           npm run build:sdk --prefix flare-web
 
       - name: Assemble _site
-        run: |
-          mkdir -p _site/pkg
-          # Copy demo HTML to site root, rewriting the relative import path
-          # so the demo at / can find the WASM module at /pkg/.
-          sed 's|../dist/index.js|./dist/index.js|g' \
-            flare-web/demo/index.html > _site/index.html
-          cp -R flare-web/dist _site/dist
-          # Copy the built WASM package.
-          cp flare-web/pkg/flare_web.js        _site/pkg/
-          cp flare-web/pkg/flare_web.d.ts      _site/pkg/
-          cp flare-web/pkg/flare_web_bg.wasm   _site/pkg/
-          cp flare-web/pkg/flare_web_manifest.js _site/pkg/
-          cp flare-web/pkg/flare_web_bg.wasm.d.ts _site/pkg/
-          cp flare-web/pkg/package.json        _site/pkg/
-          # Minimal 404 so deep links don't render the GitHub Pages 404 theme.
-          cp _site/index.html _site/404.html
+        run: node .github/scripts/assemble_demo_site.mjs _site
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

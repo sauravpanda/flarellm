@@ -1,5 +1,8 @@
 # Flare Benchmarks
 
+For a plain-language summary with confidence intervals, see
+[docs/experiments.md](docs/experiments.md).
+
 > **Start here:** the reproducible harness below (`flare-bench`, the llama.cpp
 > comparison and the browser bench) is the source of truth for performance
 > numbers. The historical tables further down were captured with older ad-hoc
@@ -445,6 +448,7 @@ minutes apart in the same process:
   the blocked GEMM above.)
 - **WebGPU prefill is no faster than CPU prefill** (24.5 vs 19.2 tok/s at 512
   tokens), consistent with prefill not running on the GPU in the browser.
+  (Fixed: browser prompts now run on the GPU, #510.)
 - **Decode slows sharply with context**, worse on WebGPU (15.5 → 2.7 tok/s from
   a 128- to a 2048-token prompt) than on CPU (11.2 → 4.3).
 
