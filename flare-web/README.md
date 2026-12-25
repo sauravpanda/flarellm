@@ -4,6 +4,9 @@
 npm install @sauravpanda/flare   # 0.4.0 or later; earlier versions lack this SDK
 ```
 
+New here? The [quick start](https://github.com/sauravpanda/flarellm/blob/main/docs/quick-start.md)
+goes from an empty folder to a working chat page.
+
 To build from a checkout instead, run `npm install && npm run build`. The build
 generates WASM bindings first, then compiles and typechecks the TypeScript SDK
 against those bindings.
