@@ -185,7 +185,7 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 |---|---|---|---|---|---|
 | 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
+| 3 | Faster GPU generation for very small models | None | S | SmolLM2 writes at 0.91× of the CPU's speed on the GPU (0.63× before one-token kernels, experiment 16) | Bind groups are reused between tokens, which a trial put at up to 10%; decode matches the CPU, or the docs say when to use each |
 | 4 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
 Items 1 and 2 finish milestones 1 and 4. Qwen3 on the GPU, the
@@ -206,6 +206,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
 | Qwen3 on the GPU | Is it faster than the CPU in Chromium? | Done: first token 19× sooner and decode 2.07× faster, ten rounds. SmolLM2 on the GPU decodes 1.85× faster than before, but its first token is slower (59 to 84 ms) |
 | SmolLM2, GPU against CPU | Which is better for a very small model? | Done: on the GPU the first token is 7.7× sooner and decode 0.63× as fast; break-even near 90 tokens. The first-token delay is absent with 2-token replies |
+| One-token GPU kernels | Why did small models write slowly on the GPU? | Done: decode 1.43× (SmolLM2), 1.34× (Qwen3 8-bit) and 1.56× (4-bit) faster, ten rounds. The first token is 11–26 ms later right after a longer reply |
 | GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | Done: at every length tried. Qwen3 10.8× at 16 tokens to 21× at 256; SmolLM2 4.2× to 11× |
 | 4-bit in a page | Do the Node results hold in Chromium? | Done: yes. Q4_K_M decodes at 0.81× of Q8_0 on the CPU and 0.86× on the GPU, with a third less memory; on the GPU its first token is 1.31× sooner |
 | Reuse in a page | Does the Node result hold in Chromium? | Done: yes. First token 5.7× to 19× sooner on the CPU, 3.3× to 9.3× on the GPU |

@@ -28,6 +28,7 @@ python3 benchmarks/experiment_stats.py
 | 13 | Do the 4-bit results hold in a real browser page? | **Yes.** On the CPU, 4-bit reads as fast as 8-bit and writes at 0.81× the speed. On the GPU it starts 1.3× sooner and writes at 0.86× | Strong, one Mac |
 | 14 | From what prompt length is the GPU faster in the browser? | From the shortest we tried: Qwen3's first word comes **11×** sooner at 16 tokens and **21×** at 256 | Strong, one Mac |
 | 15 | Does remembering the conversation help in a real page? | **Yes**: the first word comes **5.7× to 19×** sooner on the CPU and **3.3× to 9.3×** on the GPU | Strong, one Mac |
+| 16 | Why did very small models write slowly on the GPU? | It was mostly waiting. After the fix, SmolLM2 writes **1.43×** faster and Qwen3 **1.34×** (8-bit) and **1.56×** (4-bit). Right after a reply, the next first word comes a little later | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -411,6 +412,9 @@ writes would explain that, but we didn't measure the clock.
 **What it means.** With a prompt like this, choose the GPU for short answers from a
 very small model, and the CPU for long ones. Qwen3-0.6B is better on the GPU for both.
 
+*Since then:* experiment 16 made the GPU faster at writing, so it now wins for much
+longer replies too.
+
 **Limits.** As in experiment 11. One round was replaced: both GPU runs of the new
 code in it stopped while saving the model, because the browser reported that its
 storage was full. We don't know why; the GPU was not involved.
@@ -503,6 +507,55 @@ at 113 tokens). Reusing the chat can still round differently from reading it aga
 
 **Limits.** One model on one Mac, and 8-token replies.
 
+## 16. Why very small models wrote slowly on the GPU
+
+**Question.** In experiment 12, SmolLM2 wrote at 0.63× of the CPU's speed on the GPU.
+Where does the time go?
+
+**What we found.** One token takes 512 separate GPU steps. Sending them to the GPU took
+about 1 ms of 12. Most of the rest went on multiplying by the model's weights, and there
+the GPU was mostly idle: a table three times smaller took almost as long (47 against
+52 µs). The code was made for prompts. It worked on four tokens at a time, so for one
+token it threw away three quarters of the work, and it split each row only four ways,
+so each step had to wait for a few long chains of sums.
+
+**The change.** A second version of that code for one token, with each row split 16 ways.
+
+**Test.** Chromium on the M1 Max, a 128-token prompt and a 32-token reply, ten rounds with
+three replies each, in alternating order.
+
+| Writing on the GPU | Before | After | After against before | 95% CI |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M | 58.4 tokens/s | 86.0 tokens/s | **1.43× faster** | 1.33–1.54 |
+| Qwen3-0.6B, 8-bit | 48.2 tokens/s | 64.9 tokens/s | **1.34× faster** | 1.32–1.35 |
+| Qwen3-0.6B, 4-bit | 41.7 tokens/s | 64.9 tokens/s | **1.56× faster** | 1.55–1.57 |
+
+Whole replies came 1.33×, 1.20× and 1.38× sooner. On the GPU, 4-bit Qwen3 now writes as
+fast as 8-bit (1.00×, 95% CI 0.99–1.01); in experiment 13 it was 0.86×.
+
+**Against the CPU.** SmolLM2 on the GPU now writes at 0.91× of the CPU's speed (95% CI
+0.86–0.95), and its first word still comes 6.6× sooner. From these speeds, the CPU
+catches up only after roughly 700 tokens. We calculated that; we didn't test it.
+
+**What got worse.** In these rounds the first word came later: 0.86× to 0.89× the speed,
+or 11 to 26 ms. A separate check shows when, in median ms before → after:
+
+| What came just before | SmolLM2 | Qwen3, 8-bit | Qwen3, 4-bit |
+|---|---:|---:|---:|
+| A 32-token reply | 80 → 102 | 202 → 226 | 152 → 195 |
+| A 32-token reply and a 1.5-second pause | 110 → 110 | 238 → 237 | 201 → 200 |
+| A 2-token reply | 60 → 76 | 199 → 198 | 152 → 151 |
+
+So Qwen3's delay appears only when a prompt follows a longer reply at once. After a pause,
+as in a normal chat, old and new are equal. SmolLM2's times jump between about 60 and 80 ms
+after a short reply, so ten samples can't settle that case. A GPU that lowers its clock
+when it has less to do would explain all this, but we didn't measure the clock.
+
+**Were the replies the same?** Yes, for all 32 tokens of ten prompts on each model.
+
+**Limits.** One Mac with an Apple GPU, which was also doing other work. Other GPUs may
+gain more or less.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -515,7 +568,7 @@ at 113 tokens). Reusing the chat can still round differently from reading it aga
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 15 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 16 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -549,3 +602,4 @@ at 113 tokens). Reusing the chat can still round differently from reading it aga
 | 13 | [`2026-12-25-apple-m1-max-qwen3-chromium-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-q4km.json), same tool |
 | 14 | [`2026-12-25-apple-m1-max-chromium-prompt-lengths.json`](../benchmarks/browser/2026-12-25-apple-m1-max-chromium-prompt-lengths.json), same tool |
 | 15 | [`2026-12-25-apple-m1-max-qwen3-chromium-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-reuse.json), from [`reuse_browser.mjs`](../benchmarks/reuse_browser.mjs) |
+| 16 | [`2026-12-25-apple-m1-max-gpu-one-token-kernels.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-one-token-kernels.json), from the same tool as 11, plus a separate check of the delay |

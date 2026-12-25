@@ -107,6 +107,18 @@ geometric means with 95% intervals ([experiment 11](docs/experiments.md#11-qwen3
 | SmolLM2-135M Q8_0 | Time to first token | 59 ms (GPU before) | 84 ms | 0.69× (0.63–0.76) |
 | SmolLM2-135M Q8_0 | Decode | 30.2 tok/s (GPU before) | 55.3 tok/s | 1.85× (1.75–1.96) |
 
+### One-token GPU kernels, provisional
+
+Same setup, with three replies per round ([experiment 16](docs/experiments.md#16-why-very-small-models-wrote-slowly-on-the-gpu)).
+
+| Model | Decode before | Decode after | Speed ratio | First-token speed ratio |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M Q8_0 | 58.4 tok/s | 86.0 tok/s | 1.43× (1.33–1.54) | 0.88× (0.85–0.91) |
+| Qwen3-0.6B Q8_0 | 48.2 tok/s | 64.9 tok/s | 1.34× (1.32–1.35) | 0.89× (0.85–0.92) |
+| Qwen3-0.6B Q4_K_M | 41.7 tok/s | 64.9 tok/s | 1.56× (1.55–1.57) | 0.86× (0.82–0.90) |
+
+The first token is slower when a prompt directly follows a longer reply, not after a pause.
+
 ### GPU prefill (#510), provisional
 
 Measured on 2026-12-24 on an M1 Max that was busy with other work (load average

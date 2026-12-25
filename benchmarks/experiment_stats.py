@@ -211,6 +211,24 @@ for backend, cases in data["results"].items():
               f" {median(r['full']['ttft_ms'] for r in rounds):.0f} ms without,"
               f" {median(r['reuse']['ttft_ms'] for r in rounds):.0f} ms with; same reply {same}/{len(rounds)}")
 
+print("\n16. One-token kernels on the GPU in Chromium, 128-token prompt and 32-token reply")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-gpu-one-token-kernels.json")
+rounds = data["rounds"]
+for new, old in (
+    ("smollm2_gpu_after", "smollm2_gpu_before"), ("qwen3_q8_gpu_after", "qwen3_q8_gpu_before"),
+    ("qwen3_q4_gpu_after", "qwen3_q4_gpu_before"), ("qwen3_q4_gpu_after", "qwen3_q8_gpu_after"),
+    ("smollm2_gpu_after", "smollm2_cpu"),
+):
+    print(f"  {new} / {old}")
+    for title, key in (("first token", "ttft_ms"), ("generation", "decode_tok_s"), ("whole reply", "total_ms")):
+        pairs = [(median(r[new][key]), median(r[old][key])) for r in rounds]
+        show_ratio(f"    {title}", [a / b if key == "decode_tok_s" else b / a for a, b in pairs])
+        print(f"      median {median(b for _, b in pairs):.1f} -> {median(a for a, _ in pairs):.1f}")
+for model in ("smollm2", "qwen3_q8", "qwen3_q4"):
+    print(f"  {model} first token, median ms:", ", ".join(
+        f"{case} {median(ms['before']):.0f} -> {median(ms['after']):.0f}"
+        for case, ms in data["first_token_delay"][model].items()))
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),

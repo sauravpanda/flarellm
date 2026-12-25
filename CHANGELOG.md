@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the CPU backend.
 - Generation on the GPU uses the prompt kernels, which are much faster than the
   old one-token path, and works on devices with 16 KiB of workgroup storage.
+- Generation on the GPU is faster again with kernels made for one token: 1.43× for
+  SmolLM2-135M, 1.34× for Qwen3-0.6B at 8 bits and 1.56× at 4 bits (Chromium, M1 Max).
 - The GPU keeps a packed output layer when the model has one, and no longer holds
   an unused copy of the token embeddings.
 - With `cache: true`, a model or tokenizer that the browser has no room to store is

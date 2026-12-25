@@ -25,18 +25,34 @@ const ATTENTION_F16_SHADER: &str = concat!(
     "enable f16;\nalias KvElem = f16;\n",
     include_str!("../../shaders/prefill/attention.wgsl")
 );
-const MATMUL_Q8_0_SHADER: &str = concat!(
-    include_str!("../../shaders/prefill/matmul.wgsl"),
-    include_str!("../../shaders/prefill/matmul_q8_0.wgsl")
-);
-const MATMUL_Q4K_SHADER: &str = concat!(
-    include_str!("../../shaders/prefill/matmul.wgsl"),
-    include_str!("../../shaders/prefill/matmul_q4k.wgsl")
-);
-const MATMUL_Q6K_SHADER: &str = concat!(
-    include_str!("../../shaders/prefill/matmul.wgsl"),
-    include_str!("../../shaders/prefill/matmul_q6k.wgsl")
-);
+/// Kernel names and shaders for a batch of tokens and for a single one.
+type MatmulKernels = [(&'static str, &'static str); 2];
+
+macro_rules! matmul_kernels {
+    ($name:literal) => {
+        [
+            (
+                concat!("prefill_matmul_", $name),
+                concat!(
+                    include_str!("../../shaders/prefill/tokens_batch.wgsl"),
+                    include_str!("../../shaders/prefill/matmul.wgsl"),
+                    include_str!(concat!("../../shaders/prefill/matmul_", $name, ".wgsl"))
+                ),
+            ),
+            (
+                concat!("prefill_matmul_single_", $name),
+                concat!(
+                    include_str!("../../shaders/prefill/tokens_single.wgsl"),
+                    include_str!("../../shaders/prefill/matmul.wgsl"),
+                    include_str!(concat!("../../shaders/prefill/matmul_", $name, ".wgsl"))
+                ),
+            ),
+        ]
+    };
+}
+const MATMUL_Q8_0: MatmulKernels = matmul_kernels!("q8_0");
+const MATMUL_Q4K: MatmulKernels = matmul_kernels!("q4k");
+const MATMUL_Q6K: MatmulKernels = matmul_kernels!("q6k");
 
 /// Intermediate buffers for one batch, reused by every layer.
 pub(super) struct PrefillBuffers {
@@ -416,13 +432,16 @@ impl WebGpuBackend {
     ) {
         let rows = weight.num_rows as u32;
         let tiled = match weight.format {
-            WeightFormat::Q8_0 => Some(("prefill_matmul_q8_0", MATMUL_Q8_0_SHADER)),
-            WeightFormat::Q4K => Some(("prefill_matmul_q4k", MATMUL_Q4K_SHADER)),
-            WeightFormat::Q6K => Some(("prefill_matmul_q6k", MATMUL_Q6K_SHADER)),
+            WeightFormat::Q8_0 => Some(MATMUL_Q8_0),
+            WeightFormat::Q4K => Some(MATMUL_Q4K),
+            WeightFormat::Q6K => Some(MATMUL_Q6K),
             _ => None,
         };
         let (kernel, workgroups) = match tiled {
-            Some((name, shader)) => (
+            Some([_, (name, shader)]) if batch == 1 => {
+                ((name, shader, "prefill_matmul"), [rows.div_ceil(16), 1])
+            }
+            Some([(name, shader), _]) => (
                 (name, shader, "prefill_matmul"),
                 [rows.div_ceil(64), batch.div_ceil(TOKEN_GROUP) as u32],
             ),
@@ -549,14 +568,13 @@ mod tests {
     #[test]
     fn composed_shaders_pass_naga_validation() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-        for (name, source) in [
+        let others = [
             ("rope", ROPE_SHADER),
             ("attention f32", ATTENTION_F32_SHADER),
             ("attention f16", ATTENTION_F16_SHADER),
-            ("matmul q8_0", MATMUL_Q8_0_SHADER),
-            ("matmul q4k", MATMUL_Q4K_SHADER),
-            ("matmul q6k", MATMUL_Q6K_SHADER),
-        ] {
+        ];
+        let matmuls = [MATMUL_Q8_0, MATMUL_Q4K, MATMUL_Q6K];
+        for (name, source) in others.into_iter().chain(matmuls.into_iter().flatten()) {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
             Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
@@ -583,7 +601,9 @@ mod tests {
             (WeightFormat::Q6K, 210, &[208]),
         ];
         for (format, block_bytes, scale_offsets) in formats {
-            for (rows, blocks, batch) in [(1, 1, 1), (67, 3, 5), (130, 6, 8)] {
+            for (rows, blocks, batch) in
+                [(1, 1, 1), (67, 3, 1), (130, 20, 1), (67, 3, 5), (130, 6, 8)]
+            {
                 let mut data: Vec<u8> = (0..rows * blocks * block_bytes)
                     .map(|_| next() as u8)
                     .collect();
