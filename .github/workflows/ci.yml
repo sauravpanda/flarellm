@@ -122,6 +122,10 @@ jobs:
         env:
           BROWSER_ARTIFACTS: browser-artifacts/webkit
         run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer --browser=webkit
+      - name: Test the demo site as GitHub Pages serves it
+        run: |
+          node .github/scripts/assemble_demo_site.mjs /tmp/flare-site
+          node flare-web/tests/browser/demo.mjs /tmp/flare-site /tmp/flare-consumer
       - name: Verify required-adapter failure reporting
         env:
           BROWSER_ARTIFACTS: browser-artifacts/missing-adapter
