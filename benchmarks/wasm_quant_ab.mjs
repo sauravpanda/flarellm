@@ -42,7 +42,11 @@ if (!isMainThread) {
 } else {
   const [packageDir, a, b, out, rounds = 10, prompt = 64, generate = 16] = process.argv.slice(2);
   if (!out) throw new Error('usage: wasm_quant_ab.mjs PACKAGE_DIR A.gguf B.gguf OUT [rounds] [prompt] [generate]');
-  const answer = worker => new Promise((done, fail) => { worker.once('message', done); worker.once('error', fail); });
+  const answer = worker => new Promise((done, fail) => {
+    const settle = (finish, value) => { worker.off('message', ok); worker.off('error', bad); finish(value); };
+    const ok = value => settle(done, value), bad = error => settle(fail, error);
+    worker.on('message', ok); worker.on('error', bad);
+  });
   const models = {};
   for (const [name, model] of [['a', a], ['b', b]]) {
     const worker = new Worker(fileURLToPath(import.meta.url),
