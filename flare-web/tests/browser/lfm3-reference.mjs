@@ -66,6 +66,8 @@ self.onmessage = async ({ data: { gpu } }) => {
       // The GPU gets the same weights from every load path; vary its K/V format instead.
       for (const path of gpu ? ['bulk', 'bulk, f32 state'] : ['bulk', 'chunked', 'progressive']) {
         halfFloats = path !== 'bulk, f32 state';
+        // Without f16 support the first run already had f32 state.
+        if (!halfFloats && !result.paths.at(-1).shaderF16) continue;
         const engine = await onBackend(await load(gpu ? 'bulk' : path, url, bytes));
         try {
           const features = JSON.parse(engine.backend_info()).gpu_features;
@@ -75,9 +77,7 @@ self.onmessage = async ({ data: { gpu } }) => {
               const label = `${model}, ${path}, prompt ${reference.prompt.length}, chunk ${chunk}`;
               dispatches = 0;
               const error = await run(engine, reference, chunk, label);
-              // Only the f16 state costs precision on the GPU.
-              const limit = gpu && !features.shader_f16 ? 5e-5 : bound;
-              assert(error <= limit, `${label}: logit error ${error} (bound ${limit})`);
+              assert(error <= bound, `${label}: logit error ${error} (bound ${bound})`);
               // The first token's logits come from the prompt.
               const passes = Math.ceil(reference.prompt.length / chunk) + reference.steps.length - 1;
               assert(!gpu || dispatches >= 8 * passes, `${label}: only ${dispatches} GPU dispatches`);

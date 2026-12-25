@@ -39,8 +39,9 @@ Greedy tokens must be equal. The largest accepted logit error is:
   and random weights amplify this; it says little about a trained model.
 
 - **WebGPU: 5e-3**, for both files. Observed: 1.3e-3 on an Apple GPU, which
-  keeps keys and values as f16, and 5e-6 in Chromium with `shader-f16` turned
-  off, where the bound is 5e-5. The GPU does not round activations, so Q8_0 is
+  keeps keys and values as f16, and 5e-6 there with `shader-f16` turned off.
+  SwiftShader is off by 6e-4 with f32 state; WGSL allows `sin` and `cos` errors of
+  that size, so the bound cannot be the CPU's. The GPU does not round activations, so Q8_0 is
   compared with `reference-decoded.json`: llama.cpp on the weights of `q8_0.gguf`
   decoded to F32. The two references differ by up to the Q8_0 bound above and
   choose different tokens at one close step of the 9-token prompt.
