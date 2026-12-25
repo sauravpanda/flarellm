@@ -210,6 +210,7 @@ fn load_model_from_path(
             eprintln!("Quantized layer weights attached");
         }
         None if gemma4 => eprintln!("Weights stay memory-mapped where possible"),
+        None if model.has_own_graph() => {}
         None => eprintln!("Layer weights stay f32 (no uniformly packed format)"),
     }
     match attach_quantized_output_weight(&gguf, &mut reader, &mut model) {
@@ -788,11 +789,14 @@ impl TextStream {
     /// Decode one token, returning any newly completed text.
     fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
         let bytes = match tokenizer {
-            TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]).ok()?,
-            TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]).ok()?,
-            TokenizerState::Gguf(vocab) => return Some(vocab.decode(&[token_id])),
+            TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]),
+            TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]),
+            TokenizerState::Gguf(vocab) => match &vocab.nanbeige {
+                Some(nanbeige) => nanbeige.decode_bytes(&[token_id]),
+                None => return Some(vocab.decode(&[token_id])),
+            },
         };
-        self.pending.extend(bytes);
+        self.pending.extend(bytes.ok()?);
         let valid = match std::str::from_utf8(&self.pending) {
             Ok(_) => self.pending.len(),
             // Invalid (not merely incomplete) bytes: flush lossily.
@@ -1068,6 +1072,7 @@ mod tests {
         }
         let id_to_token: Vec<String> = (0..128u8).map(|b| (b as char).to_string()).collect();
         let vocab = GgufVocab {
+            nanbeige: None,
             token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
             scores: vec![0.0; id_to_token.len()],
             token_types: vec![flare_loader::tokenizer::TokenType::Normal; id_to_token.len()],
@@ -1099,6 +1104,66 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Characters split into byte tokens must arrive whole with every tokenizer
+    /// that has such tokens.
+    #[test]
+    fn text_stream_joins_byte_tokens() {
+        use flare_core::arch::gemma4::Gemma4Vocab;
+        use flare_loader::gguf::MetadataValue as Value;
+        use flare_loader::tokenizer::{NanbeigeTokenizer, TokenType};
+        use std::collections::HashMap;
+
+        let mut tokens = vec!["\u{2581}a".to_string()];
+        tokens.extend((0..=255u8).map(|b| format!("<0x{b:02X}>")));
+        let mut kinds = vec![1u32];
+        kinds.resize(tokens.len(), 6);
+
+        let gemma = Gemma4Tokenizer::from_gguf_vocab(Gemma4Vocab {
+            tokens: &tokens,
+            token_types: &kinds,
+            merges: &[],
+        })
+        .unwrap();
+        let strings = tokens.iter().cloned().map(Value::String).collect();
+        let gguf = GgufFile {
+            version: 3,
+            metadata: HashMap::from([
+                ("tokenizer.ggml.tokens".into(), Value::Array(strings)),
+                (
+                    "tokenizer.ggml.scores".into(),
+                    Value::Array(vec![Value::Float32(0.0); tokens.len()]),
+                ),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Value::Array(kinds.iter().copied().map(Value::Uint32).collect()),
+                ),
+            ]),
+            tensors: Vec::new(),
+            tensor_data_offset: 0,
+        };
+        let nanbeige = GgufVocab {
+            nanbeige: Some(Box::new(NanbeigeTokenizer::from_gguf(&gguf).unwrap())),
+            token_to_id: HashMap::new(),
+            scores: vec![0.0; tokens.len()],
+            token_types: vec![TokenType::Byte; tokens.len()],
+            bos_id: None,
+            eos_id: None,
+            vocab_size: tokens.len(),
+            id_to_token: tokens,
+        };
+        for tokenizer in [
+            TokenizerState::Gemma4(gemma),
+            TokenizerState::Gguf(nanbeige),
+        ] {
+            let mut stream = TextStream::default();
+            let mut push = |id| stream.push(id, &tokenizer);
+            assert_eq!(push(0).as_deref(), Some(" a"));
+            let bytes = "\u{1F600}".bytes().map(|b| u32::from(b) + 1);
+            let parts: Vec<_> = bytes.map(&mut push).collect();
+            assert_eq!(parts, [None, None, None, Some("\u{1F600}".into())]);
+        }
     }
 
     #[tokio::test]

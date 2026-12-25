@@ -32,11 +32,11 @@ code but no reference tests.
 | Model (official GGUF) | Released | Sizes ≤4B | License | GGUF `general.architecture` | Differences from what Flare ran | Preflight before this work | Class |
 |---|---|---|---|---|---|---|---|
 | **IBM Granite 4.2** (`ibm-granite/granite-4.2-3b-GGUF`, official) | 2026-08 | 3B (40 layers, 2560 wide, GQA 40/8, head 64) | Apache-2.0 | `granite` | Llama graph plus `attention.scale` = 1/head_dim (not 1/√head_dim). Embedding, residual and logit multipliers are all 1.0. RoPE base 1e7, untied head, ChatML tokens with an empty `<think></think>` generation prompt, lone GPT-2 ByteLevel tokenizer | Unsupported architecture | **Small changes (done, see below)** |
-| Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | New ops |
+| Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | **New ops: text on CPU done, see below** |
 | Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also tensor type 30, BF16, which Flare has decoded since #578) | New ops (**E2B text on native CPU done, real weights unverified, see below**) |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
-| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | New ops, restrictive license |
-| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop |
+| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | Fixture verified on CPU; official weights not run; restrictive license |
+| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop. **Fixture verified on CPU; official weights not run** |
 | Microsoft Aion 1.0 Instruct (no official GGUF) | 2026-11 | 2.3B | MIT | (custom `aion_instruct`) | Mixed sliding (2048) and full attention, YaRN on global layers only, 200k vocabulary | Not inspected (no GGUF) | New ops (sliding window, YaRN) |
 | AllenAI olmicro (base only) | 2026-11 | 2.7B | Apache-2.0 | (custom `olmicro`) | Linear-attention layers 4:1, embedding norm | Not inspected (no GGUF) | New ops |
 | SmolLM3 (`ggml-org/SmolLM3-3B-GGUF`) | 2025-07 (baseline) | 3B | Apache-2.0 | `smollm3` | Llama graph with NoPE every fourth layer, `/think` template | Unsupported | Small changes |
@@ -57,8 +57,9 @@ available to evaluate.
    one scalar (the attention multiplier), a tokenizer variant and a chat
    template. Strict validation rejects the Granite variants Flare cannot run
    (non-unit multipliers as in Granite 3.x, MoE, biases, NoPE, RoPE scaling).
-   Its 3B size means it is a **native** model. Preflight estimates a 7.9 GB
-   browser peak even at Q4_K_M, beyond the 4 GiB WASM limit. See
+   Its 3B size means it is a **native** model. At the time of
+   the survey its Q4_K_M needed more than the 4 GiB WASM limit; since then the
+   browser loader needs about 2.6 GB for it. See
    [GRANITE.md](../GRANITE.md).
 2. **Qwen2.5 0.5B/1.5B (#448): verified on CPU.** It is older but
    browser-sized and Apache-2.0. Reference tests now cover the fixture and
@@ -67,14 +68,69 @@ available to evaluate.
    native-only. It belongs in the same #448 verification.
 3. **Qwen3.5 0.8B/2B: the best next new architecture for the browser.** It is
    small, Apache-2.0 and strong. It needs Gated DeltaNet (a recurrent state per
-   layer), short convolutions, output gating and partial M-RoPE. This is a
-   significant CPU and WGSL project. Track it as its own issue.
-4. **Gemma 4 E2B: native CPU, text only.** Checked against llama.cpp on small
-   untrained fixtures; no released weights have been run. The browser refuses it
+   layer), short convolutions, output gating and partial M-RoPE. **The CPU part
+   is implemented** for text; see [what was verified](#qwen35-what-was-verified).
+   WebGPU is refused until its kernels exist.
+4. **Defer:** Gemma 4 E4B (untested), Aion and olmicro (no GGUF yet).
+5. **LFM3 1.7B: architecture implemented on CPU, official weights not run.**
+   Random F32 and Q8_0 fixtures match llama.cpp natively and in WASM, and the
+   official file headers and tokenizer were checked. WebGPU is refused. The
+   weights are under the LFM Open License v1.0, whose commercial use is limited
+   by revenue, so the demo does not offer the model. See [LFM3.md](../LFM3.md).
+6. **Nanbeige 4.3 3B: architecture implemented on CPU, official weights not
+   run.** See below.
+7. **Gemma 4 E2B: native CPU, text only, official weights not run.** Checked
+   against llama.cpp on small untrained fixtures. The browser refuses it
    ([below](#gemma-4-e2b-in-the-browser)).
-5. **Defer:** Gemma 4 E4B (untested), LFM3 (convolution layers and a revenue-limited license),
-   Nanbeige 4.3 (layer looping is feasible, but 3B with a 166k vocabulary is
-   native-only), Aion and olmicro (no GGUF yet).
+
+## Nanbeige 4.3: what was verified
+
+Nanbeige 4.3 3B is implemented for native and WASM CPU
+(`flare-core/src/arch/nanbeige.rs`).
+The 22 stored layers run twice with the same weights and separate keys and
+values, and the output norm is applied after each loop.
+
+Verified:
+
+- Logits and greedy tokens match the pinned llama.cpp on two small untrained
+  models, one with Q8_0 layers and one with the official Q4_K_M type mix. This
+  covers one, two and three loops and `skip_loop_final_norm`. The two-loop cases
+  also pass in the packaged SDK on WASM CPU in Chromium.
+- Whole, chunked and one-token prompts agree, and a reused context equals a
+  fresh one.
+- Token IDs match Hugging Face for 24 texts, including non-ASCII ones, and for
+  5 chat prompts. The real header and full vocabulary were checked locally.
+
+Not verified:
+
+- **The real weights**, natively or in a browser. The 2.8 GB file was not
+  downloaded. An opt-in test compares it with llama.cpp when it is available
+  ([instructions](../flare-loader/tests/fixtures/nanbeige/README.md)).
+- Speed, thinking mode and tool calls.
+
+Memory for the official Q4_K_M file (2,793,675,360 bytes), estimated by
+preflight from its real header:
+
+| | Size |
+|---|---|
+| Weights in memory (Q5_K layers become Q8_0) | 2.87 GB |
+| Keys and values, both loops | 352 KiB per token: 185 MB at 512 tokens, 1.48 GB at 4,096 |
+| Largest part of the file in WASM memory while loading | 0.42 GB |
+| Browser WASM peak at 512 tokens | 3.48 GB (3.2 GiB) |
+
+The browser loads one tensor at a time, so this is under the 4 GiB WASM limit.
+The SDK accepts contexts up to 2048 tokens and rejects longer ones with
+`MODEL_TOO_LARGE` before the download. The estimate leaves out allocator
+overhead, and the download needs another 2.8 GB outside WASM, so whether a
+real browser tab can hold the model is unknown. WebGPU is refused.
+
+The trained context is 524,288 tokens, which would need 189 GB for keys and
+values. The native CLI and server have no context option yet: they
+reserve address space for all of it, and use memory as tokens arrive.
+
+The pinned llama.cpp ignores `tokenizer.ggml.metaspace.prepend_scheme` and gives
+other token IDs for chat prompts than the original tokenizer. Flare follows the
+original.
 
 ## Findings while implementing Granite
 
@@ -108,15 +164,58 @@ weights were downloaded.
 The rest of each file is a BF16 projection (27,525,120 bytes, 55 MB as f32),
 norms, and in the `unsloth` files 111 MB of F32 matrices.
 
-- **The weights of every 4-bit file fit 4 GiB on paper.** The official Q4_0 needs
-  2.63 GiB, plus 75.5 MB of keys and values at 4096 tokens.
-- **The current browser loader cannot load any of them.** It holds the whole file in
-  WASM memory together with the weights: preflight estimates 5.4 GiB for
-  the official Q4_0, 5.8–5.9 GiB for the `unsloth` files. Preflight therefore refuses Gemma 4 before the download.
-- **A browser version is possible with a different loader.** Streaming each tensor
-  directly into place removes the second copy. Keeping the per-layer table
-  outside WASM (it is read one row per token, for example from OPFS) would leave
-  about 1.4 GiB. Neither is implemented.
+Browser loading reads one tensor at a time, so the file is never whole in WASM
+memory. Preflight estimates this WASM peak at 4096 tokens: the weights as loaded,
+the keys and values (75.5 MB, rounded up to 84 MB), and the largest tensor once
+more.
+
+| File | WASM peak | Note |
+|---|---|---|
+| `ggml-org` Q4_0 | 3.99 GiB | Under the 4 GiB limit by 11 MB, before allocator overhead |
+| `unsloth` Q4_0, Q4_K_S, Q4_K_M | 5.3 GiB | The Q5_K per-layer table would become 2.5 GB of Q8_0 |
+| NVIDIA Bolt Q4_K_M | 6.3 GiB | The per-layer table is Q8_0 |
+| `ggml-org` Q8_0 | 7.1 GiB | |
+
+- **Preflight refuses Gemma 4 in the browser, before the download.** Its loader
+  needs a memory-mapped file, which browsers do not have, and the model has never
+  run there. Size alone would not rule out the official Q4_0 file.
+- **Keeping the per-layer table outside WASM would leave room.** It is 1.3 GB and
+  read one row per token, for example from OPFS. The other weights of the official
+  Q4_0 file take 1.43 GiB. With keys and values and the largest remaining tensor,
+  the same estimate gives a peak of 1.9 GiB. This is not implemented.
+- A WASM allocation cannot exceed 2 GiB, so a Q8_0 per-layer table (2.5 GB) cannot
+  be held in one piece whatever the limit.
+
+## Qwen3.5: what was verified
+
+Formulas and tensor names follow llama.cpp
+`f3f1a8f2760f28325a5ec20c05b171e5b7c83a29`.
+
+| Checked | How | Result |
+|---|---|---|
+| Logits and greedy tokens, Q8_0 and F32 | Synthetic 4-layer model against pinned llama.cpp, 16 steps. Both on native CPU, Q8_0 also on WASM CPU | Within the documented bounds, same tokens ([fixture](../flare-loader/tests/fixtures/qwen35/README.md)) |
+| Prompt splitting and context reuse | Whole prompt, chunks and single tokens; exact prefix extended, anything else starts over | Same result up to rounding |
+| Tokenizer and chat template | 99 texts and 6 conversations against Hugging Face tokenizers and Jinja2 | Identical IDs ([fixture](../flare-core/tests/fixtures/qwen35/README.md)) |
+| Preflight and embedded tokenizer | Headers of `unsloth/Qwen3.5-0.8B-GGUF` Q8_0 and Q4_K_M, without weights | Accepted as experimental |
+| Malformed files | Wrong metadata, shapes, formats, truncation and random header damage | Errors, no panics |
+
+**Not verified:** any trained Qwen3.5 model, so neither its answers nor its real
+memory use or speed. The 2B size was checked only by reading its configuration,
+which differs from 0.8B in width. The 4B size and larger ones were not looked at.
+
+Notes for later work:
+
+- For text, interleaved M-RoPE is ordinary RoPE: the time, height and width
+  positions are equal, and the sections `[11, 11, 10, 0]` never reach the fourth,
+  which is always 0. The loader refuses layouts where that is not so.
+- Only every fourth layer stores keys and values. In 0.8B that is 24 KiB for each
+  token as F32, plus about 20 MB of recurrent state whatever the length.
+- The recurrent state cannot go back, so speculative decoding is off, and a
+  prompt that changes earlier text is processed from the start. A follow-up chat
+  message does change it: the template drops the empty `<think>` block of earlier
+  replies.
+- Tool calls use Flare's generic format. Qwen3.5's own template has a different
+  one, which is not implemented.
 
 ## Sources
 

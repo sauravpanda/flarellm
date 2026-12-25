@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gemma 4 E2B text models (`gemma4` GGUF) on the native CPU, in `flare-cli` and
   `flare-server` (experimental). Output matches llama.cpp on small test models;
   released weights have not been run. Preflight refuses these files in the browser.
+- Liquid LFM3 text models (`lfm3` GGUF) on native and WASM CPU, experimental: `Architecture::Lfm3`, `ChatTemplate::Lfm3` and its tokenizer. Output matches llama.cpp on small random models; the official weights were not run. WebGPU is refused. The weights have a revenue-limited license: see [LFM3.md](LFM3.md).
+- Nanbeige 4.x (`nanbeige` GGUF) on native and WASM CPU, experimental, with its tokenizer and non-thinking chat prompt. Output matches llama.cpp and Hugging Face on fixtures; the official 3B weights were not run. Preflight counts the keys and values of every loop: the 2.8 GB Q4_K_M file needs an estimated 3.2 GiB of WASM memory at 512 tokens. WebGPU is refused. `ChatTemplate`, `Architecture` and `GgufVocab` each gain a `Nanbeige`/`nanbeige` entry.
+- Qwen3.5 text models (`qwen35` GGUF, 0.8B and 2B layout) on native and WASM CPU, experimental: Gated DeltaNet layers with recurrent state, gated full attention, the Qwen3.5 tokenizer and its non-thinking chat template. Output matches llama.cpp on a small fixture; no trained model has been compared yet. WebGPU is refused.
+- Granite 4.2 runs on WebGPU (experimental), prompts and generation. A stand-in file the
+  size of the 3B Q4_K_M model writes about 33 tokens per second in Chromium on an M1 Max,
+  against 3.3 on the CPU ([GRANITE.md](GRANITE.md)).
+
+### Changed
+- Loading a model in the browser takes less than half the WASM memory: Qwen3-0.6B Q8_0
+  goes from 2,353 to 1,085 MB, its Q4_K_M from 1,596 to 696 MB and SmolLM2-135M from
+  506 to 248 MB. The SDK reads one tensor at a time instead of copying the whole file
+  into WASM, and the token embedding and output layer stay packed. Replies are the same.
+  A tied Q4_K embedding is now used as the output layer directly instead of being
+  rounded to Q8_0. The preflight estimate follows, so larger models pass.
+- `FlareEngine.load` also keeps these tables packed. New: `begin_load_with_context`.
+
+### Fixed
+- A GGUF tensor that claims to be larger than the file is an error before any memory is allocated for it.
 
 ## [@sauravpanda/flare 0.5.0]
 

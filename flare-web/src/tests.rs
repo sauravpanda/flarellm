@@ -220,6 +220,7 @@ fn first_logits_eos_reset_and_compatibility_alias() {
 fn streaming_utf8_flush_and_reset() {
     let mut e = engine();
     e.gguf_vocab = Some(GgufVocab {
+        nanbeige: None,
         id_to_token: vec![
             "<0xE2>".into(),
             "<0x82>".into(),
@@ -258,7 +259,8 @@ fn qwen3_fixture_model() -> Model {
         "../../flare-loader/tests/fixtures/qwen3/gqa.gguf"
     ));
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
     let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
     model.set_raw_weights(raw.unwrap());
     model
@@ -326,7 +328,8 @@ fn granite_fixture_model() -> Model {
     let mut config = gguf.to_model_config().unwrap();
     limit_browser_context(&mut config);
     assert!(config.max_seq_len <= 512);
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
     let mut model = Model::new(config, weights);
     model.set_raw_weights(raw.unwrap());
     model
@@ -363,6 +366,45 @@ fn granite_async_prefill_and_decode_match_independent_fixture() {
 }
 
 #[test]
+fn lfm3_async_generation_matches_independent_fixture_and_refuses_webgpu() {
+    let bytes = include_bytes!("../../flare-loader/tests/fixtures/lfm3/q8_0.gguf");
+    let mut reader = std::io::Cursor::new(bytes);
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let mut config = gguf.to_model_config().unwrap();
+    limit_browser_context(&mut config);
+    let (weights, _) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    let mut model = Model::new(config, weights);
+    assert!(browser_gpu_refusal(&model).is_some());
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../flare-loader/tests/fixtures/lfm3/reference.json"
+    ))
+    .unwrap();
+    for case in reference["cases"].as_array().unwrap() {
+        if case["model"] != "q8_0.gguf" {
+            continue;
+        }
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt"].clone()).unwrap();
+        let mut logits = pollster::block_on(model.forward_prefill_async(&prompt));
+        for (step, expected) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let token = expected["token"].as_u64().unwrap() as u32;
+            let best = logits.data().iter().enumerate();
+            let best = best.max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            assert_eq!(best, token, "step {step}");
+            for (actual, value) in logits
+                .data()
+                .iter()
+                .zip(expected["logits"].as_array().unwrap())
+            {
+                assert!((actual - value.as_f64().unwrap() as f32).abs() <= 0.3);
+            }
+            logits =
+                pollster::block_on(model.try_forward_async(token, prompt.len() + step)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn granite_engine_uses_its_template_and_eos() {
     let mut e = engine();
     e.chat_template = ChatTemplate::from_gguf_template("<|im_start|>", "granite");
@@ -377,12 +419,73 @@ fn granite_engine_uses_its_template_and_eos() {
     );
 }
 
+fn qwen35_fixture_model() -> Model {
+    let mut reader = std::io::Cursor::new(include_bytes!(
+        "../../flare-loader/tests/fixtures/qwen35/hybrid.gguf"
+    ));
+    let mut gguf = GgufFile::parse_header(&mut reader).unwrap();
+    gguf.metadata.insert(
+        "qwen35.context_length".into(),
+        flare_loader::gguf::MetadataValue::Uint32(262_144),
+    );
+    let mut config = gguf.to_model_config().unwrap();
+    limit_browser_context(&mut config);
+    assert_eq!(config.max_seq_len, 512);
+    let (weights, _) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    Model::new(config, weights)
+}
+
+#[test]
+fn qwen35_async_prefill_and_decode_match_independent_fixture() {
+    let mut model = qwen35_fixture_model();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../flare-loader/tests/fixtures/qwen35/reference.json"
+    ))
+    .unwrap();
+    let prompt: Vec<u32> = serde_json::from_value(reference["promptIds"].clone()).unwrap();
+    let mut logits = pollster::block_on(model.forward_prefill_async(&prompt));
+    for expected in reference["q8_0"]["steps"].as_array().unwrap() {
+        for (actual, value) in logits
+            .data()
+            .iter()
+            .zip(expected["logits"].as_array().unwrap())
+        {
+            let value = value.as_f64().unwrap() as f32;
+            assert!((actual - value).abs() <= 0.15 + 0.002 * value.abs());
+        }
+        let token = expected["token"].as_u64().unwrap() as u32;
+        let position = model.kv_cache().position();
+        logits = pollster::block_on(model.try_forward_async(token, position)).unwrap();
+    }
+}
+
+#[test]
+fn qwen35_engine_refuses_webgpu_and_uses_its_template_and_eos() {
+    let mut e = engine();
+    e.model = qwen35_fixture_model();
+    assert!(browser_gpu_refusal(&e.model).is_some());
+    e.chat_template = ChatTemplate::from_gguf_template("<|im_start|>", "qwen35");
+    e.architecture = "qwen35".into();
+    e.eos_token_id = Some(248046);
+    assert_eq!(e.chat_template_name(), "Qwen3.5 (non-thinking)");
+    assert_eq!(e.json_eos_tokens(), [248046, 248044]);
+    let prompt = e
+        .apply_chat_messages(r#"[{"role":"user","content":"Hi"}]"#)
+        .expect("valid history");
+    assert_eq!(
+        prompt,
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+}
+
 fn qwen2_fixture_model() -> Model {
     let mut reader = std::io::Cursor::new(include_bytes!(
         "../../flare-loader/tests/fixtures/qwen2/gqa.gguf"
     ));
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
     let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
     model.set_raw_weights(raw.unwrap());
     model

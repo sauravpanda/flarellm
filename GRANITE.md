@@ -3,7 +3,7 @@
 Flare runs the official **ibm-granite/granite-4.2-3b Q8_0 GGUF on native CPU**,
 using its original `tokenizer.json`. Greedy output matches a pinned llama.cpp
 reference. WASM and WebGPU run the same architecture code, verified on a small
-fixture. The 3B model itself does not fit in browser memory (see below).
+fixture. The 3B model itself has not been run in a browser (see below).
 
 ```rust
 use flare_core::{chat::{ChatMessage, ChatTemplate, Role}, model::Model, tokenizer::{BpeTokenizer, Tokenizer}};
@@ -64,16 +64,25 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
 - **Native CPU:** uses exact SiLU. The native ARM fast SiLU used at the time
   compounded over 40 layers and changed the first greedy token. Set
   `max_seq_len` yourself, as with Qwen3.
-- **WebGPU:** unsupported. Resident single-submit decode does not apply the
-  attention scale, so it is disabled for Granite. In the browser `init_gpu()`
-  returns false and the SDK rejects `backend: 'webgpu'` (the per-op path did
-  not finish the fixture within the CI timeout on software WebGPU). Native
-  GPU keeps the per-op path, which no test covers.
+- **WebGPU:** experimental; ask for it with `backend: 'webgpu'`. Prompts and
+  generation both run on the GPU. The fixture matches llama.cpp in browser CI
+  and on an Apple M1 Max.
 - **Browser:** the browser context is capped at 512 tokens, as for Qwen3.
-  Preflight estimates a peak of 12.4 GB for Q8_0 and 7.9 GB for Q4_K_M,
-  above the 4 GiB WASM ceiling, and reports that neither fits (`memory.fits`
-  is false, and the recommendation is to choose a smaller model). No smaller Granite 4.2 dense
-  model exists today. WASM correctness is covered by the fixture in browser CI.
+  Q4_K_M needs about 2.6 GB of WASM memory, below the 4 GiB ceiling, so the SDK
+  accepts it. **The real 3B model has not been run in a browser yet.** Memory and
+  speed were measured in Chromium with a stand-in file that has the real header
+  and tensor sizes but filler weights, on a busy M1 Max:
+
+  | 128-token prompt, then 24 tokens | CPU | WebGPU |
+  |---|---:|---:|
+  | First token | 15.2 s | 1.0 s |
+  | Tokens per second after that | 3.3 | 33 |
+  | WASM memory | 2.61 GB | 2.79 GB |
+
+  These are single sessions of four runs each, without a statistical test. The
+  first GPU run took 1.7 s to the first token, because shaders are compiled then.
+  The GPU also holds its own copy of the layers. `memory.fits` stays false,
+  because it compares with a cautious 2 GiB budget.
 
 ## Reference results
 

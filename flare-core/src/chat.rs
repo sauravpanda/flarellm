@@ -33,6 +33,8 @@ pub enum ChatTemplate {
     Qwen2,
     /// Qwen3 text-only template with enable_thinking=false.
     Qwen3,
+    /// Qwen3.5 text-only template without thinking (its default).
+    Qwen35,
     /// Phi-3 / Phi-3.5 instruct format (`<|user|>...<|end|>`)
     Phi3,
     /// Gemma 2 instruct format (`<start_of_turn>...<end_of_turn>`)
@@ -41,6 +43,10 @@ pub enum ChatTemplate {
     Granite,
     /// Gemma 4 text-only template with thinking disabled (`<|turn>...<turn|>`).
     Gemma4,
+    /// LFM3 text-only template with enable_thinking=false.
+    Lfm3,
+    /// Nanbeige 4.3 text-only template with enable_thinking=false.
+    Nanbeige,
     /// Alpaca-style format
     Alpaca,
     /// Raw — no formatting, just concatenate content
@@ -67,11 +73,14 @@ impl ChatTemplate {
         match arch.to_lowercase().as_str() {
             "llama" => ChatTemplate::Llama3,
             "qwen3" => ChatTemplate::Qwen3,
+            "qwen35" => ChatTemplate::Qwen35,
             "qwen2" | "mistral" => ChatTemplate::ChatML,
             "phi3" => ChatTemplate::Phi3,
             "gemma2" => ChatTemplate::Gemma,
             "gemma4" => ChatTemplate::Gemma4,
             "granite" => ChatTemplate::Granite,
+            "lfm3" => ChatTemplate::Lfm3,
+            "nanbeige" => ChatTemplate::Nanbeige,
             _ => ChatTemplate::ChatML,
         }
     }
@@ -83,8 +92,14 @@ impl ChatTemplate {
             ChatTemplate::Qwen3
         } else if arch.eq_ignore_ascii_case("gemma4") {
             ChatTemplate::Gemma4
+        } else if arch.eq_ignore_ascii_case("qwen35") {
+            ChatTemplate::Qwen35
         } else if arch.eq_ignore_ascii_case("granite") && template_str.contains("<|im_start|>") {
             ChatTemplate::Granite
+        } else if arch.eq_ignore_ascii_case("lfm3") && template_str.contains("<|im_start|>") {
+            ChatTemplate::Lfm3
+        } else if arch.eq_ignore_ascii_case("nanbeige") && template_str.contains("<|im_start|>") {
+            ChatTemplate::Nanbeige
         } else if template_str.contains("<|im_start|>") && template_str.contains(QWEN25_SYSTEM) {
             ChatTemplate::Qwen2
         } else if template_str.contains("<|im_start|>") {
@@ -110,10 +125,13 @@ impl ChatTemplate {
             ChatTemplate::ChatML => format_chatml(messages),
             ChatTemplate::Qwen2 => format_qwen2(messages),
             ChatTemplate::Qwen3 => format_qwen3(messages),
+            ChatTemplate::Qwen35 => format_qwen35(messages),
             ChatTemplate::Phi3 => format_phi3(messages),
             ChatTemplate::Gemma => format_gemma(messages),
             ChatTemplate::Granite => format_granite(messages),
             ChatTemplate::Gemma4 => crate::arch::gemma4::format_gemma4(messages),
+            ChatTemplate::Lfm3 => format_lfm3(messages),
+            ChatTemplate::Nanbeige => crate::arch::nanbeige::chat_prompt(messages),
             ChatTemplate::Alpaca => format_alpaca(messages),
             ChatTemplate::Raw => format_raw(messages),
         }
@@ -171,6 +189,50 @@ fn format_qwen3(messages: &[ChatMessage]) -> String {
             out.push_str(&message.content);
         }
         out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    out
+}
+
+/// The official Qwen3.5 template for text messages, without tools. Unlike
+/// Qwen3's, it trims every message and always writes a think block for
+/// assistant turns after the last user query. The official template refuses
+/// conversations without a user query; this renders them as if the last
+/// message were one.
+fn format_qwen35(messages: &[ChatMessage]) -> String {
+    let last_query = messages
+        .iter()
+        .rposition(|m| {
+            let content = m.content.trim();
+            m.role == Role::User
+                && !(content.starts_with("<tool_response>")
+                    && content.ends_with("</tool_response>"))
+        })
+        .unwrap_or(messages.len().saturating_sub(1));
+    let mut out = String::new();
+    for (index, message) in messages.iter().enumerate() {
+        let content = message.content.trim();
+        let role = match message.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => {
+                let first = content.split("</think>").next().unwrap_or("");
+                let last = content.rsplit("</think>").next().unwrap_or("");
+                let (reasoning, answer) = if content.contains("</think>") {
+                    let reasoning = first.rsplit("<think>").next().unwrap_or("");
+                    (reasoning.trim(), last.trim_start_matches('\n'))
+                } else {
+                    ("", content)
+                };
+                out.push_str("<|im_start|>assistant\n");
+                if index > last_query {
+                    out.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+                }
+                out.push_str(&format!("{answer}<|im_end|>\n"));
+                continue;
+            }
+        };
+        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
     }
     out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
     out
@@ -262,6 +324,38 @@ fn format_granite(messages: &[ChatMessage]) -> String {
                 message.content
             )),
         }
+    }
+    out.push_str("<|im_start|>assistant\n<think></think>");
+    out
+}
+
+/// Text-message subset of the official LFM3 template (no tools or media) with
+/// `enable_thinking=false`: every reply starts with a think
+/// block, empty unless it belongs to the turn being answered.
+fn format_lfm3(messages: &[ChatMessage]) -> String {
+    let mut out = String::from("<|startoftext|>");
+    let last_user = messages.iter().rposition(|m| m.role == Role::User);
+    for (index, message) in messages.iter().enumerate() {
+        let mut content = message.content.as_str();
+        let (role, think) = match message.role {
+            // An empty system prompt at the start is left out.
+            Role::System if index == 0 && content.is_empty() => continue,
+            Role::System => ("system", ""),
+            Role::User => ("user", ""),
+            Role::Assistant => {
+                let current = last_user.is_none_or(|last| index > last);
+                let think = match content.rsplit_once("</think>") {
+                    Some(_) if current => "",
+                    Some((_, answer)) => {
+                        content = answer.trim();
+                        "<think></think>"
+                    }
+                    None => "<think></think>",
+                };
+                ("assistant", think)
+            }
+        };
+        out.push_str(&format!("<|im_start|>{role}\n{think}{content}<|im_end|>\n"));
     }
     out.push_str("<|im_start|>assistant\n<think></think>");
     out
@@ -382,6 +476,57 @@ mod tests {
                 content: "What is Rust?".into(),
             },
         ]
+    }
+
+    /// Expected strings: the official `chat_template.jinja` of
+    /// LiquidAI/LFM3-1.7B@f72dfe95, rendered with `enable_thinking=False`.
+    #[test]
+    fn lfm3_matches_the_official_template() {
+        use Role::{Assistant as A, System as S, User as U};
+        let end = "<|im_start|>assistant\n<think></think>";
+        let cases: [(&[(Role, &str)], &str); 7] = [
+            (&[(U, "Hi")], "<|im_start|>user\nHi<|im_end|>\n"),
+            (
+                &[(S, "Be brief."), (U, "Hi")],
+                "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n",
+            ),
+            (&[(S, ""), (U, "Hi")], "<|im_start|>user\nHi<|im_end|>\n"),
+            (
+                &[(U, "A"), (A, "<think>hm</think>\n\nB "), (U, "C"), (A, "D"), (U, " E ")],
+                "<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think></think>B<|im_end|>\n<|im_start|>user\nC<|im_end|>\n<|im_start|>assistant\n<think></think>D<|im_end|>\n<|im_start|>user\n E <|im_end|>\n",
+            ),
+            (
+                &[(U, "A"), (A, "<think>hm</think>B")],
+                "<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think>hm</think>B<|im_end|>\n",
+            ),
+            (
+                &[(U, "A"), (A, "B")],
+                "<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think></think>B<|im_end|>\n",
+            ),
+            (
+                &[(U, "A"), (S, "S"), (U, "C")],
+                "<|im_start|>user\nA<|im_end|>\n<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nC<|im_end|>\n",
+            ),
+        ];
+        for (turns, expected) in cases {
+            let messages: Vec<ChatMessage> = turns
+                .iter()
+                .map(|&(role, content)| ChatMessage {
+                    role,
+                    content: content.into(),
+                })
+                .collect();
+            assert_eq!(
+                ChatTemplate::Lfm3.apply(&messages),
+                format!("<|startoftext|>{expected}{end}")
+            );
+        }
+        for template in ["<|im_start|>", ""] {
+            assert_eq!(
+                ChatTemplate::from_gguf_template(template, "lfm3"),
+                ChatTemplate::Lfm3
+            );
+        }
     }
 
     #[test]

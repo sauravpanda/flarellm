@@ -15,8 +15,8 @@ use std::io::{Cursor, ErrorKind};
 
 use flare_core::config::Architecture;
 use flare_core::memory::{
-    estimate_peak_memory, format_bytes_u64, max_fitting_context, GpuPlanInput, KvDtype, ModelShape,
-    PeakMemoryEstimate, PeakMemoryInput,
+    estimate_peak_memory, format_bytes_u64, kv_cache_bytes, max_fitting_context, GpuPlanInput,
+    KvDtype, ModelShape, PeakMemoryEstimate, PeakMemoryInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -440,6 +440,12 @@ fn tensor_elements(t: &TensorInfo) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Bytes of state a model with its own graph keeps after `tokens` tokens. `None`
+/// for other models, whose K/V size follows from their configuration.
+pub fn own_state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, GgufError> {
+    crate::arch::state_bytes(gguf, tokens)
+}
+
 fn build_report(
     gguf: &GgufFile,
     file_size: Option<u64>,
@@ -448,6 +454,12 @@ fn build_report(
     let mut warnings = Vec::new();
     let browser = options.target == Target::Browser;
 
+    // Set when the model runs on its own graph, which names its packed tensors.
+    let own_packed = crate::arch::packed_tensors(gguf).ok().flatten();
+    let is_matmul = |name: &str| match &own_packed {
+        Some(packed) => packed.contains(name),
+        None => is_matmul(name),
+    };
     // Tensor table: validate bounds and tally formats.
     let mut names = HashSet::with_capacity(gguf.tensors.len());
     let mut by_format: BTreeMap<String, FormatUsage> = BTreeMap::new();
@@ -458,6 +470,7 @@ fn build_report(
     let mut raw_bytes = 0u64;
     let mut f32_bytes = 0u64;
     let mut largest_raw = 0u64;
+    let mut largest_tensor = 0u64;
     let mut embedding_f32 = 0u64;
     let mut has_output = false;
     let mut cpu = BackendSupport::new();
@@ -480,6 +493,7 @@ fn build_report(
                 GgufError::InvalidFormat(format!("tensor {} offset overflows", t.name))
             })?;
         data_end = data_end.max(end);
+        largest_tensor = largest_tensor.max(bytes);
         let elements = tensor_elements(t);
         parameters = parameters.saturating_add(elements);
         let label = format_name(t.dtype);
@@ -496,7 +510,10 @@ fn build_report(
         if is_matmul(&t.name) {
             raw_bytes = raw_bytes.saturating_add(bytes);
             largest_raw = largest_raw.max(bytes);
-            *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            // A packed embedding is not a layer matrix.
+            if t.name.starts_with("blk.") {
+                *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            }
             if !matmul_formats.contains(&t.dtype) {
                 matmul_formats.push(t.dtype);
             }
@@ -523,7 +540,7 @@ fn build_report(
             }
         }
     }
-    if !has_output {
+    if !has_output && own_packed.is_none() {
         // Tied head: the loader clones the embedding.
         f32_bytes = f32_bytes.saturating_add(embedding_f32);
     }
@@ -630,6 +647,38 @@ fn build_report(
         }
     }
 
+    // A graph's own packed tensors, its embedding included, are counted above.
+    if browser && own_packed.is_none() {
+        // `ZeroCopyWeights::into_model`: packed tables, and a Q8_0 or Q4_K head
+        // that shares the bytes of a tied embedding when the format allows.
+        let packed = |name: &str| {
+            gguf.find_tensor(name)
+                .filter(|t| crate::gguf::can_keep_vocab_packed(t))
+        };
+        let fast_head = |t: &TensorInfo| matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::Q4K);
+        let as_q8_0 = |t: &TensorInfo| (tensor_elements(t) / 32).saturating_mul(34);
+        let as_f32 = |t: &TensorInfo| tensor_elements(t).saturating_mul(4);
+        if let Some(embedding) = packed("token_embd.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+            resident_raw_bytes =
+                resident_raw_bytes.saturating_add(tensor_bytes(embedding).unwrap_or(0));
+            if !has_output {
+                f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+                if !fast_head(embedding) {
+                    resident_raw_bytes = resident_raw_bytes.saturating_add(as_q8_0(embedding));
+                }
+            }
+        }
+        if let Some(output) = packed("output.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(output));
+            resident_raw_bytes = resident_raw_bytes.saturating_add(if fast_head(output) {
+                tensor_bytes(output).unwrap_or(0)
+            } else {
+                as_q8_0(output)
+            });
+        }
+    }
+
     // Architecture and engine config.
     let architecture = gguf.architecture().map(str::to_string);
     let prefix = architecture.as_deref().unwrap_or("").to_lowercase();
@@ -652,7 +701,37 @@ fn build_report(
         },
     };
     let architecture_supported = config.is_some();
+    let gemma4 = config
+        .as_ref()
+        .is_some_and(|c| c.architecture == Architecture::Gemma4);
     if let Some(config) = &config {
+        if own_packed.is_some() {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                format!(
+                    "{:?} WebGPU execution is unsupported; select backend: cpu",
+                    config.architecture
+                ),
+            );
+        }
+        if config.architecture == Architecture::Lfm3 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "LFM3 was checked with a small reference model, not with the official weights",
+            );
+        }
+        if config.architecture == Architecture::Qwen35 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Qwen3.5 was checked with a small reference model, not with trained weights",
+            );
+        }
+        if config.architecture == Architecture::Nanbeige {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Nanbeige was checked with small reference models, not with the official weights",
+            );
+        }
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -667,28 +746,22 @@ fn build_report(
         }
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
-                SupportLevel::Unsupported,
-                "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
+                SupportLevel::Experimental,
+                "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
             );
         }
-        if config.architecture == Architecture::Gemma4 {
-            webgpu.downgrade(
+        if gemma4 && browser {
+            // Advice about layer formats would not help.
+            cpu.reasons.clear();
+            cpu.downgrade(
                 SupportLevel::Unsupported,
-                "Gemma 4 has no WebGPU implementation",
+                "Gemma 4 needs a memory-mapped file, which browsers do not have; it runs only in the native engine",
             );
-            if browser {
-                // Advice about layer formats would not help.
-                cpu.reasons.clear();
-                cpu.downgrade(
-                    SupportLevel::Unsupported,
-                    "Gemma 4 runs only in the native engine, not in the browser",
-                );
-            } else {
-                cpu.downgrade(
-                    SupportLevel::Experimental,
-                    "Gemma 4 is checked against llama.cpp on small test models, not yet on released weights",
-                );
-            }
+        } else if gemma4 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Gemma 4 was checked with small reference models, not with the released weights",
+            );
         }
         if config.moe {
             cpu.downgrade(
@@ -737,7 +810,16 @@ fn build_report(
         .as_ref()
         .map_or(trained_context.unwrap_or(2048), |c| {
             let ctx = c.max_seq_len as u64;
-            if browser && matches!(c.architecture, Architecture::Qwen3 | Architecture::Granite) {
+            if browser
+                && matches!(
+                    c.architecture,
+                    Architecture::Qwen3
+                        | Architecture::Qwen35
+                        | Architecture::Granite
+                        | Architecture::Lfm3
+                        | Architecture::Nanbeige
+                )
+            {
                 ctx.min(512)
             } else {
                 ctx
@@ -783,50 +865,45 @@ fn build_report(
                 .unwrap_or(WEBGPU_DEFAULT_MAX_BUFFER),
             budget_bytes: options.gpu_budget_bytes,
         });
+        let mut shape = ModelShape {
+            num_layers: dims.layers,
+            num_heads: dims.heads,
+            num_kv_heads: dims.kv_heads,
+            head_dim: dims.head_dim,
+            hidden_dim: dims.hidden,
+            intermediate_dim: dims.feed_forward,
+            vocab_size: dims.vocab,
+        };
+        let mut kv_dtype = options.kv_dtype.unwrap_or(KvDtype::F32);
+        if let Some(state) = crate::arch::state_bytes(gguf, estimated)? {
+            // The estimator counts full K/V layers: use as many as hold the state.
+            kv_dtype = KvDtype::F32;
+            shape.num_layers = 1;
+            shape.num_layers = state.div_ceil(kv_cache_bytes(&shape, estimated, kv_dtype).max(1));
+        }
         let mut input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
-            shape: ModelShape {
-                num_layers: dims.layers,
-                num_heads: dims.heads,
-                num_kv_heads: dims.kv_heads,
-                head_dim: dims.head_dim,
-                hidden_dim: dims.hidden,
-                intermediate_dim: dims.feed_forward,
-                vocab_size: dims.vocab,
+            load_bytes: if browser {
+                largest_tensor.saturating_add(gguf.tensor_data_offset)
+            } else {
+                file_bytes
             },
+            shape,
             context_len: estimated,
-            kv_dtype: options.kv_dtype.unwrap_or(KvDtype::F32),
+            kv_dtype,
             staging_copies: options.staging_copies.unwrap_or(1),
             budget_bytes: options.budget_bytes.unwrap_or(default_budget),
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
-        let own_footprint = config
-            .as_ref()
-            .filter(|c| c.architecture == Architecture::Gemma4)
-            .and_then(|_| crate::arch::gemma4::footprint(gguf, estimated).ok());
-        if let Some(footprint) = &own_footprint {
-            input.shape = footprint.shape;
-            input.resident_raw_bytes = footprint.packed_bytes;
-            input.resident_f32_bytes = footprint.f32_bytes;
-            if !browser {
-                // Packed tensors are read from the mapped file, not copied.
-                input.file_bytes = 0;
-            }
+        if gemma4 && !browser {
+            // Read from the mapped file, never copied.
+            input.file_bytes = 0;
+            input.load_bytes = 0;
         }
         let estimate = estimate_peak_memory(&input);
-        if browser && own_footprint.is_some() && estimate.wasm_peak_bytes > input.wasm_limit_bytes {
-            cpu.downgrade(
-                SupportLevel::Unsupported,
-                format!(
-                    "loading this file in the browser would need {} of WASM memory, above the {} limit",
-                    format_bytes_u64(estimate.wasm_peak_bytes),
-                    format_bytes_u64(input.wasm_limit_bytes)
-                ),
-            );
-        }
         if estimate.gpu_fits == Some(false) {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -837,7 +914,7 @@ fn build_report(
             );
         }
         // No context or format makes an unsupported architecture load.
-        let refused = browser && own_footprint.is_some();
+        let refused = browser && gemma4;
         if !estimate.fits && !refused {
             recommendation = Some(recommend(&input, &estimate, &quantization, browser));
         }

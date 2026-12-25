@@ -10,6 +10,9 @@
 //! CPU backend, layer skipping is unavailable and LoRA adapters are refused.
 
 pub mod gemma4;
+pub mod lfm3;
+pub mod nanbeige;
+pub mod qwen35;
 
 /// A complete model graph: embedding to logits, plus its state.
 pub trait ArchGraph: Send + Sync {

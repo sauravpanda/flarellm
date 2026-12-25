@@ -323,6 +323,9 @@ pub struct WebGpuBackend {
     uniform_arena: Mutex<UniformArena>,
     /// Divisors of the rotary frequencies for resident decode; empty when unscaled.
     rope_factors: Mutex<Vec<f32>>,
+    /// Attention scale of the resident passes; `None` is `1 / sqrt(head_dim)`.
+    /// Per-operation attention gets queries that are already scaled.
+    attention_scale: Mutex<Option<f32>>,
     /// Whether the GPU adapter supports the `subgroups` feature for
     /// warp-level SIMT reductions (subgroupAdd, subgroupMax, etc.).
     has_subgroups: bool,
@@ -442,6 +445,7 @@ impl WebGpuBackend {
             gpu_forward_buffers: Mutex::new(None),
             uniform_arena,
             rope_factors: Mutex::new(Vec::new()),
+            attention_scale: Mutex::new(None),
             has_subgroups,
             features,
         })
@@ -3673,6 +3677,14 @@ impl WebGpuBackend {
         );
     }
 
+    /// Factor applied to attention scores by the resident passes.
+    fn resident_attention_scale(&self, head_dim: usize) -> f32 {
+        self.attention_scale
+            .lock()
+            .expect("attention scale mutex poisoned")
+            .unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt())
+    }
+
     /// Dispatch attention for a single head on an existing compute pass.
     fn dispatch_attention_head(
         &self,
@@ -3689,7 +3701,7 @@ impl WebGpuBackend {
         num_kv_heads: usize,
         kv_head_idx: usize,
     ) {
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let scale = self.resident_attention_scale(head_dim);
         let params_data: [u32; 5] = [
             seq_len as u32,
             head_dim as u32,
@@ -3804,7 +3816,7 @@ impl WebGpuBackend {
         num_kv_heads: usize,
         kv_head_idx: usize,
     ) {
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let scale = self.resident_attention_scale(head_dim);
         let params_data: [u32; 5] = [
             seq_len as u32,
             head_dim as u32,
@@ -5533,6 +5545,14 @@ impl ComputeBackend for WebGpuBackend {
             .rope_factors
             .lock()
             .expect("rope factor mutex poisoned") = factors.to_vec();
+        true
+    }
+
+    fn set_attention_scale(&self, scale: Option<f32>) -> bool {
+        *self
+            .attention_scale
+            .lock()
+            .expect("attention scale mutex poisoned") = scale;
         true
     }
 

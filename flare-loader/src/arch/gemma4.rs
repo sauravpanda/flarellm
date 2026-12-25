@@ -6,7 +6,7 @@
 //! experts, fused projections, models without per-layer embeddings) are
 //! errors instead of wrong output.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use flare_core::arch::gemma4::{
     Gemma4Config, Gemma4Layer, Gemma4Model, Gemma4Tokenizer, Gemma4Vocab, Gemma4Weights,
@@ -14,7 +14,6 @@ use flare_core::arch::gemma4::{
 };
 use flare_core::config::{Architecture, ModelConfig};
 use flare_core::error::ModelError;
-use flare_core::memory::ModelShape;
 use flare_core::model::{ByteSource, ModelWeights, RawWeight};
 use flare_core::weight_bytes::WeightBytes;
 
@@ -224,58 +223,23 @@ pub(crate) fn load_mapped(gguf: &GgufFile, source: ByteSource) -> Result<ModelWe
     Ok(ModelWeights::from_graph(Box::new(model)))
 }
 
-/// What the memory estimate needs to know about a valid file.
-pub(crate) struct Footprint {
-    /// Shape whose key/value cache grows with the context: only the global
-    /// layers that write keys and values.
-    pub shape: ModelShape,
-    /// Tensors kept in their file format, or converted to Q8_0.
-    pub packed_bytes: u64,
-    /// Tensors decoded to f32, plus the fixed-size sliding-window caches.
-    pub f32_bytes: u64,
+/// Bytes of keys and values allocated for a context of `tokens` tokens.
+pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<u64, GgufError> {
+    let mut config = graph_config(gguf)?;
+    config.max_seq_len = usize::try_from(tokens).unwrap_or(usize::MAX);
+    Ok(config.kv_cache_bytes())
 }
 
-pub(crate) fn footprint(gguf: &GgufFile, context: u64) -> Result<Footprint, GgufError> {
-    let mut config = graph_config(gguf)?;
-    let mut packed_bytes = 0u64;
-    let mut f32_bytes = 0u64;
-    for info in &gguf.tensors {
-        let table = [TOKEN_EMBEDDING, PER_LAYER_EMBEDDING].contains(&info.name.as_str());
-        let converted = info.numel() / 32 * 34;
-        // An F32, F16 or BF16 embedding is also decoded once as the output head.
-        if info.name != PER_LAYER_EMBEDDING && !can_pack_for_cpu(info) {
-            f32_bytes = f32_bytes.saturating_add(info.numel().saturating_mul(4));
-        }
-        if table || has_cpu_kernel(info.dtype) {
-            packed_bytes = packed_bytes.saturating_add(info.byte_size());
-        }
-        if info.name != PER_LAYER_EMBEDDING && can_pack_for_cpu(info) && !has_cpu_kernel(info.dtype)
-        {
-            packed_bytes = packed_bytes.saturating_add(converted);
-        }
-    }
-    let global_layers = (0..config.num_kv_layers)
-        .filter(|&layer| !config.sliding[layer])
-        .count();
-    let kv_heads = config.num_kv_heads.iter().copied().max().unwrap_or(0);
-    let ffn = config.ffn_dims.iter().copied().max().unwrap_or(0);
-    let shape = ModelShape {
-        num_layers: global_layers as u64,
-        num_heads: config.num_heads as u64,
-        num_kv_heads: kv_heads as u64,
-        head_dim: config.head_dim_global as u64,
-        hidden_dim: config.hidden_dim as u64,
-        intermediate_dim: ffn as u64,
-        vocab_size: config.vocab_size as u64,
-    };
-    config.max_seq_len = usize::try_from(context).unwrap_or(usize::MAX);
-    // Without the global head size, only the sliding caches are counted.
-    config.head_dim_global = 0;
-    Ok(Footprint {
-        shape,
-        packed_bytes,
-        f32_bytes: f32_bytes.saturating_add(config.kv_cache_bytes()),
-    })
+/// Every quantized matrix, both embedding tables included. Preflight sizes the
+/// model with this; [`load_mapped`] also leaves other tables in their format.
+pub(crate) fn packed_tensors(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    graph_config(gguf)?;
+    Ok(gguf
+        .tensors
+        .iter()
+        .filter(|info| can_pack_for_cpu(info))
+        .map(|info| info.name.clone())
+        .collect())
 }
 
 /// Build the tokenizer from the embedded vocabulary.

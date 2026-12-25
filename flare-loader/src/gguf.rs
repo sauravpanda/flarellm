@@ -570,12 +570,8 @@ impl GgufFile {
         keep_raw: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
         tensor_info.check_supported()?;
-        let absolute_offset = self.tensor_data_offset + tensor_info.offset;
-        reader.seek(SeekFrom::Start(absolute_offset))?;
-
-        let byte_size = tensor_info.byte_size() as usize;
-        let mut raw = vec![0u8; byte_size];
-        reader.read_exact(&mut raw)?;
+        let offset = self.tensor_data_offset.checked_add(tensor_info.offset);
+        let raw = read_range(reader, offset, tensor_info.byte_size() as usize)?;
 
         let numel = tensor_info.numel() as usize;
         let f32_data = dequantize_tensor(&raw, tensor_info.dtype, numel)?;
@@ -686,11 +682,13 @@ impl GgufFile {
     /// `read_tensor_data_with_raw_opt`.
     pub fn decode_tensor_from_bytes(
         tensor_info: &TensorInfo,
-        raw_bytes: &[u8],
+        raw_bytes: impl Into<Vec<u8>> + AsRef<[u8]>,
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
         tensor_info.check_supported()?;
+        let owned = raw_bytes;
+        let raw_bytes = owned.as_ref();
         let byte_size = tensor_info.byte_size() as usize;
         if raw_bytes.len() != byte_size {
             return Err(GgufError::InvalidFormat(format!(
@@ -706,7 +704,8 @@ impl GgufFile {
         let numel = tensor_info.numel() as usize;
 
         if skip_f32 && keep_raw && can_pack_for_cpu(tensor_info) {
-            let packed = pack_for_cpu(tensor_info, raw_bytes.to_vec())?;
+            // An owned buffer is kept as it is, not copied.
+            let packed = pack_for_cpu(tensor_info, owned.into())?;
             return Ok((placeholder(&shape), Some(packed)));
         }
         let f32_data = dequantize_tensor(raw_bytes, tensor_info.dtype, numel)?;
@@ -751,12 +750,8 @@ impl GgufFile {
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
         tensor_info.check_supported()?;
-        let absolute_offset = self.tensor_data_offset + tensor_info.offset;
-        reader.seek(SeekFrom::Start(absolute_offset))?;
-
-        let byte_size = tensor_info.byte_size() as usize;
-        let mut raw = vec![0u8; byte_size];
-        reader.read_exact(&mut raw)?;
+        let offset = self.tensor_data_offset.checked_add(tensor_info.offset);
+        let raw = read_range(reader, offset, tensor_info.byte_size() as usize)?;
 
         let format = quant_to_weight_format(tensor_info.dtype);
 
@@ -818,12 +813,8 @@ impl GgufFile {
             None => return Ok(None),
         };
 
-        let absolute_offset = self.tensor_data_offset + info.offset;
-        reader.seek(SeekFrom::Start(absolute_offset))?;
-
-        let byte_size = info.byte_size() as usize;
-        let mut raw = vec![0u8; byte_size];
-        reader.read_exact(&mut raw)?;
+        let offset = self.tensor_data_offset.checked_add(info.offset);
+        let raw = read_range(reader, offset, info.byte_size() as usize)?;
 
         // GGUF stores dimensions in row-major order: [col, row] for 2D tensors.
         // The last dimension is the number of output rows (out_features).
@@ -926,6 +917,27 @@ pub(crate) fn has_cpu_kernel(format: QuantFormat) -> bool {
     )
 }
 
+/// Read `len` bytes at `offset`. The size is compared with the file first, so
+/// that a damaged header is an error instead of a huge allocation.
+fn read_range<R: Read + Seek>(
+    reader: &mut R,
+    offset: Option<u64>,
+    len: usize,
+) -> Result<Vec<u8>, GgufError> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    let start = offset
+        .filter(|start| {
+            start
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= file_len)
+        })
+        .ok_or_else(|| GgufError::Io(io::ErrorKind::UnexpectedEof.into()))?;
+    reader.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Whether [`pack_for_cpu`] can turn this matrix into packed bytes the CPU
 /// kernels run, so that its f32 copy is not needed.
 ///
@@ -944,6 +956,12 @@ pub(crate) fn can_pack_for_cpu(info: &TensorInfo) -> bool {
             info.dtype,
             QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::Unknown(_)
         )
+}
+
+/// Whether the token embedding or output projection can stay in the file's own
+/// format. Unlike layer matrices it is never converted, so lookups are exact.
+pub(crate) fn can_keep_vocab_packed(info: &TensorInfo) -> bool {
+    has_cpu_kernel(info.dtype) && can_pack_for_cpu(info)
 }
 
 /// Pack a matrix accepted by [`can_pack_for_cpu`]: the file's bytes when a CPU
@@ -1780,7 +1798,7 @@ mod tests {
                 file.read_tensor_data_with_raw_opt(&mut cursor, info, true, true)
                     .err()
                     .unwrap(),
-                GgufFile::decode_tensor_from_bytes(info, &[0; 54], true, true)
+                GgufFile::decode_tensor_from_bytes(info, [0; 54], true, true)
                     .err()
                     .unwrap(),
             ];

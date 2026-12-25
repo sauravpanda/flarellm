@@ -94,11 +94,15 @@ Still needed before #532 can close:
 
 A survey of small open-weight models released in 2026 is in
 [model-survey.md](model-survey.md). Granite 4.2 3B was added with independent
-references ([GRANITE.md](../GRANITE.md)). It is native-only: preflight
-estimates a browser peak above the WASM limit. Qwen2.5 is now verified on native
+references ([GRANITE.md](../GRANITE.md)). Its real weights have run
+only natively; a stand-in of the same size runs in Chromium on the CPU and GPU. Qwen2.5 is now verified on native
 and WASM CPU (#448). Its GPU path is refused because the GPU kernels do not
-apply Q/K/V biases. Phi-3 remains unverified.
+apply Q/K/V biases. Phi-3 remains unverified. LFM3 is fixture-tested on native
+and WASM CPU; its official weights were not run ([LFM3.md](../LFM3.md)).
+Nanbeige 4.3 is fixture-tested on native and WASM CPU too; its official weights
+were not run.
 Q4_K_M is checked against llama.cpp on a fixture in native, browser and software-GPU
 CI, and on Llama-3.2-1B natively (#577). Qwen3 up to 1.7B runs with Q4_0 and Q4_K_M
-on native CPU (#568); 4-bit Qwen3 is untested in the browser. Qwen3.5 (Gated DeltaNet) is the recommended next
-browser-sized architecture, and it needs new operators.
+on native CPU (#568); 4-bit Qwen3 is untested in the browser. Qwen3.5 text models
+run on native and WASM CPU and match llama.cpp on a fixture. No trained Qwen3.5
+model has been compared, and WebGPU is refused.
