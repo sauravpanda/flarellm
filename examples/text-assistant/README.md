@@ -40,7 +40,7 @@ import map; there is no bundler step.
 
 Open the page, press **Load model** (first visit only, 639.4 MB for Qwen3-0.6B), paste text and pick
 a task. `?model=smollm2-360m` or `?model=smollm2-135m` selects a smaller pinned model
-(145–386 MB); `?backend=webgpu` requests GPU decode for those. Qwen3 runs on CPU only.
+(145–386 MB); `?backend=webgpu` runs those on the GPU. The app runs Qwen3 on the CPU, where it was evaluated.
 
 `npm test` runs model-free unit tests for prompts, the budget check and the
 action-item guard.
@@ -98,7 +98,7 @@ action-item guard.
 | Tokenizer | [`Qwen/Qwen3-0.6B`](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) @ `c1899de2…` `tokenizer.json`, 11,422,654 bytes, `aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4` |
 | License | Apache-2.0 (upstream model card) |
 | Context | 40,960 tokens (`qwen3.context_length`); app budget 1,024 (f32 KV cache, 224 KiB per token, see [QWEN3.md](../../QWEN3.md)) |
-| Backend | CPU only (Flare's WebGPU path does not run Qwen3) |
+| Backend | CPU in this app; its evaluation predates Qwen3 on WebGPU ([QWEN3.md](../../QWEN3.md)) |
 | Settings | greedy (`temperature 0`), seed 42, repeat penalty 1.0 (1.1 for Rewrite), prompt `text-assistant-v5`, action items constrained to a JSON Schema (`jsonSchema`, [JSON.md](../../JSON.md)) |
 
 Smaller pinned options, selected with `?model=` (same settings, 2,048-token budget, CPU or WebGPU):
@@ -113,7 +113,7 @@ Both are Apache-2.0; their tokenizers are pinned in `src/config.js`.
 **Why this model.** On the 24 held-out cases Qwen3-0.6B (prompt v5) had 9 of 19
 generated cases accepted, against 3 of 19 for SmolLM2-135M (prompt v3), and it runs on
 the browser CPU path today. The cost is size (4.4× the download) and
-speed: it is CPU-only, and decode is several times slower than SmolLM2-135M (QWEN3.md).
+speed: this app runs it on the CPU, and decode is several times slower than SmolLM2-135M (QWEN3.md).
 SmolLM2-360M is pinned as a middle option but was not evaluated in this round.
 Q4_0 GGUFs fail to load in the browser (#529).
 

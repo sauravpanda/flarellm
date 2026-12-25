@@ -1,0 +1,245 @@
+{
+ "question": "Generation through the prompt kernels, and Qwen3 on WebGPU against WASM CPU",
+ "date": "2026-12-25",
+ "builds": {
+  "before": "1b4df46",
+  "after": "4b8e935 (#597)"
+ },
+ "hardware": {
+  "cpu": "Apple M1 Max",
+  "logicalCpus": 10,
+  "memoryGiB": 64,
+  "os": "darwin",
+  "osVersion": "27.0.0",
+  "arch": "arm64"
+ },
+ "browser": "Chromium 145.0.7632.6 (chromium)",
+ "adapter": "apple / metal-3",
+ "prompt_tokens": 128,
+ "generated_tokens": 32,
+ "warmup": "one generation per model load",
+ "order": "reversed in odd rounds",
+ "provisional": "busy machine: use the ratios",
+ "rounds": [
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 57.1,
+    "decode_tok_s": 30.79,
+    "load_avg_1m": 44.6
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 107.6,
+    "decode_tok_s": 49.38,
+    "load_avg_1m": 40.0
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3677.5,
+    "decode_tok_s": 22.95,
+    "load_avg_1m": 27.4
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 193.5,
+    "decode_tok_s": 46.9,
+    "load_avg_1m": 21.1
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.3,
+    "decode_tok_s": 30.36,
+    "load_avg_1m": 36.0
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 83.8,
+    "decode_tok_s": 60.82,
+    "load_avg_1m": 55.1
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3816.4,
+    "decode_tok_s": 21.92,
+    "load_avg_1m": 37.1
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 194.1,
+    "decode_tok_s": 46.4,
+    "load_avg_1m": 27.2
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 59.2,
+    "decode_tok_s": 30.23,
+    "load_avg_1m": 24.4
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 83.5,
+    "decode_tok_s": 55.05,
+    "load_avg_1m": 19.7
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3730.9,
+    "decode_tok_s": 23.02,
+    "load_avg_1m": 17.7
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 190.4,
+    "decode_tok_s": 47.5,
+    "load_avg_1m": 12.9
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.7,
+    "decode_tok_s": 30.07,
+    "load_avg_1m": 7.7
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 85.0,
+    "decode_tok_s": 59.65,
+    "load_avg_1m": 8.8
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3609.6,
+    "decode_tok_s": 23.39,
+    "load_avg_1m": 11.3
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 189.6,
+    "decode_tok_s": 47.34,
+    "load_avg_1m": 13.0
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.8,
+    "decode_tok_s": 30.12,
+    "load_avg_1m": 13.1
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 88.8,
+    "decode_tok_s": 54.98,
+    "load_avg_1m": 15.8
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3714.4,
+    "decode_tok_s": 22.93,
+    "load_avg_1m": 18.2
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 191.4,
+    "decode_tok_s": 47.45,
+    "load_avg_1m": 14.8
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.8,
+    "decode_tok_s": 29.93,
+    "load_avg_1m": 14.2
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 89.4,
+    "decode_tok_s": 55.48,
+    "load_avg_1m": 12.4
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3752.4,
+    "decode_tok_s": 22.78,
+    "load_avg_1m": 10.0
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 193.0,
+    "decode_tok_s": 47.02,
+    "load_avg_1m": 10.1
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 57.6,
+    "decode_tok_s": 30.43,
+    "load_avg_1m": 15.1
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 84.0,
+    "decode_tok_s": 57.74,
+    "load_avg_1m": 13.4
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3625.9,
+    "decode_tok_s": 23.31,
+    "load_avg_1m": 11.2
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 192.4,
+    "decode_tok_s": 47.07,
+    "load_avg_1m": 9.2
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.7,
+    "decode_tok_s": 30.32,
+    "load_avg_1m": 14.2
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 65.1,
+    "decode_tok_s": 53.85,
+    "load_avg_1m": 11.1
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3673.1,
+    "decode_tok_s": 22.62,
+    "load_avg_1m": 9.0
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 192.8,
+    "decode_tok_s": 47.34,
+    "load_avg_1m": 9.3
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.8,
+    "decode_tok_s": 30.22,
+    "load_avg_1m": 12.9
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 74.6,
+    "decode_tok_s": 63.32,
+    "load_avg_1m": 12.2
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3670.8,
+    "decode_tok_s": 22.8,
+    "load_avg_1m": 11.3
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 190.0,
+    "decode_tok_s": 46.55,
+    "load_avg_1m": 13.6
+   }
+  },
+  {
+   "smollm2_gpu_before": {
+    "ttft_ms": 58.9,
+    "decode_tok_s": 30.19,
+    "load_avg_1m": 27.9
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": 88.0,
+    "decode_tok_s": 52.4,
+    "load_avg_1m": 28.7
+   },
+   "qwen3_cpu": {
+    "ttft_ms": 3843.4,
+    "decode_tok_s": 21.72,
+    "load_avg_1m": 34.4
+   },
+   "qwen3_gpu": {
+    "ttft_ms": 193.1,
+    "decode_tok_s": 46.56,
+    "load_avg_1m": 34.9
+   }
+  }
+ ]
+}

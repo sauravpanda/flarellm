@@ -172,9 +172,8 @@ No issue by the owner covers these.
    with no JSON or tool constraints or context reuse, although core supports
    them. Embedding apps need these. `flare-native/src/`.
 3. **Fix the live demo's routing link (S).** Done in #589.
-4. **Models on GPU beyond Llama (L).** Qwen3 was approved on 2026-12-25; Qwen2.5
-   still needs approval. Q/K normalization for Qwen3 and Q/K/V biases
-   for Qwen2.5, after milestone 4. `flare-gpu/`, `flare-core/src/model.rs`.
+4. **Models on GPU beyond Llama (L).** Qwen3 is done (#597). Qwen2.5 needs
+   approval and Q/K/V biases on the GPU. `flare-gpu/`, `flare-core/src/model.rs`.
 5. **Qwen3.5 (L).** The next browser-sized architecture according to the
    [survey](model-survey.md); it needs new operators on CPU and GPU.
 
@@ -184,14 +183,15 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks the faster 4-bit kernels, the "model too large" error and GPU prompt processing | Owner approves; a clean install answers in a real browser |
+| 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
 | 3 | Measure in a real browser page | [#510] | M | The 4-bit and context reuse results come from Node, and GPU prompts have few samples | GPU against CPU prompts, 4-bit against 8-bit, and reuse, ten rounds each |
-| 4 | Qwen3 on the GPU | None | L | Our best small model, and the one that calls tools, runs only on the CPU in browsers | Approved 2026-12-25, see proposal 4. Tokens match the CPU; faster in paired rounds |
+| 4 | SmolLM2 on the GPU: first token and CPU comparison | None | S | #597 made its first token about 25 ms slower, and the CPU may still write faster | The cause is confirmed and fixed or accepted; ten rounds of GPU against CPU |
 | 5 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
 | 6 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
-Items 1, 2, 3 and 5 finish milestones 1 and 4. Item 4 is the next milestone.
+Items 1, 2, 3 and 5 finish milestones 1 and 4. Qwen3 on the GPU, the
+former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
 
@@ -206,6 +206,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Q4_K in WASM | Can a faster kernel close the rest of the gap? | Done: decode 1.36× faster, now 0.80× of Q8_0 |
 | Harder tool calls | Does forcing a valid format help with sampling and nested details? | Done: 220 of 220 calls usable, against 203 of 220; the details are no more often right |
 | Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
+| Qwen3 on the GPU | Is it faster than the CPU in Chromium? | Done: first token 19× sooner and decode 2.07× faster, ten rounds. SmolLM2 on the GPU decodes 1.85× faster than before, but its first token is slower (59 to 84 ms) |
 | GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
 | 4-bit and reuse in a page | Do the Node results hold in Chromium? | With item 3 |
 

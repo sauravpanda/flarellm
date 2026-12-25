@@ -155,6 +155,19 @@ print(f"  usable only with rules: {len(helped)} pairs, {requests} requests; only
 if not hurt:
     print(f"  two-sided sign test by request: p = {2 * 0.5 ** requests:.3f}")
 
+print("\n11. WebGPU in Chromium, 128-token prompt and 32 generated tokens")
+rounds = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-webgpu.json")["rounds"]
+for title, new, old in (
+    ("Qwen3-0.6B, GPU / CPU", "qwen3_gpu", "qwen3_cpu"),
+    ("SmolLM2-135M on GPU, new / old", "smollm2_gpu_after", "smollm2_gpu_before"),
+):
+    print(f"  {title}")
+    show_ratio("    first token speed", [r[old]["ttft_ms"] / r[new]["ttft_ms"] for r in rounds])
+    show_ratio("    generation speed", [r[new]["decode_tok_s"] / r[old]["decode_tok_s"] for r in rounds])
+    for name in (new, old):
+        print(f"    {name}: median {median(r[name]['ttft_ms'] for r in rounds):.0f} ms,"
+              f" {median(r[name]['decode_tok_s'] for r in rounds):.1f} tok/s")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),
