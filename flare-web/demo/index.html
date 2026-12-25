@@ -2,55 +2,179 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Flare browser SDK</title>
+<meta name="description" content="Run a small language model entirely in your browser. No server and no account; your messages stay on this device.">
+<title>Flare: a language model in your browser</title>
 <style>
-body{max-width:760px;margin:3rem auto;padding:0 1rem;font:16px system-ui;color:#18212c;background:#f6f8fa}label{display:block;margin:1rem 0}input,textarea,select,button{font:inherit;padding:.6rem;border:1px solid #bac4cf;border-radius:6px}input,textarea{display:block;box-sizing:border-box;width:100%}button{cursor:pointer;margin:.3rem .3rem .3rem 0}pre{white-space:pre-wrap;padding:1rem;background:white;min-height:6rem}small{display:block;color:#566371}
+:root{color-scheme:light dark;--text:#18212c;--muted:#566371;--page:#f6f8fa;--card:#fff;--line:#bac4cf;--accent:#0b5cad;--on-accent:#fff}
+@media(prefers-color-scheme:dark){:root{--text:#e6ebf0;--muted:#9fadba;--page:#12171d;--card:#1b222b;--line:#3b4653;--accent:#79b8ff;--on-accent:#0b1a2b}}
+body{max-width:800px;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui;color:var(--text);background:var(--page)}
+h1{margin-bottom:.25rem}h2{margin-top:2rem}a{color:var(--accent)}
+.muted,small{color:var(--muted)}small{display:block}
+input,textarea,select,button{font:inherit;color:inherit;background:var(--card);padding:.6rem;border:1px solid var(--line);border-radius:6px}
+input,textarea{display:block;box-sizing:border-box;width:100%}label{display:block;margin:1rem 0}
+button{cursor:pointer;margin:.3rem .3rem .3rem 0}button:disabled{cursor:default;opacity:.5}
+.primary{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+#gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:1rem;list-style:none;padding:0}
+#gallery li{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem}
+#gallery h3{margin:0 0 .25rem;font-size:1rem}#gallery p{margin:.25rem 0}#gallery button{margin-top:auto}
+.cached{font-weight:600}progress{width:100%}
+#chat{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem;min-height:6rem}
+#chat p{white-space:pre-wrap;overflow-wrap:anywhere;margin:.25rem 0 1rem}#chat strong{display:block}
 </style>
-<h1>Flare browser SDK</h1>
-<p><a href="routing.html">Try the experimental ticket-routing decision demo</a></p>
-<p>Local inference in a worker. Your prompt stays in this browser.</p>
-<button id="qwen">Use Qwen3-0.6B Q8_0</button>
-<small>Qwen3: 639 MB download, CPU, 512-token total context, non-thinking text chat. Requires several GB of free memory.</small>
+<h1>Flare</h1>
+<p>Run a small language model in this page. There is no server and no account, and your messages stay on this device.
+<a href="https://github.com/sauravpanda/flarellm">Source and SDK</a> · <a href="routing.html">Ticket-routing demo</a></p>
+
+<h2>1. Choose a model</h2>
+<label>Size <select id="size">
+<option value="">All</option><option value="small">Small (under 200 MB)</option><option value="medium">Medium (200–500 MB)</option><option value="large">Large (over 500 MB)</option>
+</select></label>
+<ul id="gallery"></ul>
+<p class="muted">A model downloads once from Hugging Face and is then kept in this browser. <button id="clear" hidden>Delete downloaded models</button></p>
+<details><summary>Use your own GGUF model</summary>
 <label>GGUF model URL<input id="model" placeholder="/models/model.gguf"></label>
-<label>Tokenizer JSON URL (optional)<input id="tokenizer" placeholder="/models/tokenizer.json"></label>
+<label>Tokenizer JSON URL (needed for some models)<input id="tokenizer" placeholder="/models/tokenizer.json"></label>
 <label>Backend <select id="backend"><option value="cpu">CPU</option><option value="webgpu">WebGPU</option></select></label>
-<button id="load">Load model</button><button id="cancel" disabled>Cancel</button><button id="dispose" disabled>Dispose</button>
+<button id="load">Load model</button>
+</details>
 <p id="status" role="status">Choose a model to begin.</p>
-<label>Message<textarea id="prompt" rows="3">Hello</textarea></label>
-<button id="send" disabled>Send</button>
-<pre id="output" aria-live="polite"></pre>
-<small>Model/tokenizer compatibility and output quality are still under validation. Cancellation releases the worker; the next request reloads the model. Chat uses a single user turn with the model's detected template.</small>
+<progress id="progress" hidden></progress>
+
+<h2>2. Chat</h2>
+<div id="chat" aria-live="polite"></div>
+<label>Message<textarea id="prompt" rows="3">Explain what a rainbow is in two sentences.</textarea></label>
+<button id="send" class="primary" disabled>Send</button><button id="cancel" disabled>Cancel</button><button id="reset" disabled>New chat</button>
+<small id="timings"></small>
+<p class="muted">These are small models. They make mistakes, so check anything that matters. Cancelling a reply keeps the model loaded; cancelling a download stops it.</p>
+
 <script type="module">
-import { Flare } from '../dist/index.js';
+import { Flare, ModelManager } from '../dist/index.js';
+const hf = (repository, revision, file) => `https://huggingface.co/${repository}/resolve/${revision}/${file}`;
+// Revisions, sizes and checksums are pinned: the SDK verifies each file before caching it.
+const MODELS = [
+  { name: 'SmolLM2 135M', about: 'Fastest to download and answer. Good for a first look; simple answers only.',
+    format: 'Llama · Q8_0', bytes: 144811360, sha256: '5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83', contextLength: 2048,
+    url: hf('bartowski/SmolLM2-135M-Instruct-GGUF', '09816acd5d99df7be770d85ea30822623dab342c', 'SmolLM2-135M-Instruct-Q8_0.gguf'),
+    tokenizerUrl: hf('HuggingFaceTB/SmolLM2-135M-Instruct', '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'tokenizer.json'),
+    tokenizerSha256: '9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c' },
+  { name: 'SmolLM2 360M', about: 'Better answers than 135M, at a slower pace.',
+    format: 'Llama · Q8_0', bytes: 386405280, sha256: 'c004ac34cce45e03e4452bca472535bc371fcb0d07ae560bba2c57ce4a284b7b', contextLength: 2048,
+    url: hf('bartowski/SmolLM2-360M-Instruct-GGUF', '7be6f65f1db715fe5dc5a4634c0d459b4eed42ec', 'SmolLM2-360M-Instruct-Q8_0.gguf'),
+    tokenizerUrl: hf('HuggingFaceTB/SmolLM2-360M-Instruct', 'a10cc1512eabd3dde888204e902eca88bddb4951', 'tokenizer.json'),
+    tokenizerSha256: '9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c' },
+  { name: 'Qwen3 0.6B', about: 'The most capable here. Needs about 3 GB of free memory.',
+    format: 'Qwen3 · Q8_0', bytes: 639446688, sha256: '9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031', contextLength: 1024,
+    url: hf('Qwen/Qwen3-0.6B-GGUF', '23749fefcc72300e3a2ad315e1317431b06b590a', 'Qwen3-0.6B-Q8_0.gguf'),
+    tokenizerUrl: hf('Qwen/Qwen3-0.6B', 'c1899de289a04d12100db370d81485cdf75e47ca', 'tokenizer.json'),
+    tokenizerSha256: 'aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4' },
+];
 const $ = id => document.getElementById(id);
-let flare;
-$('qwen').onclick=()=>{
-  $('model').value='https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf';
-  $('tokenizer').value='https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json';
-  $('backend').value='cpu';
-  $('prompt').value='What is the capital of France?';
-};
-function active(busy) { $('load').disabled=busy; $('send').disabled=busy || !flare; $('cancel').disabled=!busy; $('dispose').disabled=!flare; }
-function error(e) { $('status').textContent=`${e.code ?? e.name}: ${e.message}`; }
-$('load').onclick=async()=>{
-  active(true);
+const mb = bytes => `${Math.round(bytes / 1e6)} MB`;
+const sizeOf = bytes => bytes < 200e6 ? 'small' : bytes < 500e6 ? 'medium' : 'large';
+const store = new ModelManager();
+const cached = new Set();
+let flare, ready = false, busy = false, history = [], maxTokens = 256;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+function drawGallery() {
+  const size = $('size').value;
+  $('gallery').replaceChildren(...MODELS.filter(m => !size || sizeOf(m.bytes) === size).map(m => {
+    const card = element('li');
+    const button = element('button', cached.has(m.url) ? 'Load' : 'Download and load', m === MODELS[0] ? 'primary' : '');
+    button.disabled = busy;
+    button.setAttribute('aria-label', `${button.textContent} ${m.name}`);
+    button.onclick = () => load({ ...m, backend: 'cpu', manifest: { size: m.bytes, sha256: m.sha256 } });
+    card.append(element('h3', m.name), element('small', `${m.format} · ${mb(m.bytes)}`), element('p', m.about),
+      element('small', cached.has(m.url) ? 'Downloaded' : 'Not downloaded', cached.has(m.url) ? 'cached' : ''), button);
+    return card;
+  }));
+  $('clear').hidden = cached.size === 0;
+}
+async function refreshCache() {
+  cached.clear();
+  for (const m of MODELS) {
+    // Storage can be blocked (private windows): show the model as not downloaded.
+    if (await store.has(m.url, { size: m.bytes, sha256: m.sha256 }).catch(() => false)) cached.add(m.url);
+  }
+  drawGallery();
+}
+function update() {
+  $('load').disabled = $('clear').disabled = busy;
+  $('send').disabled = busy || !ready;
+  $('cancel').disabled = !busy;
+  $('reset').disabled = busy || history.length === 0;
+  drawGallery();
+}
+function fail(error) {
+  $('status').textContent = error.code === 'ABORTED' ? 'Cancelled.' : `${error.code ?? error.name}: ${error.message}`;
+}
+function clearChat() { history = []; $('chat').replaceChildren(); $('timings').textContent = ''; }
+function say(who, text) {
+  const body = element('p', text);
+  $('chat').append(element('strong', who), body);
+  return body;
+}
+async function load({ name = 'Model', url, tokenizerUrl, tokenizerSha256, backend, contextLength, manifest }) {
+  flare?.dispose(); flare = undefined; ready = false; busy = true;
+  clearChat(); update();
+  $('status').textContent = `Preparing ${name}…`;
   try {
-    flare?.dispose(); flare=undefined;
-    flare=await Flare.init({backend:$('backend').value,tokenizerUrl:$('tokenizer').value || undefined,cache:true,onProgress:(n,total,{asset,source})=>{if(asset!=='model')return;$('status').textContent=`${source==='cache'?'Read from cache':'Downloaded'} ${(n/1048576).toFixed(1)} MB${total ? ' / '+(total/1048576).toFixed(1)+' MB' : ''}`;}});
-    $('dispose').disabled=false;
-    await flare.loadModel($('model').value);
-    $('status').textContent='Model ready.';
-  } catch(e) { error(e); } finally { active(false); }
-};
-$('send').onclick=async()=>{
-  active(true); $('output').textContent=''; $('status').textContent='Generating…';
+    flare = await Flare.init({ backend, tokenizerUrl, tokenizerSha256, contextLength, manifest, cache: true,
+      onProgress: (loaded, total, { asset, source }) => {
+        if (asset !== 'model') return;
+        $('progress').hidden = false;
+        if (total) { $('progress').max = total; $('progress').value = loaded; }
+        $('status').textContent = loaded === total ? `Starting ${name}…`
+          : `${source === 'cache' ? 'Reading' : 'Downloading'} ${name}: ${mb(loaded)}${total ? ` of ${mb(total)}` : ''}`;
+      } });
+    const loaded = await flare.loadModel(url);
+    maxTokens = Math.min(256, Math.floor(loaded.contextLength / 2)); // leave room for the prompt
+    ready = true;
+    $('status').textContent = `${name} is ready.`;
+  } catch (error) { fail(error); } finally {
+    busy = false; $('progress').hidden = true;
+    await refreshCache(); update();
+  }
+}
+async function send() {
+  const message = $('prompt').value.trim();
+  if (!message) return;
+  busy = true; update();
+  say('You', message);
+  const reply = say('Flare', '');
+  $('status').textContent = 'Thinking…'; $('timings').textContent = '';
   try {
-    const result=await flare.chat({message:$('prompt').value,maxTokens:64,onToken:text=>{$('output').textContent+=text;}});
-    $('status').textContent=`Finished: ${result.stopReason} (${result.tokenIds.length} tokens)`;
-  } catch(e) { error(e); } finally { active(false); }
+    const messages = [...history, { role: 'user', content: message }];
+    const result = await flare.chat({ messages, maxTokens, onToken: text => { reply.textContent += text; } });
+    history = [...messages, { role: 'assistant', content: result.text }];
+    $('prompt').value = '';
+    $('status').textContent = result.stopReason === 'length' ? 'Stopped at the length limit.' : 'Done.';
+    const t = result.timings;
+    $('timings').textContent = [t.ttftMs != null && `First word after ${(t.ttftMs / 1000).toFixed(1)} s`,
+      t.decodeTokensPerSecond && `${t.decodeTokensPerSecond.toFixed(0)} tokens per second`,
+      t.reusedTokens > 0 && `${t.reusedTokens} of ${t.promptTokens} prompt tokens reused`].filter(Boolean).join(' · ');
+  } catch (error) {
+    fail(error);
+    if (error.code === 'CONTEXT_OVERFLOW') $('status').textContent = 'This chat is too long for the model. Start a new chat.';
+  } finally { busy = false; update(); }
+}
+$('size').onchange = drawGallery;
+$('load').onclick = () => load({ url: $('model').value, tokenizerUrl: $('tokenizer').value || undefined, backend: $('backend').value });
+$('send').onclick = send;
+$('cancel').onclick = () => flare?.cancel();
+$('reset').onclick = () => { clearChat(); $('status').textContent = 'New chat.'; update(); };
+$('clear').onclick = async () => {
+  for (const m of MODELS) await store.delete(m.url).catch(() => {});
+  await refreshCache();
+  $('status').textContent = 'Downloaded models deleted.';
 };
-$('cancel').onclick=()=>flare?.cancel();
-$('dispose').onclick=()=>{flare?.dispose();flare=undefined;active(false);$('status').textContent='Disposed.';};
-window.addEventListener('pagehide',()=>flare?.dispose());
+window.addEventListener('pagehide', () => flare?.dispose());
+update();
+refreshCache();
 </script>
 </html>
