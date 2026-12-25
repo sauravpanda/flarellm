@@ -40,6 +40,19 @@ const opfsProbe = () => new Promise(resolve => {
   worker.onmessage = ({ data }) => finish(data);
   worker.onerror = e => finish({ usable: false, reason: e.message || 'OPFS probe worker failed' });
 });
+/** Load with `cache: true` while run.mjs keeps the origin's quota too small. */
+window.runFullStorage = async () => {
+  const fixture = await (await fetch('/fixture.json')).json();
+  const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: true });
+  try {
+    const url = '/model.gguf#full';
+    const loaded = await flare.loadModel(url);
+    assert(loaded.source === 'network' && loaded.cacheError, `Load must report why nothing was stored: ${JSON.stringify(loaded)}`);
+    const generated = await flare.generate({ prompt: fixture.prompt, maxTokens: fixture.tokenIds.length, temperature: 0 });
+    equal(generated.tokenIds, fixture.tokenIds, 'Generation from memory');
+    return { cacheError: loaded.cacheError };
+  } finally { flare.dispose(); }
+};
 window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chromium' } = {}) => {
   const report = { passed: false, platform: navigator.platform, userAgent: navigator.userAgent,
     stages: [], metrics: { backend: 'cpu', informational: true }, coverage: { chromium: 'not run', firefox: 'not run', webkit: 'not run', [browser]: 'running',

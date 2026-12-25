@@ -137,7 +137,8 @@ async function loadModel() {
     window.textAssistant.loads.push({ cached: fromCache, loadMs, workerLoadMs: loaded.loadMs, contextLength: loaded.contextLength,
       maxStallMs: stopStalls(), backend, at: new Date().toISOString() });
     setStatus(`Ready (${backend.toUpperCase()}, loaded ${fromCache ? 'from cache' : 'from network'} in ${ms(loadMs)})`, 'ok');
-    els.cacheState.textContent = 'Model cached for offline use.';
+    els.cacheState.textContent = loaded.cacheError
+      ? 'The browser had no room to store the model: it needs the network next time.' : 'Model cached for offline use.';
   } catch (error) {
     stopStalls();
     state.flare?.dispose(); state.flare = undefined;

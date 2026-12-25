@@ -171,6 +171,10 @@ export interface LoadResult {
   loadMs: number;
   /** Where the model bytes came from. */
   source: ProgressSource;
+  /** With `cache: true`: why the model or its tokenizer could not be stored
+   * (the browser had no room). The model works, but the next load downloads
+   * again. Absent when everything was stored. */
+  cacheError?: string;
 }
 /** A raw string (counted without BOS or chat template), or a request counted
  * exactly as `generate`/`chat` would feed it to the model (template and BOS included). */

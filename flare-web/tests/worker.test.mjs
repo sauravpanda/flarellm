@@ -39,6 +39,7 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
       load_with_context: (bytes, context) => { loads.push(['load_with_context', bytes, context]); return engine; } },
     FlareError, ModelManager: models.ModelManager, assertLoadable: models.assertLoadable,
     inspectGguf: models.inspectGguf, opfsAvailable: () => false,
+    isQuotaError: models.isQuotaError, networkError: models.networkError, readModel: models.readModel,
     inspect_gguf_header: () => JSON.stringify(header),
     FlareTokenizer: { from_json: () => ({ free() {}, encode: () => new Uint32Array([2]), decode_bytes: ids => new Uint8Array([[0xe2], [0x82], [0xac]][ids[0]]) }) },
     fetch: async () => new Response(new Uint8Array([1, 2])),
@@ -165,6 +166,68 @@ test('tokenizer and WASM come from the asset cache with progress sources; offlin
   // A missing asset fails offline with a specific reason.
   await w.send('load', { modelUrl: 'https://x.test/other.gguf', offline: true });
   assert.deepEqual([w.messages.at(-1).code, w.messages.at(-1).reason], ['LOAD', 'OFFLINE']);
+});
+const quotaError = () => Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+/** A worker with OPFS whose writes fail for files matching `full`. */
+function fullStorage(full, { estimate, files }) {
+  const stores = [], w = worker();
+  w.context.opfsAvailable = () => true;
+  w.context.OpfsModelStore = class { constructor(directory) { this.directory = directory; } };
+  w.context.ModelManager = class extends models.ModelManager {
+    constructor(options) {
+      const store = new models.MemoryModelStore();
+      const openWriter = store.openWriter.bind(store);
+      if (options.store ? full.assets : full.model) store.openWriter = async (name, append) => {
+        const writer = await openWriter(name, append);
+        return { ...writer, write: async () => { throw quotaError(); } };
+      };
+      stores.push(store);
+      super({ ...options, store, storage: { estimate } });
+    }
+  };
+  w.context.fetch = async url => { w.calls.push(['fetch', url]); const body = files[url]; return new Response(body, { status: body ? 200 : 404, headers: body ? { 'content-length': String(body.length) } : {} }); };
+  return { w, stores };
+}
+const files = { 'https://x.test/m.gguf': new Uint8Array([5, 6, 7]), 'https://x.test/tok.json': '{"model":{}}' };
+const roomy = async () => ({ quota: 1e9, usage: 0 }), none = async () => ({ quota: 1, usage: 1 });
+test('a model the browser will not store still loads, verified, and reports why', async () => {
+  const manifest = { size: 3, sha256: sha256Hex(new Uint8Array([5, 6, 7])) };
+  for (const estimate of [roomy, none]) {
+    const { w, stores } = fullStorage({ model: true }, { estimate, files });
+    const loads = [];
+    w.context.FlareEngine.load = bytes => { loads.push([...bytes]); return w.engine; };
+    await w.send('init');
+    await w.send('load', { modelUrl: 'https://x.test/m.gguf', manifest, cache: true, preflight: false });
+    const last = w.messages.at(-1);
+    assert.equal(last.type, 'result', JSON.stringify(last));
+    assert.equal(last.value.source, 'network');
+    assert.match(last.value.cacheError, /storage/);
+    assert.deepEqual(loads, [[5, 6, 7]]);
+    assert.ok(stores.every(store => store.files.size === 0), 'no partial data is left');
+    assert.deepEqual({ ...w.messages.filter(m => m.type === 'progress').at(-1) }, { id: 2, type: 'progress', loaded: 3, total: 3, asset: 'model', source: 'network' });
+    // The manifest is still enforced.
+    for (const [bad, reason] of [[{ ...manifest, sha256: '0'.repeat(64) }, 'CHECKSUM'], [{ size: 4 }, 'SIZE_MISMATCH']]) {
+      await w.send('load', { modelUrl: 'https://x.test/m.gguf', manifest: bad, cache: true, preflight: false });
+      assert.deepEqual([w.messages.at(-1).code, w.messages.at(-1).reason], ['LOAD', reason]);
+    }
+    assert.equal(loads.length, 1);
+  }
+});
+test('a tokenizer the browser will not store is used from memory', async () => {
+  const { w } = fullStorage({ assets: true }, { estimate: roomy, files });
+  await w.send('init');
+  await w.send('load', { modelUrl: 'https://x.test/m.gguf', tokenizerUrl: 'https://x.test/tok.json', cache: true, preflight: false });
+  assert.equal(w.messages.at(-1).type, 'result', JSON.stringify(w.messages.at(-1)));
+  assert.match(w.messages.at(-1).value.cacheError, /tok\.json/);
+});
+test('Cache Storage without room does not fail a loaded model; other failures do', async () => {
+  for (const [error, type] of [[quotaError(), 'result'], [new Error('broken'), 'error']]) {
+    const w = worker();
+    w.context.caches = { open: async () => ({ match: async () => undefined, put: async () => { throw error; } }) };
+    await w.send('init'); await w.send('load', { modelUrl: '/model', cache: true });
+    assert.equal(w.messages.at(-1).type, type);
+    if (type === 'result') assert.match(w.messages.at(-1).value.cacheError, /quota/);
+  }
 });
 test('a cached WASM that does not match the build hash is refetched', async () => {
   const store = new models.MemoryModelStore();

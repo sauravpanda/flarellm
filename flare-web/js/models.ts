@@ -119,7 +119,8 @@ const concat = (a: Uint8Array, b: Uint8Array) => {
 const abortError = () => new FlareError('ABORTED', 'Operation cancelled');
 const isAbort = (error: unknown) =>
   (error instanceof FlareError && error.code === 'ABORTED') || (error instanceof Error && error.name === 'AbortError');
-const networkError = (error: unknown, url: string) =>
+/** @internal */
+export const networkError = (error: unknown, url: string) =>
   isAbort(error) ? abortError() : error instanceof FlareError ? error
     : new FlareError('NETWORK', `Could not fetch ${url}: ${error instanceof Error ? error.message : String(error)}`);
 
@@ -412,6 +413,57 @@ interface PartialMeta { url: string; size: number | null; etag: string | null; l
 
 const RECORD = '.json', DATA = '.gguf', PART = '.part', PART_META = '.part.json';
 const formatBytes = (n: number) => n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : `${Math.ceil(n / (1 << 20))} MB`;
+
+/** Whether the browser refused to store data for lack of space. @internal */
+export const isQuotaError = (error: unknown) => error instanceof FlareError
+  ? error.code === 'QUOTA' : (error as { name?: unknown } | undefined)?.name === 'QuotaExceededError';
+
+/** Read a model into memory without storing it. The manifest's size and SHA-256
+ * are checked as for stored downloads. @internal */
+export async function readModel(url: string, response: Response, manifest: ModelManifest = {},
+  onProgress?: (loaded: number, total: number) => void): Promise<Uint8Array<ArrayBuffer>> {
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new FlareError('HTTP', `Model HTTP ${response.status} for ${url}`);
+  }
+  if (!response.body) throw new FlareError('HTTP', `Empty response body for ${url}`);
+  const reported = identityLength(response);
+  if (manifest.size !== undefined && reported !== undefined && reported !== manifest.size) {
+    await response.body.cancel().catch(() => {});
+    throw new FlareError('SIZE_MISMATCH', `Server reports ${reported} bytes for ${url}; manifest expects ${manifest.size}`);
+  }
+  const total = manifest.size ?? reported;
+  const hasher = manifest.sha256 ? new Sha256() : undefined;
+  // With a known size, fill one buffer instead of holding the model twice.
+  const buffer = total === undefined ? undefined : new Uint8Array(total);
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (total !== undefined && loaded + value.length > total) throw new FlareError('SIZE_MISMATCH', `${url} is larger than ${total} bytes`);
+      if (buffer) buffer.set(value, loaded); else chunks.push(value);
+      hasher?.update(value);
+      loaded += value.length;
+      onProgress?.(loaded, total ?? 0);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw networkError(error, url);
+  }
+  if (total !== undefined && loaded !== total) throw new FlareError('SIZE_MISMATCH', `Downloaded ${loaded} of ${total} bytes for ${url}`);
+  const digest = hasher?.hex();
+  if (digest !== undefined && digest !== manifest.sha256!.toLowerCase()) {
+    throw new FlareError('CHECKSUM', `SHA-256 mismatch for ${url}: expected ${manifest.sha256}, got ${digest}`);
+  }
+  if (buffer) return buffer;
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
 
 export class ModelManager {
   readonly store: ModelStore;

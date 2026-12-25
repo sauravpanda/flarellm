@@ -188,8 +188,7 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 | 3 | Measure in a real browser page | [#510] | S | 4-bit is done; context reuse was measured only in Node, and GPU against CPU at only one prompt length | Reuse, and GPU against CPU prompts by length, ten rounds each |
 | 4 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
 | 5 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
-| 6 | Load a model when it can't be saved | None | S | In 3 of 128 benchmark runs the browser refused to store the model although its estimate said there was room, and the SDK then failed to load it | The model still loads, uncached, and the app is told; cause of the refusal understood if possible |
-| 7 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 6 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
 Items 1, 2, 3 and 5 finish milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
