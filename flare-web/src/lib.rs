@@ -388,16 +388,9 @@ fn prefill_chunk_len(remaining: usize, max: usize, on_cpu: bool) -> usize {
 /// Models whose browser WebGPU path is not implemented: `init_gpu` returns
 /// false and inference stays on WASM CPU.
 fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
-    use flare_core::config::Architecture;
-    if model.has_attention_biases() {
-        return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
-    }
-    match model.config().architecture {
-        Architecture::Granite => {
-            Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
-        }
-        _ => None,
-    }
+    model
+        .has_attention_biases()
+        .then_some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases")
 }
 
 #[wasm_bindgen]

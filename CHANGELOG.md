@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Granite 4.2 runs on WebGPU (experimental), prompts and generation. A stand-in file the
+  size of the 3B Q4_K_M model writes about 33 tokens per second in Chromium on an M1 Max,
+  against 3.3 on the CPU ([GRANITE.md](GRANITE.md)).
+
 ### Changed
 - Loading a model in the browser takes less than half the WASM memory: Qwen3-0.6B Q8_0
   goes from 2,353 to 1,085 MB, its Q4_K_M from 1,596 to 696 MB and SmolLM2-135M from

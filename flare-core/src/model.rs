@@ -573,6 +573,15 @@ pub trait ComputeBackend: Send + Sync {
         false
     }
 
+    /// Set the attention scale of the GPU-resident forward pass
+    /// ([`ModelConfig::attention_scale`]); `None` is `1 / sqrt(head_dim)`.
+    ///
+    /// Returns `false` when the backend cannot apply it; the caller must then
+    /// not use the resident path for this model.
+    fn set_attention_scale(&self, scale: Option<f32>) -> bool {
+        scale.is_none()
+    }
+
     /// Upload all model weights to persistent GPU buffers.
     ///
     /// After this call, GPU-resident forward passes avoid per-token weight
@@ -2088,11 +2097,12 @@ impl Model {
         if !self.backend.supports_gpu_forward() {
             return;
         }
-        if self.config.attention_scale.is_some() {
-            // The resident single-submit decode computes Q on the GPU and
-            // applies the default 1/sqrt(head_dim) scale. Keep the per-op
-            // path, where queries pass through `scale_queries`.
-            log::warn!("GPU upload skipped: custom attention scale uses per-op dispatch");
+        if !self
+            .backend
+            .set_attention_scale(self.config.attention_scale)
+        {
+            // The per-op path scales the queries instead.
+            log::warn!("GPU upload skipped: backend does not support this attention scale");
             return;
         }
         if let Some(factors) = &self.weights.rope_factors {

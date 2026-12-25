@@ -253,11 +253,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         }
         if (args.backend === 'webgpu' && !await engine.init_gpu()) {
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
-          throw new Error(architecture === 'granite'
-            ? 'Granite WebGPU execution is unsupported; select backend: cpu for its attention scale'
-            : architecture === 'qwen2'
-              ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
-              : 'WebGPU initialization failed');
+          throw new Error(architecture === 'qwen2'
+            ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
+            : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Failures other than lack of room surface to callers.
         if (cache && bytes && source === 'network') {

@@ -32,7 +32,7 @@ struct Params {
     num_heads:    u32,
     num_kv_heads: u32,
     head_dim:     u32,
-    scale:        f32, // 1 / sqrt(head_dim)
+    scale:        f32, // 1 / sqrt(head_dim) unless the model sets another
 }
 @group(0) @binding(4) var<uniform> params: Params;
 
