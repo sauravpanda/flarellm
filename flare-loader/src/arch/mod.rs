@@ -106,7 +106,10 @@ pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, G
 
 /// Whether the graph can run on WebGPU ([`flare_core::arch::ArchGraph::gpu_graph`]).
 pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
-    matches!(gguf.architecture(), Some(lfm3::ARCHITECTURE))
+    matches!(
+        gguf.architecture(),
+        Some(lfm3::ARCHITECTURE | qwen35::ARCHITECTURE)
+    )
 }
 
 /// Names of the tensors to keep packed, or `None` for the shared graph. Every

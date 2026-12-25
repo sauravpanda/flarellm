@@ -27,7 +27,7 @@ use flare_core::json_constraint::{
 };
 use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
-use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
+use flare_core::tokenizer::{BpeTokenizer, Tokenizer, Utf8Stream};
 use flare_core::tools::{self, OrderedJson, RenderOptions, ToolChoice};
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
@@ -716,7 +716,7 @@ impl Job {
         };
 
         let mut stopped = false;
-        let mut text_stream = TextStream::default();
+        let mut text_stream = Utf8Stream::default();
         let generated = gen.generate(
             &[],
             self.req.max_tokens,
@@ -726,13 +726,19 @@ impl Job {
                 stopped = cancelled();
                 // Tool replies are parsed from the complete output.
                 if !stopped && !tool_request {
-                    if let Some(text) = text_stream.push(token_id, tokenizer) {
+                    if let Some(text) = text_stream.push(&token_bytes(token_id, tokenizer)) {
                         stopped = !on_text(text);
                     }
                 }
                 !stopped
             },
         );
+        // The token budget can run out inside a character.
+        if !stopped {
+            if let Some(text) = text_stream.finish() {
+                stopped = !on_text(text);
+            }
+        }
         if stopped {
             return Err(InferenceError::Cancelled);
         }
@@ -778,37 +784,12 @@ fn encode_prompt(text: &str, tokenizer: &TokenizerState) -> Vec<u32> {
     }
 }
 
-/// Incremental detokenizer: byte-level BPE tokens can end mid UTF-8 sequence
-/// (e.g. emoji), so bytes are held back until they form complete characters.
-#[derive(Default)]
-struct TextStream {
-    pending: Vec<u8>,
-}
-
-impl TextStream {
-    /// Decode one token, returning any newly completed text.
-    fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
-        let bytes = match tokenizer {
-            TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]),
-            TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]),
-            TokenizerState::Gguf(vocab) => match &vocab.nanbeige {
-                Some(nanbeige) => nanbeige.decode_bytes(&[token_id]),
-                None => return Some(vocab.decode(&[token_id])),
-            },
-        };
-        self.pending.extend(bytes.ok()?);
-        let valid = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            // Invalid (not merely incomplete) bytes: flush lossily.
-            Err(e) if e.error_len().is_some() => self.pending.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        if valid == 0 {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-        self.pending.drain(..valid);
-        Some(text)
+/// Bytes of one generated token, for a [`Utf8Stream`].
+fn token_bytes(token_id: u32, tokenizer: &TokenizerState) -> Vec<u8> {
+    match tokenizer {
+        TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]).unwrap_or_default(),
+        TokenizerState::Gemma4(bpe) => bpe.decode_bytes(&[token_id]).unwrap_or_default(),
+        TokenizerState::Gguf(vocab) => vocab.decode_bytes(&[token_id]),
     }
 }
 
@@ -1159,8 +1140,8 @@ mod tests {
             TokenizerState::Gemma4(gemma),
             TokenizerState::Gguf(nanbeige),
         ] {
-            let mut stream = TextStream::default();
-            let mut push = |id| stream.push(id, &tokenizer);
+            let mut stream = Utf8Stream::default();
+            let mut push = |id| stream.push(&token_bytes(id, &tokenizer));
             assert_eq!(push(0).as_deref(), Some(" a"));
             let bytes = "\u{1F600}".bytes().map(|b| u32::from(b) + 1);
             let parts: Vec<_> = bytes.map(&mut push).collect();

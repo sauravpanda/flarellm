@@ -279,7 +279,7 @@ impl WebGpuBackend {
                 &b.inv_freqs,
                 data,
                 heads,
-                input.head_dim,
+                (input.head_dim, input.head_dim),
                 start,
                 batch,
             );
@@ -470,11 +470,12 @@ impl WebGpuBackend {
         inv_freqs: &wgpu::Buffer,
         data: &wgpu::Buffer,
         heads: usize,
-        head_dim: usize,
+        // Values rotated in each head, and from one head to the next.
+        (head_dim, stride): (usize, usize),
         start: usize,
         batch: usize,
     ) {
-        let params = [heads as u32, head_dim as u32, batch as u32, start as u32];
+        let params = [heads, head_dim, batch, start, stride].map(|n| n as u32);
         self.dispatch_kernel(
             pass,
             arena,

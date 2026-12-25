@@ -1,4 +1,4 @@
-//! Qwen3.5 text models (GGUF architecture `qwen35`) on the CPU.
+//! Qwen3.5 text models (GGUF architecture `qwen35`).
 //!
 //! Three of every four layers replace attention with a Gated DeltaNet: a short
 //! causal convolution over the Q/K/V projections, then a per-head recurrent
@@ -23,12 +23,13 @@
 //! whole context or nothing. When the context is longer than `max_seq_len`, full
 //! attention drops its oldest token for each new one; the recurrent state goes on.
 
+use super::gpu::{GpuAttention, GpuGatedDeltaNet, GpuGraph, GpuMatrix, GpuOp, ScratchId, VectorId};
 use super::ArchGraph;
 use crate::attention::{axpy, causal_attention, dot, scale_in_place, AttentionShape};
 use crate::error::ModelError;
 use crate::model::packed::{dequant_packed_row_into, packed_cols, packed_row_bytes};
 use crate::model::{matvec_into, rmsnorm_into, silu_mul_into};
-use crate::model::{ComputeBackend, CpuBackend, RawWeight};
+use crate::model::{ComputeBackend, CpuBackend, GpuOutputHead, RawWeight};
 
 /// Longest run of tokens computed at once. Longer inputs are split, which
 /// bounds the temporary buffers and does not change the result.
@@ -229,6 +230,17 @@ impl Matrix {
         }
     }
 
+    fn for_gpu(&self) -> GpuMatrix<'_> {
+        match self {
+            Matrix::Packed(raw) => GpuMatrix::Packed(raw),
+            Matrix::Dense { data, rows, cols } => GpuMatrix::Dense {
+                data,
+                rows: *rows,
+                cols: *cols,
+            },
+        }
+    }
+
     fn row_into(&self, row: usize, out: &mut [f32]) {
         let cols = out.len();
         match self {
@@ -315,6 +327,10 @@ pub struct Qwen35Model {
     weights: Qwen35Weights,
     /// Convolution kernels as `[conv_kernel][conv_dim]`; empty for full attention.
     kernels: Vec<Vec<f32>>,
+    /// For the GPU: `a`, then `dt` of each value head; empty for full attention.
+    decays: Vec<Vec<f32>>,
+    /// For the GPU: RMSNorm weights that give a head unit length.
+    unit_norm: Vec<f32>,
     inv_freqs: Vec<f32>,
     state: Vec<LayerState>,
     /// Tokens processed since the last reset, which may exceed `max_seq_len`.
@@ -340,6 +356,15 @@ impl Qwen35Model {
                 Mixer::Full(_) => Vec::new(),
             })
             .collect();
+        let decays = weights
+            .layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                Mixer::Linear(w) => [w.a.as_slice(), &w.dt].concat(),
+                Mixer::Full(_) => Vec::new(),
+            })
+            .collect();
+        let unit_norm = vec![1.0 / (config.state_dim as f32).sqrt(); config.state_dim];
         let inv_freqs = (0..config.rope_dim / 2)
             .map(|i| {
                 config
@@ -365,20 +390,28 @@ impl Qwen35Model {
             config,
             weights,
             kernels,
+            decays,
+            unit_norm,
             inv_freqs,
             state,
             len: 0,
         })
     }
 
-    /// Run every layer over one batch and advance the context.
-    fn hidden_states(&mut self, tokens: &[u32]) -> Vec<f32> {
-        let config = &self.config;
-        let (dim, eps, batch) = (config.hidden_dim, config.rms_norm_eps, tokens.len());
-        let mut x = vec![0.0; batch * dim];
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let dim = self.config.hidden_dim;
+        let mut x = vec![0.0; tokens.len() * dim];
         for (&token, row) in tokens.iter().zip(x.chunks_exact_mut(dim)) {
             self.weights.token_embedding.row_into(token as usize, row);
         }
+        x
+    }
+
+    /// Run every layer over one batch and advance the context.
+    fn hidden_states(&mut self, tokens: &[u32]) -> Vec<f32> {
+        let config = &self.config;
+        let (eps, batch) = (config.rms_norm_eps, tokens.len());
+        let mut x = self.embed(tokens);
         for ((layer, state), kernel) in self
             .weights
             .layers
@@ -476,6 +509,189 @@ impl ArchGraph for Qwen35Model {
             })
             .sum();
         (floats * size_of::<f32>()) as u64
+    }
+
+    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
+        self.embed(tokens)
+    }
+
+    fn gpu_graph(&self) -> Option<GpuGraph<'_>> {
+        let (c, w) = (&self.config, &self.weights);
+        if c.conv_kernel < 2 {
+            return None; // there would be no convolution state
+        }
+        let eps = c.rms_norm_eps;
+        let head = match w.output.as_ref().unwrap_or(&w.token_embedding) {
+            Matrix::Packed(raw) => GpuOutputHead::Packed(raw),
+            Matrix::Dense { data, .. } => GpuOutputHead::F32(data),
+        };
+        let mut g = GpuGraph::new(c.hidden_dim, &w.output_norm, eps, head);
+        // Intermediate buffers, shared by all layers; `x` is the residual stream.
+        let x = g.hidden;
+        let [normed, y] = [0; 2].map(|_| g.scratch(c.hidden_dim));
+        let [gate, up, mixed] = [0; 3].map(|_| g.scratch(c.intermediate_dim));
+        let (q_dim, kv_dim) = (c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
+        let full = FullBuffers {
+            query_gate: g.scratch(2 * q_dim),
+            q: [0; 2].map(|_| g.scratch(q_dim)),
+            gate: g.scratch(q_dim),
+            kv: [0; 3].map(|_| g.scratch(kv_dim)),
+            // Without rotated values there is nothing to upload.
+            inv_freqs: (!self.inv_freqs.is_empty()).then(|| g.vector(&self.inv_freqs)),
+        };
+        let linear = LinearBuffers {
+            qkv: [0; 3].map(|_| g.scratch(c.conv_dim())),
+            heads: [0; 2].map(|_| g.scratch(c.value_heads)),
+            inner: [0; 3].map(|_| g.scratch(c.inner_dim())),
+        };
+
+        for (i, layer) in w.layers.iter().enumerate() {
+            g.rms_norm(&layer.input_norm, x, normed, eps);
+            match &layer.mixer {
+                Mixer::Linear(w) => self.gpu_linear(&mut g, w, i, &linear, normed, y),
+                Mixer::Full(w) => self.gpu_full(&mut g, w, &full, normed, y),
+            }
+            g.ops.push(GpuOp::Add { input: y, data: x });
+
+            g.rms_norm(&layer.post_norm, x, normed, eps);
+            g.mat_mul(layer.ffn_gate.for_gpu(), normed, gate);
+            g.mat_mul(layer.ffn_up.for_gpu(), normed, up);
+            g.ops.push(GpuOp::SiluMul {
+                gate,
+                up,
+                output: mixed,
+            });
+            g.mat_mul(layer.ffn_down.for_gpu(), mixed, y);
+            g.ops.push(GpuOp::Add { input: y, data: x });
+        }
+        Some(g)
+    }
+}
+
+/// Intermediate GPU buffers of a full-attention layer.
+struct FullBuffers {
+    query_gate: ScratchId,
+    q: [ScratchId; 2],
+    gate: ScratchId,
+    kv: [ScratchId; 3],
+    inv_freqs: Option<VectorId>,
+}
+
+/// Intermediate GPU buffers of a Gated DeltaNet layer.
+struct LinearBuffers {
+    qkv: [ScratchId; 3],
+    heads: [ScratchId; 2],
+    inner: [ScratchId; 3],
+}
+
+impl Qwen35Model {
+    /// [`linear_attention`] of `input` into `output`.
+    fn gpu_linear<'a>(
+        &'a self,
+        g: &mut GpuGraph<'a>,
+        w: &'a LinearAttention,
+        layer: usize,
+        buffers: &LinearBuffers,
+        input: ScratchId,
+        output: ScratchId,
+    ) {
+        let (c, d) = (&self.config, self.config.state_dim);
+        let [projected, qkv, unit] = buffers.qkv;
+        let [alpha, beta] = buffers.heads;
+        let [mixed, gate, gated] = buffers.inner;
+        let eps = c.rms_norm_eps;
+        g.mat_mul(w.qkv.for_gpu(), input, projected);
+        let kernel = g.vector(&self.kernels[layer]);
+        let state = g.state(c.conv_kernel - 1, c.conv_dim(), false);
+        g.ops.push(GpuOp::CausalConv {
+            input: projected,
+            kernel,
+            state,
+            output: qkv,
+        });
+        // `x / sqrt(sum + eps)` as an RMSNorm: `x / sqrt(d) / sqrt(sum / d + eps / d)`.
+        g.rms_norm(&self.unit_norm, qkv, unit, eps / d as f32);
+        g.mat_mul(w.alpha.for_gpu(), input, alpha);
+        g.mat_mul(w.beta.for_gpu(), input, beta);
+        let decay = g.vector(&self.decays[layer]);
+        let state = g.state(c.inner_dim(), d, false);
+        g.ops.push(GpuOp::GatedDeltaNet(GpuGatedDeltaNet {
+            unit,
+            values: qkv,
+            alpha,
+            beta,
+            decay,
+            state,
+            output: mixed,
+            key_heads: c.key_heads,
+            value_heads: c.value_heads,
+            head_dim: d,
+            scale: 1.0 / (d as f32).sqrt(),
+        }));
+        g.rms_norm(&w.norm, mixed, gated, eps);
+        g.mat_mul(w.gate.for_gpu(), input, gate);
+        g.ops.push(GpuOp::SiluMul {
+            gate,
+            up: gated,
+            output: mixed,
+        });
+        g.mat_mul(w.output.for_gpu(), mixed, output);
+    }
+
+    /// [`full_attention`] of `input` into `output`.
+    fn gpu_full<'a>(
+        &'a self,
+        g: &mut GpuGraph<'a>,
+        w: &'a FullAttention,
+        buffers: &FullBuffers,
+        input: ScratchId,
+        output: ScratchId,
+    ) {
+        let (c, d) = (&self.config, self.config.head_dim);
+        let query_gate = buffers.query_gate;
+        let ([q, q_normed], gate) = (buffers.q, buffers.gate);
+        let [k, k_normed, v] = buffers.kv;
+        g.mat_mul(w.query_gate.for_gpu(), input, query_gate);
+        for (output, offset) in [(q, 0), (gate, d)] {
+            g.ops.push(GpuOp::Slice {
+                input: query_gate,
+                output,
+                stride: 2 * d,
+                offset,
+            });
+        }
+        g.mat_mul(w.key.for_gpu(), input, k);
+        g.mat_mul(w.value.for_gpu(), input, v);
+        for (norm, input, data) in [(&w.query_norm, q, q_normed), (&w.key_norm, k, k_normed)] {
+            g.rms_norm(norm, input, data, c.rms_norm_eps);
+            if let Some(inv_freqs) = buffers.inv_freqs {
+                g.ops.push(GpuOp::Rope {
+                    inv_freqs,
+                    data,
+                    head_dim: d,
+                });
+            }
+        }
+        let [keys, values] = [k_normed, v].map(|input| {
+            let state = g.state(c.max_seq_len, c.num_kv_heads * d, true);
+            g.ops.push(GpuOp::Append { input, state });
+            state
+        });
+        g.ops.push(GpuOp::Attention(GpuAttention {
+            query: q_normed,
+            keys,
+            values,
+            // Free again, and as wide as the result.
+            output: q,
+            num_heads: c.num_heads,
+            num_kv_heads: c.num_kv_heads,
+            head_dim: d,
+            window: c.max_seq_len,
+            scale: 1.0 / (d as f32).sqrt(),
+        }));
+        // A gate for every value.
+        g.ops.push(GpuOp::SigmoidGate { gate, data: q });
+        g.mat_mul(w.output.for_gpu(), q, output);
     }
 }
 

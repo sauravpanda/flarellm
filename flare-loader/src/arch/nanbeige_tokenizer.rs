@@ -287,6 +287,10 @@ impl Tokenizer for NanbeigeTokenizer {
         Ok(text.strip_prefix(' ').unwrap_or(&text).to_string())
     }
 
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        Self::decode_bytes(self, tokens)
+    }
+
     fn vocab_size(&self) -> usize {
         self.bytes.len()
     }

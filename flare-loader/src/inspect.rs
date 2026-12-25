@@ -59,7 +59,7 @@ pub struct InspectOptions {
     pub context_length: Option<u64>,
     /// Memory budget; defaults to 2 GiB in the browser, 16 GiB natively.
     pub budget_bytes: Option<u64>,
-    /// WASM linear-memory ceiling; defaults to 4 GiB.
+    /// WASM linear-memory ceiling; defaults to 4 GiB in the browser, none natively.
     pub wasm_limit_bytes: Option<u64>,
     pub kv_dtype: Option<KvDtype>,
     /// File copies held outside WASM during load; defaults to 1.
@@ -749,6 +749,10 @@ fn build_report(
                 SupportLevel::Experimental,
                 "Qwen3.5 was checked with a small reference model, not with trained weights",
             );
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "Qwen3.5 on WebGPU was checked with a small reference model, not with trained weights",
+            );
         }
         if config.architecture == Architecture::Nanbeige {
             cpu.downgrade(
@@ -921,7 +925,11 @@ fn build_report(
             kv_dtype,
             staging_copies: options.staging_copies.unwrap_or(1),
             budget_bytes: options.budget_bytes.unwrap_or(default_budget),
-            wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
+            wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(if browser {
+                4 << 30
+            } else {
+                u64::MAX
+            }),
             gpu,
         };
         if gemma4 {
