@@ -143,6 +143,12 @@ try {
     await page.screenshot({ path: resolve(output, 'routing-demo.png'), fullPage: true });
     await page.locator('#dispose').click();
   }
+  if (browserName === 'chromium') {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Storage.overrideQuotaForOrigin', { origin: new URL(url).origin, quotaSize: 1024 });
+    report.fullStorage = await page.evaluate(() => window.runFullStorage());
+    await cdp.send('Storage.overrideQuotaForOrigin', { origin: new URL(url).origin });
+  }
   // Playwright's WebKit build on macOS cannot host the app-shell service
   // worker: Cache Storage drops writes in a persistent profile and is not
   // shared between workers in an ephemeral one, and an offline reload fails

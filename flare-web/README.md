@@ -138,6 +138,11 @@ OPFS directory `flare-models-v2` (see `ModelManager`), the WASM and tokenizer in
   `tokenizerSha256` to pin it. The model is verified against `manifest` when
   one is given.
 
+If the browser has no room for the model or the tokenizer, `loadModel` still
+succeeds: the SDK downloads the file again, straight into memory, and says why in
+`cacheError` of the result. The next load then needs the network. Call
+`ModelManager.download()` yourself to get a `QUOTA` error instead.
+
 The SDK cannot cache the page or its own JavaScript modules; the application's
 service worker must. `Flare.assetUrls()` returns `{ modules, wasm }`, the URLs
 of the SDK modules to precache (the WASM URL is only needed when OPFS is

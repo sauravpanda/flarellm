@@ -1,7 +1,7 @@
 import init, { FlareEngine, FlareTokenizer, device_info, inspect_gguf_header } from '../pkg/flare_web.js';
 import { wasmManifest } from '../pkg/flare_web_manifest.js';
 import { FlareError } from './errors.js';
-import { ModelManager, OpfsModelStore, assertLoadable, inspectGguf, opfsAvailable } from './models.js';
+import { ModelManager, OpfsModelStore, assertLoadable, inspectGguf, isQuotaError, networkError, opfsAvailable, readModel } from './models.js';
 import type { ProgressSource } from './models.js';
 import { sha256Hex } from './sha256.js';
 import type { ChatMessage, ProgressAsset } from './index.js';
@@ -53,14 +53,15 @@ const checkpoint = async () => {
 
 /** Bytes of a small asset (WASM binary, tokenizer JSON). With `cache`, the
  * copy in OPFS is used first and re-hashed on every read; a corrupt copy is
- * dropped and fetched again (unless offline). Without OPFS, falls back to
- * `fetch` (which an app's service worker or HTTP cache may still answer). */
-async function loadAsset(id: number, url: string, asset: ProgressAsset, options: { cache?: boolean; offline?: boolean; sha256?: string; label: string }) {
+ * dropped and fetched again (unless offline). Without OPFS, or when the browser
+ * has no room (reported to `onNotStored`), falls back to `fetch` (which an app's
+ * service worker or HTTP cache may still answer). */
+async function loadAsset(id: number, url: string, asset: ProgressAsset, options: { cache?: boolean; offline?: boolean; sha256?: string; label: string; onNotStored?: (error: unknown) => void }) {
   const progress = (loaded: number, total: number, source: ProgressSource) => post({ id, type: 'progress', loaded, total, asset, source });
   const relabel = (error: unknown) =>
     error instanceof FlareError && error.code === 'HTTP' ? new FlareError('HTTP', error.message.replace(/^Model HTTP/, `${options.label} HTTP`)) : error;
   const store = options.cache || options.offline ? await usableManager({ directory: ASSET_STORE, offline: options.offline }) : undefined;
-  if (store) {
+  if (store) try {
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await store.download(url, { sha256: options.sha256, computeSha256: true,
         onProgress: (loaded, total, info) => progress(loaded, total, info.source) }).catch(error => { throw relabel(error); });
@@ -70,6 +71,10 @@ async function loadAsset(id: number, url: string, asset: ProgressAsset, options:
       await store.delete(url);
     }
     throw new FlareError('CHECKSUM', `Cached ${asset} at ${url} failed verification twice`);
+  } catch (error) {
+    if (!isQuotaError(error)) throw error;
+    options.onNotStored?.(error);
+    await store.delete(url).catch(() => {});
   }
   let response: Response;
   try { response = await fetch(url); }
@@ -190,33 +195,25 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
             { fetch: fetcher, contextLength: args.contextLength, webgpuAvailable: gpuPresent() });
           assertLoadable(report, args.backend ?? 'cpu');
         }
-        let bytes: Uint8Array<ArrayBuffer>;
+        const progress = (loaded: number, total: number, info: { source: ProgressSource }) =>
+          post({ id, type: 'progress', loaded, total, asset: 'model', source: info.source });
+        // Set when the browser has no room for a file: it is then used from memory.
+        let cacheError: string | undefined;
+        const notStored = (error: unknown) => { cacheError ??= error instanceof Error ? error.message : String(error); };
+        let bytes: Uint8Array<ArrayBuffer> | undefined;
         if (manager) {
-          const result = await manager.download(args.modelUrl, { ...args.manifest, evict: args.evict,
-            onProgress: (loaded, total, info) => post({ id, type: 'progress', loaded, total, asset: 'model', source: info.source }) });
-          source = result.fromCache ? 'cache' : 'network';
-          bytes = new Uint8Array(await result.blob.arrayBuffer());
-        } else {
-          if (!response) {
-            response = await fetcher(args.modelUrl);
-            if (!response.ok) throw new Error(`Model HTTP ${response.status}`);
-          }
-          const total = Number(response.headers.get('content-length') || 0);
-          const reader = response.body!.getReader();
-          const chunks: Uint8Array[] = [];
-          let loaded = 0;
           try {
-            while (true) {
-              const part = await reader.read(); if (part.done) break;
-              chunks.push(part.value); loaded += part.value.length;
-              post({ id, type: 'progress', loaded, total, asset: 'model', source });
-            }
-          } finally { reader.releaseLock(); }
-          bytes = new Uint8Array(loaded);
-          let offset = 0;
-          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-          chunks.length = 0;
+            const result = await manager.download(args.modelUrl, { ...args.manifest, evict: args.evict, onProgress: progress });
+            source = result.fromCache ? 'cache' : 'network';
+            bytes = new Uint8Array(await result.blob.arrayBuffer());
+          } catch (error) {
+            if (!isQuotaError(error)) throw error;
+            notStored(error);
+            await manager.delete(args.modelUrl).catch(() => {});
+          }
         }
+        bytes ??= await readModel(args.modelUrl, response ?? await fetcher(args.modelUrl).catch(error => { throw networkError(error, args.modelUrl); }),
+          source === 'network' ? args.manifest : undefined, (loaded, total) => progress(loaded, total, { source }));
         try {
           engine = args.contextLength ? FlareEngine.load_with_context(bytes, args.contextLength) : FlareEngine.load(bytes);
         } catch (error) {
@@ -227,7 +224,7 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           throw error;
         }
         if (args.tokenizerUrl) {
-          const json = await loadAsset(id, args.tokenizerUrl, 'tokenizer', { cache: args.cache, offline: args.offline, sha256: args.tokenizerSha256, label: 'Tokenizer' });
+          const json = await loadAsset(id, args.tokenizerUrl, 'tokenizer', { cache: args.cache, offline: args.offline, sha256: args.tokenizerSha256, label: 'Tokenizer', onNotStored: notStored });
           tokenizer = FlareTokenizer.from_json(new TextDecoder().decode(json));
         }
         if (!tokenizer && JSON.parse(engine.metadata_json)['tokenizer.ggml.model'] === 'gpt2') {
@@ -241,9 +238,11 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
               ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
               : 'WebGPU initialization failed');
         }
-        // Cache only successfully parsed models. Cache failures surface to callers.
-        if (cache && source === 'network') await cache.put(args.modelUrl, new Response(bytes));
-        value = { contextLength: engine.max_seq_len, loadMs: now() - started, source };
+        // Cache only successfully parsed models. Failures other than lack of room surface to callers.
+        if (cache && source === 'network') {
+          await cache.put(args.modelUrl, new Response(bytes)).catch(error => { if (!isQuotaError(error)) throw error; notStored(error); });
+        }
+        value = { contextLength: engine.max_seq_len, loadMs: now() - started, source, ...(cacheError !== undefined && { cacheError }) };
       } else if (type === 'reset') { engine?.reset(); }
       else if (type === 'count') {
         if (!engine) throw new FlareError('NO_MODEL', 'No model loaded');

@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old one-token path, and works on devices with 16 KiB of workgroup storage.
 - The GPU keeps a packed output layer when the model has one, and no longer holds
   an unused copy of the token embeddings.
+- With `cache: true`, a model or tokenizer that the browser has no room to store is
+  loaded from memory instead of failing with `QUOTA`. `LoadResult.cacheError` says
+  why it was not stored. `ModelManager.download()` still fails.
 - Fixed wrong output after the prompt for models without packed weights on GPUs
   that store the context as f16.
 

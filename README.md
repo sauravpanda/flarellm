@@ -379,7 +379,8 @@ const flare = await Flare.init({
   cache: true,
   evict: true,       // evict least-recently-used cached models when quota is short
 });
-await flare.loadModel('/models/model.gguf');
+const { cacheError } = await flare.loadModel('/models/model.gguf');
+if (cacheError) console.warn('Loaded, but not stored:', cacheError);
 
 const models = new ModelManager();   // OPFS-backed by default
 console.log(await models.list(), await models.estimate());
