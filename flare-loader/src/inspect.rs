@@ -354,7 +354,7 @@ fn file_type_name(id: u64) -> String {
 
 /// Whether the loader can dequantize this format to f32 (needed for
 /// embeddings, norms and the output head).
-fn can_dequantize(format: QuantFormat) -> bool {
+pub(crate) fn can_dequantize(format: QuantFormat) -> bool {
     matches!(
         format,
         QuantFormat::F32
@@ -704,6 +704,9 @@ fn build_report(
         },
     };
     let architecture_supported = config.is_some();
+    let gemma4 = config
+        .as_ref()
+        .is_some_and(|c| c.architecture == Architecture::Gemma4);
     if let Some(config) = &config {
         if own_packed.is_some() && !crate::arch::supports_webgpu(gguf) {
             webgpu.downgrade(
@@ -752,6 +755,19 @@ fn build_report(
             webgpu.downgrade(
                 SupportLevel::Experimental,
                 "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
+            );
+        }
+        if gemma4 && browser {
+            // Advice about layer formats would not help.
+            cpu.reasons.clear();
+            cpu.downgrade(
+                SupportLevel::Unsupported,
+                "Gemma 4 needs a memory-mapped file, which browsers do not have; it runs only in the native engine",
+            );
+        } else if gemma4 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Gemma 4 was checked with small reference models, not with the released weights",
             );
         }
         if config.moe {
@@ -872,7 +888,7 @@ fn build_report(
             shape.num_layers = 1;
             shape.num_layers = state.div_ceil(kv_cache_bytes(&shape, estimated, kv_dtype).max(1));
         }
-        let input = PeakMemoryInput {
+        let mut input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
@@ -889,6 +905,11 @@ fn build_report(
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
+        if gemma4 && !browser {
+            // Read from the mapped file, never copied.
+            input.file_bytes = 0;
+            input.load_bytes = 0;
+        }
         let estimate = estimate_peak_memory(&input);
         if estimate.gpu_fits == Some(false) {
             webgpu.downgrade(
@@ -899,7 +920,9 @@ fn build_report(
                 ),
             );
         }
-        if !estimate.fits {
+        // No context or format makes an unsupported architecture load.
+        let refused = browser && gemma4;
+        if !estimate.fits && !refused {
             recommendation = Some(recommend(&input, &estimate, &quantization, browser));
         }
         memory = Some(estimate);

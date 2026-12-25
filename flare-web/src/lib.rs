@@ -1499,6 +1499,7 @@ impl FlareEngine {
             ChatTemplate::Qwen35 => "Qwen3.5 (non-thinking)".to_string(),
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
+            ChatTemplate::Gemma4 => "Gemma 4 (non-thinking)".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
             ChatTemplate::Lfm3 => "LFM3 (non-thinking)".to_string(),
             ChatTemplate::Nanbeige => "Nanbeige (non-thinking)".to_string(),

@@ -79,6 +79,8 @@ pub enum Architecture {
     /// attention scale. Embedding/residual/logit multipliers other than 1 are
     /// rejected at load time.
     Granite,
+    /// Gemma 4 dense text models, on their own graph ([`crate::arch::gemma4`]).
+    Gemma4,
     /// Liquid LFM3 text models: short convolutions plus full and sliding-window
     /// attention, on their own graph ([`crate::arch::lfm3`]).
     Lfm3,
@@ -98,9 +100,13 @@ impl ModelConfig {
         }
     }
 
-    /// Recognize the configured EOS plus [`Self::secondary_eos_token`].
+    /// Recognize the configured EOS plus [`Self::secondary_eos_token`]. Gemma 4
+    /// files name one of three end tokens.
     pub fn is_eos_token(&self, token: u32, configured_eos: Option<u32>) -> bool {
-        configured_eos == Some(token) || self.secondary_eos_token() == Some(token)
+        configured_eos == Some(token)
+            || self.secondary_eos_token() == Some(token)
+            || (self.architecture == Architecture::Gemma4
+                && crate::arch::gemma4::GEMMA4_END_TOKENS.contains(&token))
     }
 
     /// Factor applied to query vectors so that the standard

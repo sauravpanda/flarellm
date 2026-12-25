@@ -3,26 +3,52 @@
 //! Each model has a submodule with the three functions used here. Files are
 //! untrusted: `config` must check every tensor name, shape and format, so that
 //! `assemble` and the graph can rely on them.
+//!
+//! Gemma 4 has tables too large to copy or decode, so it is only built from a
+//! complete, usually memory-mapped file ([`load_mapped`]).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 use flare_core::config::ModelConfig;
-use flare_core::model::{ModelWeights, RawWeight};
+use flare_core::model::{ByteSource, ModelWeights, RawWeight};
 use flare_core::tensor::Tensor;
 
 use crate::gguf::{GgufError, GgufFile};
 
+pub(crate) mod gemma4;
 mod lfm3;
 pub(crate) mod nanbeige;
 pub(crate) mod nanbeige_tokenizer;
 mod qwen35;
+
+/// Build a model directly from the complete file; `None` for every other model.
+pub(crate) fn load_mapped(
+    gguf: &GgufFile,
+    source: &ByteSource,
+) -> Result<Option<ModelWeights>, GgufError> {
+    match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::load_mapped(gguf, source.clone()).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Fail before reading tensors one by one if the model needs [`load_mapped`].
+pub(crate) fn check_streamable(gguf: &GgufFile) -> Result<(), GgufError> {
+    match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => Err(GgufError::UnsupportedArchitecture(
+            "gemma4 without a memory-mapped file (it runs only in the native engine)".into(),
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// Validated configuration, or `None` when `gguf` uses the shared graph (or an
 /// unknown architecture).
 pub(crate) fn config(gguf: &GgufFile) -> Result<Option<ModelConfig>, GgufError> {
     // Add an arm per model: `Some("name") => name::config(gguf).map(Some)`.
     match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::config(gguf).map(Some),
         Some(lfm3::ARCHITECTURE) => lfm3::config(gguf).map(Some),
         Some(nanbeige::ARCHITECTURE) => nanbeige::config(gguf).map(Some),
         Some(qwen35::ARCHITECTURE) => qwen35::config(gguf).map(Some),
@@ -34,6 +60,7 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Option<ModelConfig>, GgufError> 
 /// graph, whose K/V size follows from its configuration.
 pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, GgufError> {
     match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::state_bytes(gguf, tokens).map(Some),
         Some(lfm3::ARCHITECTURE) => lfm3::state_bytes(gguf, tokens).map(Some),
         Some(nanbeige::ARCHITECTURE) => nanbeige::state_bytes(gguf, tokens).map(Some),
         Some(qwen35::ARCHITECTURE) => qwen35::state_bytes(gguf, tokens).map(Some),
@@ -51,6 +78,7 @@ pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
 /// to f32. An empty set loads the whole model as f32.
 pub(crate) fn packed_tensors(gguf: &GgufFile) -> Result<Option<HashSet<String>>, GgufError> {
     match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::packed_tensors(gguf).map(Some),
         Some(lfm3::ARCHITECTURE) => lfm3::packed_tensors(gguf).map(Some),
         Some(nanbeige::ARCHITECTURE) => nanbeige::packed_tensors(gguf).map(Some),
         Some(qwen35::ARCHITECTURE) => Ok(Some(qwen35::packed_tensors(gguf))),
@@ -64,6 +92,7 @@ pub(crate) fn load<R: Read + Seek>(
     gguf: &GgufFile,
     reader: &mut R,
 ) -> Result<Option<ModelWeights>, GgufError> {
+    check_streamable(gguf)?;
     let Some(packed) = packed_tensors(gguf)? else {
         return Ok(None);
     };
@@ -90,6 +119,7 @@ pub(crate) fn assemble(
     dense: &mut HashMap<String, Tensor>,
     packed: &mut HashMap<String, RawWeight>,
 ) -> Result<Option<ModelWeights>, GgufError> {
+    check_streamable(gguf)?;
     match gguf.architecture() {
         Some(lfm3::ARCHITECTURE) => lfm3::assemble(gguf, dense, packed).map(Some),
         Some(nanbeige::ARCHITECTURE) => nanbeige::assemble(gguf, dense, packed).map(Some),
