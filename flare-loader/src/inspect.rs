@@ -585,6 +585,12 @@ fn build_report(
                 cpu.downgrade(level, reason.clone());
                 webgpu.downgrade(level, reason);
             }
+            if format == QuantFormat::Q5_0 {
+                webgpu.downgrade(
+                    SupportLevel::Experimental,
+                    "Q5_0 layer weights are not covered by browser GPU tests".to_string(),
+                );
+            }
         } else if let QuantFormat::Unknown(_) = format {
             let reason = format!("unsupported {format}");
             cpu.downgrade(SupportLevel::Unsupported, reason.clone());
