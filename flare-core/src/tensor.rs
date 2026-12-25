@@ -49,6 +49,10 @@ impl Tensor {
         &self.data
     }
 
+    pub fn into_data(self) -> Vec<f32> {
+        std::sync::Arc::unwrap_or_clone(self.data)
+    }
+
     pub fn data_mut(&mut self) -> &mut [f32] {
         Arc::make_mut(&mut self.data).as_mut_slice()
     }

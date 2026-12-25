@@ -1,4 +1,47 @@
-//! Models whose layers differ from the shared Llama-style graph in
-//! [`crate::model`].
+//! Hook for models that do not run on the shared Llama-style layer graph.
+//!
+//! Such a model lives in its own submodule and implements [`ArchGraph`]. It
+//! owns its weights and all of its state (K/V, recurrent or convolution
+//! state). [`crate::model::Model`] keeps the position and the processed tokens,
+//! and routes every full forward pass to the graph, so generation, context
+//! reuse and the browser SDK work without knowing the architecture.
+//!
+//! These models run on the CPU: [`crate::model::Model::set_backend`] keeps the
+//! CPU backend, layer skipping is unavailable and LoRA adapters are refused.
 
 pub mod qwen35;
+
+/// A complete model graph: embedding to logits, plus its state.
+pub trait ArchGraph: Send + Sync {
+    /// Allocate state for `max_seq_len` positions. `Model::new` calls this once,
+    /// before any other method.
+    fn allocate(&mut self, max_seq_len: usize);
+
+    /// Process `tokens`, a non-empty chunk that starts at position `start`, and
+    /// return the last token's logits (one per vocabulary entry).
+    ///
+    /// `start` is 0 only after `allocate`, `reset` or `keep_prefix(0)`;
+    /// otherwise the chunk continues from the previous one. Splitting a prompt
+    /// differently must not change the result beyond rounding. Once a
+    /// conversation is longer than `max_seq_len`, attention drops the oldest
+    /// position for each new one.
+    ///
+    /// Validate weights and shapes while loading: this cannot fail.
+    fn forward(&mut self, tokens: &[u32], start: usize) -> Vec<f32>;
+
+    /// Forget all processed tokens.
+    fn reset(&mut self);
+
+    /// Shorten the context to its first `len` tokens, or to fewer when the state
+    /// cannot be rolled back that far, and return the length really kept.
+    ///
+    /// `len` never exceeds the current length. Keeping the current length must
+    /// succeed; a graph with recurrent state may return 0 for anything shorter.
+    fn keep_prefix(&mut self, len: usize) -> usize;
+
+    /// Bytes of state currently allocated.
+    fn state_bytes(&self) -> u64;
+}
+
+#[cfg(test)]
+mod tests;

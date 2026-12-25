@@ -1,12 +1,14 @@
 //! Qwen3.5 text models against independent llama.cpp references.
 //! See `fixtures/qwen35/README.md`.
-use flare_core::arch::qwen35::{LayerKind, Qwen35Model};
+use flare_core::{config::Architecture, model::Model};
 use flare_loader::{
-    arch::qwen35::{load, load_with, read_config},
     gguf::{GgufError, GgufFile, MetadataValue},
+    load_model_weights, load_model_weights_zero_copy,
     quantize::QuantFormat,
+    weights::{load_model_weights_with_raw, load_model_weights_with_raw_opt},
 };
 use std::io::Cursor;
+use std::sync::Arc;
 
 const MODEL: &[u8] = include_bytes!("fixtures/qwen35/hybrid.gguf");
 const PROMPT: [u32; 13] = [51, 53, 113, 73, 62, 125, 95, 83, 100, 18, 49, 46, 48];
@@ -15,42 +17,63 @@ fn header() -> GgufFile {
     GgufFile::parse_header(&mut Cursor::new(MODEL)).unwrap()
 }
 
-fn model() -> Qwen35Model {
-    load(&header(), &mut Cursor::new(MODEL)).unwrap()
+fn load(gguf: &GgufFile, bytes: &[u8]) -> Result<Model, GgufError> {
+    let config = gguf.to_model_config()?;
+    let (weights, raw) = load_model_weights_with_raw_opt(gguf, &mut Cursor::new(bytes), true)?;
+    assert!(raw.is_none());
+    Ok(Model::new(config, weights))
+}
+
+fn model() -> Model {
+    load(&header(), MODEL).unwrap()
 }
 
 /// The fixture with changed metadata.
-fn model_with(changes: &[(&str, MetadataValue)]) -> Result<Qwen35Model, GgufError> {
+fn model_with(changes: &[(&str, MetadataValue)]) -> Result<Model, GgufError> {
     let mut gguf = header();
     for (key, value) in changes {
         gguf.metadata.insert(format!("qwen35.{key}"), value.clone());
     }
-    load(&gguf, &mut Cursor::new(MODEL))
+    load(&gguf, MODEL)
 }
 
 /// The same weights as F32, so that no activation is quantized.
-fn dense_model() -> Qwen35Model {
+fn dense_model() -> Model {
     load_dense(&header())
 }
 
-fn load_dense(source: &GgufFile) -> Qwen35Model {
+fn load_dense(source: &GgufFile) -> Model {
     load_dense_with(source, |_, _| {})
 }
 
-fn load_dense_with(source: &GgufFile, edit: impl Fn(&str, &mut [f32])) -> Qwen35Model {
+fn load_dense_with(source: &GgufFile, edit: impl Fn(&str, &mut [f32])) -> Model {
     let mut dense = header();
     dense.metadata = source.metadata.clone();
+    dense.tensor_data_offset = 0;
+    let mut bytes = Vec::new();
     for info in &mut dense.tensors {
-        info.dtype = QuantFormat::F32;
-    }
-    load_with(&dense, |info| {
         let original = source.find_tensor(&info.name).unwrap();
-        let mut tensor = source.read_tensor_data(&mut Cursor::new(MODEL), original)?;
+        let mut tensor = source
+            .read_tensor_data(&mut Cursor::new(MODEL), original)
+            .unwrap();
         edit(&info.name, tensor.data_mut());
-        let bytes: Vec<u8> = tensor.data().iter().flat_map(|v| v.to_le_bytes()).collect();
-        Ok(bytes.into())
-    })
-    .unwrap()
+        info.dtype = QuantFormat::F32;
+        info.offset = bytes.len() as u64;
+        bytes.extend(tensor.data().iter().flat_map(|v| v.to_le_bytes()));
+    }
+    load(&dense, &bytes).unwrap()
+}
+
+/// Continue the context, starting a new one after a reset.
+fn process(model: &mut Model, tokens: &[u32]) -> Vec<f32> {
+    let logits = model.forward_prefill_chunk(tokens).unwrap();
+    logits.data().to_vec()
+}
+
+/// The next generated token, by the path generation uses.
+fn decode(model: &mut Model, token: u32) -> Vec<f32> {
+    let position = model.kv_cache().position();
+    model.forward(token, position).data().to_vec()
 }
 
 fn argmax(values: &[f32]) -> u32 {
@@ -60,7 +83,7 @@ fn argmax(values: &[f32]) -> u32 {
 
 /// Follow the reference's greedy tokens. Returns how many logits are out of
 /// bounds, how many greedy tokens differ, and the largest error.
-fn compare(model: &mut Qwen35Model, kind: &str) -> (usize, usize, f32) {
+fn compare(model: &mut Model, kind: &str) -> (usize, usize, f32) {
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/qwen35/reference.json")).unwrap();
     assert_eq!(reference["promptIds"], serde_json::json!(PROMPT));
@@ -70,7 +93,8 @@ fn compare(model: &mut Qwen35Model, kind: &str) -> (usize, usize, f32) {
     let steps = run["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 16);
     let (mut misses, mut wrong_tokens, mut largest) = (0, 0, 0.0f32);
-    let mut logits = model.process(&PROMPT, 0).unwrap();
+    model.reset();
+    let mut logits = process(model, &PROMPT);
     for step in steps {
         let token = step["token"].as_u64().unwrap() as u32;
         wrong_tokens += usize::from(argmax(&logits) != token);
@@ -82,28 +106,25 @@ fn compare(model: &mut Qwen35Model, kind: &str) -> (usize, usize, f32) {
             largest = largest.max(error);
             misses += usize::from(error > absolute + relative * expected.abs());
         }
-        logits = model.process(&[token], model.context_len()).unwrap();
+        logits = decode(model, token);
     }
     (misses, wrong_tokens, largest)
 }
 
 #[test]
 fn reads_the_text_model_and_ignores_the_mtp_block() {
-    let config = read_config(&header()).unwrap();
-    use LayerKind::{Full, Linear};
-    assert_eq!(config.layers, [Linear, Linear, Linear, Full]);
+    let config = header().to_model_config().unwrap();
+    assert_eq!(config.architecture, Architecture::Qwen35);
+    assert_eq!(config.num_layers, 4);
     assert_eq!((config.vocab_size, config.hidden_dim), (128, 64));
-    assert_eq!((config.head_dim, config.rope_dim), (32, 8));
-    assert_eq!((config.key_heads, config.value_heads), (2, 4));
+    assert_eq!((config.num_kv_heads, config.head_dim), (2, 32));
 
     // The MTP block may be absent, whatever the block count says.
     let mut gguf = header();
     gguf.tensors.retain(|t| !t.name.starts_with("blk.4."));
-    let mut without = load(&gguf, &mut Cursor::new(MODEL)).unwrap();
-    assert_eq!(
-        without.process(&PROMPT, 0).unwrap(),
-        model().process(&PROMPT, 0).unwrap()
-    );
+    let mut without = load(&gguf, MODEL).unwrap();
+    let expected = process(&mut model(), &PROMPT);
+    assert_eq!(process(&mut without, &PROMPT), expected);
 }
 
 #[test]
@@ -163,86 +184,146 @@ fn assert_same_logits(actual: &[f32], expected: &[f32], quantized: bool, what: &
 #[test]
 fn logits_do_not_depend_on_how_the_prompt_is_split() {
     for (quantized, mut model) in [(true, model()), (false, dense_model())] {
-        let whole = model.process(&PROMPT, 0).unwrap();
+        let whole = process(&mut model, &PROMPT);
         for size in [1, 2, 3, 4, 5, 12] {
             model.reset();
             let mut logits = Vec::new();
             for chunk in PROMPT.chunks(size) {
-                logits = model.process(chunk, model.context_len()).unwrap();
+                logits = process(&mut model, chunk);
             }
             assert_same_logits(&logits, &whole, quantized, &format!("chunks of {size}"));
         }
+        model.reset();
+        let mut logits = Vec::new();
+        for token in PROMPT {
+            logits = decode(&mut model, token);
+        }
+        assert_same_logits(&logits, &whole, quantized, "decoded tokens");
     }
+}
+
+/// The fixture's header with another context length.
+fn with_context(tokens: u32) -> GgufFile {
+    let mut gguf = header();
+    let context = MetadataValue::Uint32(tokens);
+    gguf.metadata
+        .insert("qwen35.context_length".into(), context);
+    gguf
 }
 
 #[test]
 fn long_prompts_are_split_without_changing_the_result() {
-    let mut long = header();
-    let context = MetadataValue::Uint32(700);
-    long.metadata
-        .insert("qwen35.context_length".into(), context);
+    let long = with_context(700);
     let models = [
-        (true, load(&long, &mut Cursor::new(MODEL)).unwrap()),
+        (true, load(&long, MODEL).unwrap()),
         (false, load_dense(&long)),
     ];
     let prompt: Vec<u32> = (0..600u32).map(|i| i * i % 128).collect();
     for (quantized, mut model) in models {
-        let whole = model.process(&prompt, 0).unwrap();
+        let whole = process(&mut model, &prompt);
         model.reset();
         let mut logits = Vec::new();
         for &token in &prompt {
-            logits = model.process(&[token], model.context_len()).unwrap();
+            logits = decode(&mut model, token);
         }
         assert_same_logits(&logits, &whole, quantized, "one token at a time");
     }
 }
 
 #[test]
-fn context_is_kept_whole_or_not_at_all() {
-    let mut model = dense_model();
-    let whole = model.process(&PROMPT, 0).unwrap();
-
-    // Extending the exact context.
-    model.reset();
-    model.process(&PROMPT[..9], 0).unwrap();
-    assert_eq!(model.keep_prefix(9), 9);
-    let extended = model.process(&PROMPT[9..], 9).unwrap();
-    assert_same_logits(&extended, &whole, false, "extended prefix");
-
-    // Asking for more than there is keeps what there is.
-    assert_eq!(model.keep_prefix(50), PROMPT.len());
-
-    // Going back even one token means starting over.
-    assert_eq!(model.keep_prefix(PROMPT.len() - 1), 0);
-    assert_eq!(model.context_len(), 0);
-    assert_eq!(model.process(&PROMPT, 0).unwrap(), whole);
+fn a_full_context_forgets_the_oldest_attention_rows() {
+    // The fixture's only attention layer is its last one, so with recurrent
+    // state unaffected, dropping rows must change the result, and the size of
+    // the context must not grow.
+    let mut small = load_dense(&with_context(8));
+    let mut large = dense_model();
+    let mut state = 0;
+    for (i, token) in PROMPT.into_iter().enumerate() {
+        let (a, b) = (decode(&mut small, token), decode(&mut large, token));
+        assert!(a.iter().all(|v| v.is_finite()));
+        let difference = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
+        let difference = difference.fold(0.0f32, f32::max);
+        if i < 8 {
+            assert!(difference < 1e-4, "token {i}: {difference}");
+            state = state_bytes(&small);
+        } else {
+            assert!(difference > 1e-3, "token {i}: {difference}");
+            assert_eq!(state_bytes(&small), state);
+        }
+    }
+    // Nothing of a full context can be reused.
+    assert_eq!(small.retain_kv_prefix(&PROMPT), 0);
 }
 
 #[test]
-fn invalid_calls_leave_the_context_unchanged() {
+fn context_is_kept_whole_or_not_at_all() {
     let mut model = dense_model();
-    let whole = model.process(&PROMPT, 0).unwrap();
+    let whole = process(&mut model, &PROMPT);
+
+    // Extending the exact context.
     model.reset();
-    model.process(&PROMPT[..5], 0).unwrap();
-    assert!(model.process(&[], 5).is_err());
-    assert!(model.process(&[1], 4).is_err());
-    assert!(model.process(&[1], 6).is_err());
-    assert!(model.process(&[1, 128], 5).is_err());
-    assert!(model.process(&[1; 252], 5).is_err());
-    assert_eq!(model.context_len(), 5);
-    let rest = model.process(&PROMPT[5..], 5).unwrap();
+    process(&mut model, &PROMPT[..9]);
+    assert_eq!(model.retain_kv_prefix(&PROMPT), 9);
+    let extended = process(&mut model, &PROMPT[9..]);
+    assert_same_logits(&extended, &whole, false, "extended prefix");
+
+    // Going back even one token means starting over.
+    let mut other = PROMPT;
+    other[12] = 7;
+    assert_eq!(model.retain_kv_prefix(&other), 0);
+    assert!(model.kv_cache().is_empty());
+    assert_eq!(process(&mut model, &PROMPT), whole);
+    assert_eq!(model.truncate_kv_cache(PROMPT.len() - 1), 0);
+    assert_eq!(process(&mut model, &PROMPT), whole);
+}
+
+#[test]
+fn prompts_that_do_not_fit_leave_the_context_unchanged() {
+    let mut model = dense_model();
+    let whole = process(&mut model, &PROMPT);
+    model.reset();
+    process(&mut model, &PROMPT[..5]);
+    assert!(model.forward_prefill_chunk(&[]).is_err());
+    assert!(model.forward_prefill_chunk(&[1; 252]).is_err());
+    let rest = process(&mut model, &PROMPT[5..]);
     assert_same_logits(&rest, &whole, false, "after refused calls");
+}
+
+fn state_bytes(model: &Model) -> u64 {
+    model.weights().graph.as_ref().unwrap().state_bytes()
 }
 
 #[test]
 fn only_the_attention_layers_grow_with_the_context() {
-    let mut model = model();
+    let mut model = load(&with_context(9), MODEL).unwrap();
     // Three layers of 3 stored convolution rows (256 wide) and 4 heads of 32².
     let recurrent = 3 * (3 * 256 + 4 * 32 * 32) * 4;
-    assert_eq!(model.state_bytes(), recurrent);
-    model.process(&PROMPT, 0).unwrap();
-    // One layer of keys and values, two 32-wide KV heads.
-    assert_eq!(model.state_bytes(), recurrent + 13 * 2 * 2 * 32 * 4);
+    assert_eq!(state_bytes(&model), recurrent);
+    process(&mut model, &PROMPT[..2]);
+    // One layer of keys and values, two 32-wide KV heads, 9 tokens at most.
+    assert_eq!(state_bytes(&model), recurrent + 9 * 2 * 2 * 32 * 4);
+}
+
+#[test]
+fn every_loading_path_builds_the_same_model() {
+    let gguf = header();
+    let config = gguf.to_model_config().unwrap();
+    let mut reader = Cursor::new(MODEL);
+    let expected = process(&mut model(), &PROMPT);
+    let (weights, _) = load_model_weights_with_raw(&gguf, &mut reader).unwrap();
+    let logits = process(&mut Model::new(config.clone(), weights), &PROMPT);
+    assert_eq!(logits, expected);
+
+    let mapped = load_model_weights_zero_copy(&gguf, Arc::new(MODEL)).unwrap();
+    assert!(mapped.raw_layers.is_none());
+    let logits = process(&mut Model::new(config.clone(), mapped.weights), &PROMPT);
+    assert_eq!(logits, expected);
+
+    // Everything as f32: only activation rounding differs.
+    let weights = load_model_weights(&gguf, &mut reader).unwrap();
+    let logits = process(&mut Model::new(config, weights), &PROMPT);
+    let dense = process(&mut dense_model(), &PROMPT);
+    assert_eq!(logits, dense);
 }
 
 #[test]
@@ -324,7 +405,7 @@ fn malformed_metadata_is_refused() {
         ];
         let mut gguf = header();
         gguf.metadata.remove(key);
-        let loaded = read_config(&gguf).is_ok();
+        let loaded = gguf.to_model_config().is_ok();
         // Without the MTP count the fifth block is an unexpected text layer.
         let expected = optional[1..].contains(&key.as_str());
         assert_eq!(loaded, expected, "without {key}");
@@ -345,7 +426,7 @@ fn malformed_tensors_are_refused() {
             let mut gguf = header();
             let at = gguf.tensors.iter().position(|t| &t.name == name).unwrap();
             edit(&mut gguf, at);
-            load(&gguf, &mut Cursor::new(MODEL)).is_err()
+            load(&gguf, MODEL).is_err()
         };
         assert!(change(|g, i| drop(g.tensors.remove(i))), "missing {name}");
         assert!(change(|g, i| g.tensors[i].dimensions[0] += 32), "{name}");
@@ -369,7 +450,7 @@ fn malformed_tensors_are_refused() {
         .clone();
     extra.name = "blk.3.attn_q.bias".into();
     gguf.tensors.push(extra);
-    let error = load(&gguf, &mut Cursor::new(MODEL)).err().unwrap();
+    let error = load(&gguf, MODEL).err().unwrap();
     assert!(error.to_string().contains("unexpected tensor"), "{error}");
 }
 
@@ -378,7 +459,7 @@ fn damaged_files_give_errors_instead_of_panics() {
     let try_load = |bytes: &[u8]| {
         let mut reader = Cursor::new(bytes);
         let gguf = GgufFile::parse_header(&mut reader)?;
-        load(&gguf, &mut reader)
+        load(&gguf, bytes)
     };
     for len in (0..MODEL.len()).step_by(1499) {
         assert!(try_load(&MODEL[..len]).is_err(), "truncated to {len}");
@@ -395,9 +476,7 @@ fn damaged_files_give_errors_instead_of_panics() {
         let at = next() % header_len;
         bytes[at] = next() as u8;
         if let Ok(mut model) = try_load(&bytes) {
-            if model.config().max_seq_len >= 3 {
-                let _ = model.process(&[1, 2, 3], 0);
-            }
+            let _ = model.forward_prefill_chunk(&[1, 2, 3]);
         }
         bytes[at] = MODEL[at];
     }
@@ -413,7 +492,10 @@ fn real_model_matches_llama_cpp() {
     let path = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
     let mut file = std::io::BufReader::new(std::fs::File::open(path("QWEN35_GGUF")).unwrap());
     let gguf = GgufFile::parse_header(&mut file).unwrap();
-    let mut model = load(&gguf, &mut file).unwrap();
+    let mut config = gguf.to_model_config().unwrap();
+    config.max_seq_len = 512;
+    let (weights, _) = load_model_weights_with_raw(&gguf, &mut file).unwrap();
+    let mut model = Model::new(config, weights);
     let reference = std::fs::read_to_string(path("QWEN35_REFERENCE")).unwrap();
     let reference: serde_json::Value = serde_json::from_str(&reference).unwrap();
     let bound = |name: &str| reference["tolerance"][name].as_f64().unwrap() as f32;
@@ -421,7 +503,7 @@ fn real_model_matches_llama_cpp() {
     for run in reference["runs"].as_array().unwrap() {
         let ids: Vec<u32> = serde_json::from_value(run["promptIds"].clone()).unwrap();
         model.reset();
-        let mut logits = model.process(&ids, 0).unwrap();
+        let mut logits = process(&mut model, &ids);
         let mut largest = 0.0f32;
         for (i, step) in run["steps"].as_array().unwrap().iter().enumerate() {
             let token = step["token"].as_u64().unwrap() as u32;
@@ -437,7 +519,7 @@ fn real_model_matches_llama_cpp() {
                 );
             }
             assert_eq!(argmax(&logits), token, "step {i}");
-            logits = model.process(&[token], model.context_len()).unwrap();
+            logits = decode(&mut model, token);
         }
         println!("{} prompt tokens, largest error {largest}", ids.len());
     }

@@ -8,21 +8,22 @@
 //! weights is refused instead of giving wrong output.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
 
 use flare_core::arch::qwen35::{
     FullAttention, LayerKind, LinearAttention, Matrix, Mixer, Qwen35Config, Qwen35Layer,
     Qwen35Model, Qwen35Weights,
 };
-use flare_core::weight_bytes::WeightBytes;
+use flare_core::config::{Architecture, ModelConfig};
+use flare_core::model::{ModelWeights, RawWeight};
+use flare_core::tensor::Tensor;
 
+use super::StateSize;
 use crate::gguf::{
-    can_pack_for_cpu, dequantize_tensor, has_cpu_kernel, pack_for_cpu, GgufError, GgufFile,
-    MetadataValue, TensorInfo,
+    can_pack_for_cpu, dequantize_tensor, GgufError, GgufFile, MetadataValue, TensorInfo,
 };
 
 /// The value of `general.architecture`.
-pub const ARCHITECTURE: &str = "qwen35";
+pub(super) const ARCHITECTURE: &str = "qwen35";
 
 const LINEAR_TENSORS: [&str; 9] = [
     "attn_qkv.weight",
@@ -238,6 +239,54 @@ fn check_tensor(
     dequantize_tensor(&[], info.dtype, 0).map(|_| ())
 }
 
+/// Refuse sizes no address space holds, so that readers can compute with them.
+fn check_extent(gguf: &GgufFile, info: &TensorInfo) -> Result<(), GgufError> {
+    let limit = isize::MAX as u64 / size_of::<f32>() as u64;
+    info.dimensions
+        .iter()
+        .try_fold(1u64, |n, &d| n.checked_mul(d))
+        .filter(|&n| n <= limit)
+        .and_then(|_| gguf.tensor_data_offset.checked_add(info.offset))
+        .and_then(|start| start.checked_add(info.byte_size()))
+        .map(|_| ())
+        .ok_or_else(|| invalid(format!("{} lies outside any file", info.name)))
+}
+
+/// The model as the rest of Flare sees it, after checking the whole header.
+pub(super) fn config(gguf: &GgufFile) -> Result<ModelConfig, GgufError> {
+    let config = read_config(gguf)?;
+    Ok(ModelConfig {
+        architecture: Architecture::Qwen35,
+        vocab_size: config.vocab_size,
+        hidden_dim: config.hidden_dim,
+        intermediate_dim: config.intermediate_dim,
+        num_layers: config.layers.len(),
+        num_heads: config.num_heads,
+        num_kv_heads: config.num_kv_heads,
+        head_dim: config.head_dim,
+        max_seq_len: config.max_seq_len,
+        rope_theta: config.rope_theta,
+        rms_norm_eps: config.rms_norm_eps,
+        ..ModelConfig::default()
+    })
+}
+
+/// Every matrix a CPU kernel can read, including those of MTP blocks: they are
+/// not used, but some loaders read every tensor and f32 copies are larger.
+pub(super) fn packed_tensors(gguf: &GgufFile) -> HashSet<String> {
+    let packable = gguf.tensors.iter().filter(|t| can_pack_for_cpu(t));
+    packable.map(|t| t.name.clone()).collect()
+}
+
+pub(super) fn state_size(gguf: &GgufFile) -> Result<StateSize, GgufError> {
+    let config = read_config(gguf)?;
+    let full = config.layers.iter().filter(|&&k| k == LayerKind::Full);
+    Ok(StateSize {
+        kv_layers: full.count() as u64,
+        fixed_bytes: config.recurrent_bytes(),
+    })
+}
+
 /// Read the model's dimensions and check the whole header: every tensor the
 /// model needs is present with the right shape and a readable format, and
 /// there is none it does not know.
@@ -245,7 +294,7 @@ fn check_tensor(
 /// # Errors
 ///
 /// Returns an error for malformed or unsupported files.
-pub fn read_config(gguf: &GgufFile) -> Result<Qwen35Config, GgufError> {
+fn read_config(gguf: &GgufFile) -> Result<Qwen35Config, GgufError> {
     match gguf.architecture() {
         Some(ARCHITECTURE) => {}
         Some(other) => return Err(GgufError::UnsupportedArchitecture(other.to_string())),
@@ -255,6 +304,7 @@ pub fn read_config(gguf: &GgufFile) -> Result<Qwen35Config, GgufError> {
 
     let mut tensors: HashMap<&str, &TensorInfo> = HashMap::new();
     for info in &gguf.tensors {
+        check_extent(gguf, info)?;
         if tensors.insert(&info.name, info).is_some() {
             return Err(invalid(format!("duplicate tensor {}", info.name)));
         }
@@ -342,124 +392,90 @@ pub fn read_config(gguf: &GgufFile) -> Result<Qwen35Config, GgufError> {
     Ok(config)
 }
 
-/// Load the model, reading one tensor at a time.
-///
-/// # Errors
-///
-/// Returns an error for malformed or unsupported files and failed reads.
-pub fn load<R: Read + Seek>(gguf: &GgufFile, reader: &mut R) -> Result<Qwen35Model, GgufError> {
-    // Compare sizes with the file before allocating anything for them.
-    let end = reader.seek(SeekFrom::End(0))?;
-    load_with(gguf, |info| {
-        let (start, len) = tensor_range(gguf, info, end)?;
-        let mut bytes = vec![0u8; len];
-        reader.seek(SeekFrom::Start(start))?;
-        reader.read_exact(&mut bytes)?;
-        Ok(bytes.into())
-    })
-}
-
-/// Start and length of a tensor's data in a file of `end` bytes.
-fn tensor_range(gguf: &GgufFile, info: &TensorInfo, end: u64) -> Result<(u64, usize), GgufError> {
-    let truncated = || invalid(format!("{} lies outside the file", info.name));
-    info.dimensions
-        .iter()
-        .try_fold(1u64, |n, &d| n.checked_mul(d))
-        .ok_or_else(truncated)?;
-    let len = info.byte_size();
-    let start = gguf
-        .tensor_data_offset
-        .checked_add(info.offset)
-        .filter(|start| start.checked_add(len).is_some_and(|stop| stop <= end))
-        .ok_or_else(truncated)?;
-    Ok((start, usize::try_from(len).map_err(|_| truncated())?))
-}
-
-/// Load the model from any source of tensor bytes, such as a memory map.
-///
-/// # Errors
-///
-/// Returns an error for malformed or unsupported files, and any error `read`
-/// returns.
-pub fn load_with(
+/// Build the model from its loaded tensors, which are taken out of the maps.
+pub(super) fn assemble(
     gguf: &GgufFile,
-    mut read: impl FnMut(&TensorInfo) -> Result<WeightBytes, GgufError>,
-) -> Result<Qwen35Model, GgufError> {
+    dense: &mut HashMap<String, Tensor>,
+    packed: &mut HashMap<String, RawWeight>,
+) -> Result<ModelWeights, GgufError> {
     let config = read_config(gguf)?;
-    let mut fetch = |name: &str| {
-        let info = gguf
-            .find_tensor(name)
-            .ok_or_else(|| GgufError::TensorNotFound(name.to_string()))?;
-        let bytes = read(info)?;
-        if bytes.len() as u64 != info.byte_size() {
-            return Err(invalid(format!("{name} has the wrong number of bytes")));
-        }
-        Ok((info, bytes))
-    };
+    let mut tensors = Tensors { dense, packed };
     let mut layers = Vec::with_capacity(config.layers.len());
     for (i, kind) in config.layers.iter().enumerate() {
         let name = |rest: &str| format!("blk.{i}.{rest}");
         let mixer = match kind {
             LayerKind::Linear => Mixer::Linear(LinearAttention {
-                qkv: matrix(fetch(&name("attn_qkv.weight"))?)?,
-                gate: matrix(fetch(&name("attn_gate.weight"))?)?,
-                conv: values(fetch(&name("ssm_conv1d.weight"))?)?,
-                a: values(fetch(&name("ssm_a"))?)?,
-                dt: values(fetch(&name("ssm_dt.bias"))?)?,
-                alpha: matrix(fetch(&name("ssm_alpha.weight"))?)?,
-                beta: matrix(fetch(&name("ssm_beta.weight"))?)?,
-                norm: values(fetch(&name("ssm_norm.weight"))?)?,
-                output: matrix(fetch(&name("ssm_out.weight"))?)?,
+                qkv: tensors.matrix(&name("attn_qkv.weight"))?,
+                gate: tensors.matrix(&name("attn_gate.weight"))?,
+                conv: tensors.values(&name("ssm_conv1d.weight"))?,
+                a: tensors.values(&name("ssm_a"))?,
+                dt: tensors.values(&name("ssm_dt.bias"))?,
+                alpha: tensors.matrix(&name("ssm_alpha.weight"))?,
+                beta: tensors.matrix(&name("ssm_beta.weight"))?,
+                norm: tensors.values(&name("ssm_norm.weight"))?,
+                output: tensors.matrix(&name("ssm_out.weight"))?,
             }),
             LayerKind::Full => Mixer::Full(FullAttention {
-                query_gate: matrix(fetch(&name("attn_q.weight"))?)?,
-                key: matrix(fetch(&name("attn_k.weight"))?)?,
-                value: matrix(fetch(&name("attn_v.weight"))?)?,
-                query_norm: values(fetch(&name("attn_q_norm.weight"))?)?,
-                key_norm: values(fetch(&name("attn_k_norm.weight"))?)?,
-                output: matrix(fetch(&name("attn_output.weight"))?)?,
+                query_gate: tensors.matrix(&name("attn_q.weight"))?,
+                key: tensors.matrix(&name("attn_k.weight"))?,
+                value: tensors.matrix(&name("attn_v.weight"))?,
+                query_norm: tensors.values(&name("attn_q_norm.weight"))?,
+                key_norm: tensors.values(&name("attn_k_norm.weight"))?,
+                output: tensors.matrix(&name("attn_output.weight"))?,
             }),
         };
         layers.push(Qwen35Layer {
-            input_norm: values(fetch(&name("attn_norm.weight"))?)?,
+            input_norm: tensors.values(&name("attn_norm.weight"))?,
             mixer,
-            post_norm: values(fetch(&name("post_attention_norm.weight"))?)?,
-            ffn_gate: matrix(fetch(&name("ffn_gate.weight"))?)?,
-            ffn_up: matrix(fetch(&name("ffn_up.weight"))?)?,
-            ffn_down: matrix(fetch(&name("ffn_down.weight"))?)?,
+            post_norm: tensors.values(&name("post_attention_norm.weight"))?,
+            ffn_gate: tensors.matrix(&name("ffn_gate.weight"))?,
+            ffn_up: tensors.matrix(&name("ffn_up.weight"))?,
+            ffn_down: tensors.matrix(&name("ffn_down.weight"))?,
         });
     }
     let weights = Qwen35Weights {
-        token_embedding: matrix(fetch("token_embd.weight")?)?,
+        token_embedding: tensors.matrix("token_embd.weight")?,
         layers,
-        output_norm: values(fetch("output_norm.weight")?)?,
+        output_norm: tensors.values("output_norm.weight")?,
         output: match gguf.find_tensor("output.weight") {
-            Some(_) => Some(matrix(fetch("output.weight")?)?),
+            Some(_) => Some(tensors.matrix("output.weight")?),
             None => None,
         },
     };
-    Qwen35Model::new(config, weights).map_err(|e| invalid(e.to_string()))
+    let model = Qwen35Model::new(config, weights).map_err(|e| invalid(e.to_string()))?;
+    Ok(ModelWeights::from_graph(Box::new(model)))
 }
 
-fn values((info, bytes): (&TensorInfo, WeightBytes)) -> Result<Vec<f32>, GgufError> {
-    dequantize_tensor(&bytes, info.dtype, info.numel() as usize)
+/// The loaded tensors of a file.
+struct Tensors<'a> {
+    dense: &'a mut HashMap<String, Tensor>,
+    packed: &'a mut HashMap<String, RawWeight>,
 }
 
-/// Keep the file's bytes when a CPU kernel reads them. Other quantized formats
-/// become Q8_0; F32, F16 and BF16 become f32.
-fn matrix((info, bytes): (&TensorInfo, WeightBytes)) -> Result<Matrix, GgufError> {
-    if !can_pack_for_cpu(info) {
-        return Ok(Matrix::Dense {
-            data: values((info, bytes))?,
-            rows: info.dimensions[1] as usize,
-            cols: info.dimensions[0] as usize,
-        });
+impl Tensors<'_> {
+    fn values(&mut self, name: &str) -> Result<Vec<f32>, GgufError> {
+        let tensor = self.dense.remove(name);
+        let tensor = tensor.ok_or_else(|| GgufError::TensorNotFound(name.to_string()))?;
+        Ok(tensor.into_data())
     }
-    if !has_cpu_kernel(info.dtype) {
-        return Ok(Matrix::Packed(pack_for_cpu(info, bytes.to_vec())?));
+
+    /// The packed matrix if the loader kept it, else its f32 values.
+    fn matrix(&mut self, name: &str) -> Result<Matrix, GgufError> {
+        if let Some(weight) = self.packed.remove(name) {
+            // Some loaders also keep the bytes of matrices without a kernel.
+            if self.dense.get(name).is_none_or(|t| t.data().is_empty()) {
+                return Ok(Matrix::Packed(weight));
+            }
+        }
+        let tensor = self.dense.remove(name);
+        let tensor = tensor.ok_or_else(|| GgufError::TensorNotFound(name.to_string()))?;
+        let &[cols, rows] = tensor.shape() else {
+            return Err(invalid(format!("{name} is not a matrix")));
+        };
+        Ok(Matrix::Dense {
+            data: tensor.into_data(),
+            rows,
+            cols,
+        })
     }
-    // Attach the bytes afterwards, so that a memory-mapped tensor is not copied.
-    let mut weight = pack_for_cpu(info, Vec::new())?;
-    weight.data = bytes;
-    Ok(Matrix::Packed(weight))
 }

@@ -19,9 +19,11 @@
 //! `src/models/delta-net-base.cpp`, `ggml_compute_forward_gated_delta_net`).
 //!
 //! `S` and the convolution history hold every past token folded together, so
-//! tokens cannot be removed again. [`Qwen35Model::keep_prefix`] therefore keeps
-//! either the whole context or nothing.
+//! tokens cannot be removed again. `keep_prefix` therefore keeps either the
+//! whole context or nothing. When the context is longer than `max_seq_len`, full
+//! attention drops its oldest token for each new one; the recurrent state goes on.
 
+use super::ArchGraph;
 use crate::attention::{axpy, causal_attention, dot, scale_in_place, AttentionShape};
 use crate::error::ModelError;
 use crate::model::packed::{dequant_packed_row_into, packed_cols, packed_row_bytes};
@@ -94,13 +96,13 @@ impl Qwen35Config {
         {
             return bad("every dimension must be positive");
         }
-        if self.num_heads % self.num_kv_heads != 0 {
+        if self.num_heads % self.num_kv_heads > 0 {
             return bad("attention heads must be a multiple of KV heads");
         }
-        if self.value_heads % self.key_heads != 0 {
+        if self.value_heads % self.key_heads > 0 {
             return bad("value heads must be a multiple of key heads");
         }
-        if self.rope_dim % 2 != 0 || self.rope_dim > self.head_dim {
+        if self.rope_dim % 2 > 0 || self.rope_dim > self.head_dim {
             return bad("the rotary part must be even and fit in the head");
         }
         if self.state_dim > MAX_STATE_DIM {
@@ -118,7 +120,7 @@ impl Qwen35Config {
                 .and_then(|n| n.checked_mul(2)),
             self.checked_conv_dim()
                 .and_then(|n| n.checked_mul(self.conv_kernel)),
-            self.checked_recurrent_floats(),
+            self.checked_recurrent_bytes(),
         ];
         if sizes.contains(&None) {
             return bad("dimensions overflow");
@@ -133,7 +135,7 @@ impl Qwen35Config {
             .checked_mul(self.state_dim)
     }
 
-    fn checked_recurrent_floats(&self) -> Option<usize> {
+    fn checked_recurrent_bytes(&self) -> Option<usize> {
         let conv = self
             .checked_conv_dim()?
             .checked_mul(self.conv_kernel.checked_sub(1)?)?;
@@ -160,20 +162,10 @@ impl Qwen35Config {
         self.value_heads * self.state_dim
     }
 
-    /// Bytes of context state after `tokens` tokens. The recurrent part does
-    /// not depend on `tokens`. Saturates instead of overflowing.
-    pub fn state_bytes(&self, tokens: usize) -> u64 {
-        let recurrent = self.checked_recurrent_floats().unwrap_or(usize::MAX) as u64;
-        let attention = [
-            self.count(LayerKind::Full),
-            tokens,
-            2 * size_of::<f32>(),
-            self.num_kv_heads,
-            self.head_dim,
-        ]
-        .iter()
-        .fold(1u64, |acc, &n| acc.saturating_mul(n as u64));
-        recurrent.saturating_add(attention)
+    /// Bytes of recurrent state, which do not depend on the context length.
+    pub fn recurrent_bytes(&self) -> u64 {
+        self.checked_recurrent_bytes()
+            .map_or(u64::MAX, |bytes| bytes as u64)
     }
 }
 
@@ -303,10 +295,9 @@ enum LayerState {
         /// weights that produce output `j` (llama.cpp's transposed layout).
         s: Vec<f32>,
     },
-    Full {
-        keys: Vec<f32>,
-        values: Vec<f32>,
-    },
+    /// One row per token. Once `max_seq_len` rows are used, a new token
+    /// replaces the oldest one.
+    Full { keys: Vec<f32>, values: Vec<f32> },
 }
 
 /// A Qwen3.5 text model with its context.
@@ -317,6 +308,7 @@ pub struct Qwen35Model {
     kernels: Vec<Vec<f32>>,
     inv_freqs: Vec<f32>,
     state: Vec<LayerState>,
+    /// Tokens processed since the last reset, which may exceed `max_seq_len`.
     len: usize,
 }
 
@@ -370,104 +362,6 @@ impl Qwen35Model {
         })
     }
 
-    pub fn config(&self) -> &Qwen35Config {
-        &self.config
-    }
-
-    /// Tokens processed since the last reset.
-    pub fn context_len(&self) -> usize {
-        self.len
-    }
-
-    /// Forget the whole context.
-    pub fn reset(&mut self) {
-        for state in &mut self.state {
-            match state {
-                LayerState::Linear { history, s } => {
-                    history.fill(0.0);
-                    s.fill(0.0);
-                }
-                LayerState::Full { keys, values } => {
-                    keys.clear();
-                    values.clear();
-                }
-            }
-        }
-        self.len = 0;
-    }
-
-    /// Keep the first `tokens` tokens of the context and return how many were
-    /// really kept: all of them when nothing has to be dropped, otherwise 0
-    /// after a reset, because the recurrent state cannot go back.
-    pub fn keep_prefix(&mut self, tokens: usize) -> usize {
-        if tokens < self.len {
-            self.reset();
-        }
-        self.len
-    }
-
-    /// Bytes the context occupies now.
-    pub fn state_bytes(&self) -> u64 {
-        self.config.state_bytes(self.len)
-    }
-
-    /// Process `tokens`, which continue the context at position `start`, and
-    /// return the logits after the last one.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error, leaving the context unchanged, for an empty input, a
-    /// `start` that is not the current context length, a token outside the
-    /// vocabulary, or more tokens than the context holds.
-    pub fn process(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>, ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::InvalidConfig(
-                "no tokens to process".to_string(),
-            ));
-        }
-        if start != self.len {
-            return Err(ModelError::InvalidConfig(format!(
-                "tokens start at position {start}, but the context holds {}",
-                self.len
-            )));
-        }
-        let end = start.saturating_add(tokens.len());
-        if end > self.config.max_seq_len {
-            return Err(ModelError::ContextLengthExceeded {
-                current: end,
-                max: self.config.max_seq_len,
-            });
-        }
-        if let Some(token) = tokens
-            .iter()
-            .find(|&&t| t as usize >= self.config.vocab_size)
-        {
-            return Err(ModelError::InvalidConfig(format!(
-                "token {token} is outside the vocabulary of {}",
-                self.config.vocab_size
-            )));
-        }
-        let dim = self.config.hidden_dim;
-        let mut last = vec![0.0; dim];
-        for batch in tokens.chunks(MAX_BATCH) {
-            let hidden = self.hidden_states(batch);
-            last.copy_from_slice(&hidden[hidden.len() - dim..]);
-        }
-        let mut normed = vec![0.0; dim];
-        rmsnorm_into(
-            &last,
-            &self.weights.output_norm,
-            self.config.rms_norm_eps,
-            &mut normed,
-        );
-        let head = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.token_embedding);
-        Ok(head.apply(&normed, 1))
-    }
-
     /// Run every layer over one batch and advance the context.
     fn hidden_states(&mut self, tokens: &[u32]) -> Vec<f32> {
         let config = &self.config;
@@ -506,6 +400,73 @@ impl Qwen35Model {
         }
         self.len += batch;
         x
+    }
+}
+
+impl ArchGraph for Qwen35Model {
+    fn allocate(&mut self, max_seq_len: usize) {
+        self.config.max_seq_len = max_seq_len.max(1);
+        self.reset();
+    }
+
+    /// # Panics
+    ///
+    /// Panics if a token is outside the vocabulary, like the shared graph.
+    fn forward(&mut self, tokens: &[u32], start: usize) -> Vec<f32> {
+        debug_assert_eq!(start, self.len, "chunks must continue the context");
+        let dim = self.config.hidden_dim;
+        let mut last = vec![0.0; dim];
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            // With a full context every token attends to a different window.
+            let room = self.config.max_seq_len.saturating_sub(self.len);
+            let (batch, later) = rest.split_at(rest.len().min(room.clamp(1, MAX_BATCH)));
+            let hidden = self.hidden_states(batch);
+            last.copy_from_slice(&hidden[hidden.len() - dim..]);
+            rest = later;
+        }
+        let normed = norm_rows(&last, &self.weights.output_norm, self.config.rms_norm_eps);
+        let head = self.weights.output.as_ref();
+        head.unwrap_or(&self.weights.token_embedding)
+            .apply(&normed, 1)
+    }
+
+    fn reset(&mut self) {
+        for state in &mut self.state {
+            match state {
+                LayerState::Linear { history, s } => {
+                    history.fill(0.0);
+                    s.fill(0.0);
+                }
+                LayerState::Full { keys, values } => {
+                    keys.clear();
+                    values.clear();
+                }
+            }
+        }
+        self.len = 0;
+    }
+
+    /// Everything or nothing: the recurrent state cannot go back.
+    fn keep_prefix(&mut self, len: usize) -> usize {
+        let current = self.len.min(self.config.max_seq_len);
+        if len < current {
+            self.reset();
+            return 0;
+        }
+        current
+    }
+
+    fn state_bytes(&self) -> u64 {
+        let floats: usize = self
+            .state
+            .iter()
+            .map(|state| match state {
+                LayerState::Linear { history, s } => history.capacity() + s.capacity(),
+                LayerState::Full { keys, values } => keys.capacity() + values.capacity(),
+            })
+            .sum();
+        (floats * size_of::<f32>()) as u64
     }
 }
 
@@ -616,17 +577,20 @@ fn linear_attention(
     kernel: &[f32],
     x: &[f32],
     batch: usize,
-    history: &mut Vec<f32>,
+    history: &mut [f32],
     s: &mut [f32],
 ) -> Vec<f32> {
     let (d, heads, eps) = (config.state_dim, config.value_heads, config.rms_norm_eps);
     let (conv_dim, inner) = (config.conv_dim(), config.inner_dim());
 
     // Convolve each channel over the stored rows followed by the new ones.
-    history.extend_from_slice(&w.qkv.apply(x, batch));
+    let projected = w.qkv.apply(x, batch);
+    let mut rows = Vec::with_capacity(history.len() + projected.len());
+    rows.extend_from_slice(history);
+    rows.extend_from_slice(&projected);
     let mut raw = vec![0.0; batch * conv_dim];
     for (t, out) in raw.chunks_exact_mut(conv_dim).enumerate() {
-        let window = &history[t * conv_dim..];
+        let window = &rows[t * conv_dim..];
         for (weights, row) in kernel
             .chunks_exact(conv_dim)
             .zip(window.chunks_exact(conv_dim))
@@ -636,7 +600,7 @@ fn linear_attention(
             }
         }
     }
-    history.drain(..batch * conv_dim);
+    history.copy_from_slice(&rows[batch * conv_dim..]);
     let mut qkv = vec![0.0; raw.len()];
     silu_mul_into(&raw, &vec![1.0; raw.len()], &mut qkv);
     let key_end = 2 * config.key_heads * d;
@@ -712,6 +676,25 @@ struct PastTokens<'a> {
     values: &'a mut Vec<f32>,
 }
 
+/// Store the rows of the tokens at `start..`. They fit, or it is a single token
+/// that replaces the oldest one: attention from one token does not depend on
+/// the order of the rows.
+fn store_rows(stored: &mut Vec<f32>, new: &[f32], start: usize, width: usize, max_rows: usize) {
+    let limit = max_rows.saturating_mul(width);
+    if stored.len() + new.len() > limit {
+        let oldest = start % max_rows * width;
+        stored[oldest..oldest + width].copy_from_slice(new);
+        return;
+    }
+    let needed = stored.len() + new.len();
+    if needed > stored.capacity() {
+        // Grow in steps, but never past what the context can use.
+        let target = (2 * needed).max(MAX_BATCH * width).min(limit);
+        stored.reserve_exact(target - stored.len());
+    }
+    stored.extend_from_slice(new);
+}
+
 fn full_attention(
     config: &Qwen35Config,
     w: &FullAttention,
@@ -734,13 +717,14 @@ fn full_attention(
     let mut k = norm_rows(&w.key.apply(x, batch), &w.key_norm, eps);
     rotate(&mut q, q_dim, hd, start, inv_freqs);
     rotate(&mut k, config.num_kv_heads * hd, hd, start, inv_freqs);
-    past.keys.extend_from_slice(&k);
-    past.values.extend_from_slice(&w.value.apply(x, batch));
+    let (kv_dim, max) = (config.num_kv_heads * hd, config.max_seq_len);
+    store_rows(past.keys, &k, start, kv_dim, max);
+    store_rows(past.values, &w.value.apply(x, batch), start, kv_dim, max);
 
     let mut out = vec![0.0; batch * q_dim];
     let shape = AttentionShape {
         n_q: batch,
-        n_kv: start + batch,
+        n_kv: past.keys.len() / kv_dim,
         num_heads: config.num_heads,
         num_kv_heads: config.num_kv_heads,
         head_dim: hd,

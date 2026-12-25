@@ -448,6 +448,14 @@ fn build_report(
     let mut warnings = Vec::new();
     let browser = options.target == Target::Browser;
 
+    // A model with its own graph keeps these matrices packed, and each of the
+    // others as f32. An invalid one is reported with the architecture below.
+    let own_packed = crate::arch::packed_tensors(gguf).ok().flatten();
+    let is_matmul = |name: &str| match &own_packed {
+        Some(packed) => packed.contains(name),
+        None => is_matmul(name),
+    };
+
     // Tensor table: validate bounds and tally formats.
     let mut names = HashSet::with_capacity(gguf.tensors.len());
     let mut by_format: BTreeMap<String, FormatUsage> = BTreeMap::new();
@@ -523,7 +531,7 @@ fn build_report(
             }
         }
     }
-    if !has_output {
+    if !has_output && own_packed.is_none() {
         // Tied head: the loader clones the embedding.
         f32_bytes = f32_bytes.saturating_add(embedding_f32);
     }
@@ -659,6 +667,12 @@ fn build_report(
                 "Qwen3 on WebGPU is new and tested only on Apple GPUs and software adapters",
             );
         }
+        if config.architecture == Architecture::Qwen35 {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                "Qwen3.5 WebGPU execution is unsupported; select backend: cpu",
+            );
+        }
         if config.architecture == Architecture::Qwen2 {
             webgpu.downgrade(
                 SupportLevel::Unsupported,
@@ -718,7 +732,12 @@ fn build_report(
         .as_ref()
         .map_or(trained_context.unwrap_or(2048), |c| {
             let ctx = c.max_seq_len as u64;
-            if browser && matches!(c.architecture, Architecture::Qwen3 | Architecture::Granite) {
+            if browser
+                && matches!(
+                    c.architecture,
+                    Architecture::Qwen3 | Architecture::Qwen35 | Architecture::Granite
+                )
+            {
                 ctx.min(512)
             } else {
                 ctx
@@ -752,6 +771,8 @@ fn build_report(
     let mut memory = None;
     let mut recommendation = None;
     if let (Some(dims), false) = (&dimensions, truncated) {
+        let state = crate::arch::state_size(gguf)?;
+        let fixed_state = state.as_ref().map_or(0, |s| s.fixed_bytes);
         let default_budget = if browser { 2 << 30 } else { 16 << 30 };
         let gpu = (webgpu.status != SupportLevel::Unsupported).then(|| GpuPlanInput {
             upload_bytes: raw_bytes,
@@ -767,9 +788,10 @@ fn build_report(
         let input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
-            resident_f32_bytes: f32_bytes,
+            resident_f32_bytes: f32_bytes.saturating_add(fixed_state),
             shape: ModelShape {
-                num_layers: dims.layers,
+                // Used only for the size of the K/V cache.
+                num_layers: state.map_or(dims.layers, |s| s.kv_layers),
                 num_heads: dims.heads,
                 num_kv_heads: dims.kv_heads,
                 head_dim: dims.head_dim,
