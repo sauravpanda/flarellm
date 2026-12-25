@@ -310,6 +310,10 @@ impl Tokenizer for Gemma4Tokenizer {
         Ok(String::from_utf8_lossy(&self.decode_bytes(tokens)?).into_owned())
     }
 
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        Self::decode_bytes(self, tokens)
+    }
+
     fn vocab_size(&self) -> usize {
         self.tokens.len()
     }
