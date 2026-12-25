@@ -21,7 +21,7 @@ python3 benchmarks/experiment_stats.py
 | 6 | Does Flare give the same answers as llama.cpp? | Yes on 22 of 22 tokens, and 31 of 32 decisions | Good, small set |
 | 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
 | 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
-| 9 | Did new browser code for 4-bit models help? | **Yes.** They read and write about 1.9× faster | Strong |
+| 9 | Did new browser code for 4-bit models help? | **Yes.** Reading is about 1.9× faster and writing about 2.5×, close to 8-bit speed | Strong |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -282,9 +282,22 @@ is rounding: the new code adds the same numbers in another order when it reads
 several tokens together. The old engine also changes that answer when it reads the
 same prompt one token at a time. Read that way, old and new match on all 120 tokens.
 
-**What is left.** A shorter check of six rounds puts 4-bit at about 0.9× of 8-bit
-speed for reading and 0.57× for writing. It was 0.46× and 0.31×. The rest of the gap
-is in the main 4-bit format, Q4_K.
+**Second step.** We then rewrote the code for the main 4-bit format, Q4_K. The old
+code added up the same input numbers again for every row, and the new code does it
+once. Writing became another **1.36×** faster (1.34–1.38). Reading stayed the same
+(0.98–1.01), as expected, because it doesn't use this code. On the same three
+questions two answers were again identical, and the third changed at its 29th token,
+also from rounding.
+
+**Where 4-bit stands now**, against the 8-bit model, over ten more rounds:
+
+| Test | Before | After both steps | 95% CI |
+|---|---:|---:|---:|
+| Read 64 tokens | 0.46× | **0.91×** | 0.90–0.91 |
+| Write 16 tokens | 0.31× | **0.80×** | 0.78–0.81 |
+
+So 4-bit is still a little slower than 8-bit in the browser engine, and uses 29% less
+memory.
 
 ## How the statistics work
 
@@ -326,4 +339,4 @@ is in the main 4-bit format, Q4_K.
 | 6 | [QWEN3.md](../QWEN3.md), "Reference results", and [BENCHMARKS.md](../BENCHMARKS.md) |
 | 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
 | 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |
-| 9 | [`2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json), from the same script |
+| 9 | [`2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json), [`…-q4k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4k-kernel.json) and [`…-q4km-after.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km-after.json), from the same script |

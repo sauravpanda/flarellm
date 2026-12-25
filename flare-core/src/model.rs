@@ -9295,6 +9295,7 @@ pub fn matvec_argmax_q4k_q8_preq(
     );
 
     let blocks_per_row = cols / Q4K_BLOCK_VALUES;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     let bytes_per_row = blocks_per_row * Q4K_BLOCK_BYTES;
 
     #[cfg(target_arch = "aarch64")]
@@ -9350,7 +9351,21 @@ pub fn matvec_argmax_q4k_q8_preq(
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut best = (0usize, f32::NEG_INFINITY);
+        for_each_q4k_dot_simd128(weight_data, preq, rows, blocks_per_row, |row, v| {
+            if v > best.1 {
+                best = (row, v);
+            }
+        });
+        best
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         let mut best_idx = 0usize;
         let mut best_val = f32::NEG_INFINITY;
@@ -10148,132 +10163,121 @@ unsafe fn dot_q4k_q8_0_neon_impl<const SDOT: bool>(
     vaddvq_f32(acc)
 }
 
-/// WASM SIMD128 Q4_K × Q8_0 dot product for one row.  Mirrors
-/// `dot_q4k_q8_0_neon`: per-block scalar header (d/dmin/scales), per-group
-/// vectorized nibble unpack + SDOT-equivalent int8 dot product + qsum
-/// for the dmin correction.
+/// Runs `emit(row, dot(row, input))` over the rows of a Q4_K weight with
+/// WASM SIMD128.
+///
+/// The sum of each 32-wide input block, which Q4_K's mins multiply, is the same
+/// for every row, so it is computed once here.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn for_each_q4k_dot_simd128(
+    weight_data: &[u8],
+    preq: &QuantizedInput,
+    rows: usize,
+    blocks_per_row: usize,
+    mut emit: impl FnMut(usize, f32),
+) {
+    let bytes_per_row = blocks_per_row * Q4K_BLOCK_BYTES;
+    let scales = &preq.scales[..blocks_per_row * 8];
+    let quants = &preq.quants[..blocks_per_row * Q4K_BLOCK_VALUES];
+    let sums: Vec<f32> = quants
+        .chunks_exact(Q8_0_BLOCK_SIZE)
+        .zip(scales)
+        .map(|(q, s)| s * q.iter().map(|&v| v as i32).sum::<i32>() as f32)
+        .collect();
+    for row in 0..rows {
+        let bytes = &weight_data[row * bytes_per_row..(row + 1) * bytes_per_row];
+        // SAFETY: compiled with simd128; the slices above cover
+        // `blocks_per_row` super-blocks.
+        emit(row, unsafe {
+            dot_q4k_q8_0_simd128(bytes, scales, quants, &sums, blocks_per_row)
+        });
+    }
+}
+
+/// WASM SIMD128 Q4_K × Q8_0 dot product for one row.
 ///
 /// # Safety
-/// Requires `target_feature = "simd128"`.  `row_bytes` must cover
-/// `blocks_per_row` Q4_K super-blocks.  The input slices must cover
-/// `blocks_per_row * 8` Q8_0 sub-blocks.
+/// simd128. `row` must cover `blocks` super-blocks, `xs` and `sums` (each
+/// input block's `scale * sum(quants)`) `blocks * 8` values and `xq`
+/// `blocks * 256` quants.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-unsafe fn dot_q4k_q8_0_wasm_simd(
-    row_bytes: &[u8],
-    input_q8_scales: &[f32],
-    input_q8_quants: &[i8],
-    blocks_per_row: usize,
+#[inline]
+unsafe fn dot_q4k_q8_0_simd128(
+    row: &[u8],
+    xs: &[f32],
+    xq: &[i8],
+    sums: &[f32],
+    blocks: usize,
 ) -> f32 {
     use core::arch::wasm32::*;
+    let m4 = u8x16_splat(0x0F);
+    let load = |p: *const u8| v128_load(p as *const v128);
+    let mut acc = f32x4_splat(0.0);
+    for b in 0..blocks {
+        let blk = row.as_ptr().add(b * Q4K_BLOCK_BYTES);
+        let word = |at: usize| u32::from_le_bytes(*(blk.add(at) as *const [u8; 4]));
+        let d = f16_to_f32_inline(word(0) as u16);
+        let dmin = f16_to_f32_inline((word(0) >> 16) as u16);
+        // Eight 6-bit scales and mins in sub-block order, four per word (see
+        // `unpack_q4k_scales`).
+        let (s0, m0, h0) = (word(4), word(8), word(12));
+        let sc = [
+            (s0 & 0x3F3F_3F3F).to_le_bytes(),
+            ((h0 & 0x0F0F_0F0F) | ((s0 >> 2) & 0x3030_3030)).to_le_bytes(),
+        ];
+        let mn = u32x4(
+            m0 & 0x3F3F_3F3F,
+            ((h0 >> 4) & 0x0F0F_0F0F) | ((m0 >> 2) & 0x3030_3030),
+            0,
+            0,
+        );
 
-    let mut acc: f32 = 0.0;
-
-    let row_ptr = row_bytes.as_ptr();
-    let iq_ptr = input_q8_quants.as_ptr();
-    let is_ptr = input_q8_scales.as_ptr();
-
-    // Mask for extracting low nibbles.  Applied lane-wise via v128_and.
-    let mask_0f = i8x16_splat(0x0F);
-
-    for block in 0..blocks_per_row {
-        let blk = row_ptr.add(block * Q4K_BLOCK_BYTES);
-
-        let d = f16_to_f32_inline(u16::from_le_bytes([*blk, *blk.add(1)]));
-        let dmin = f16_to_f32_inline(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
-        let scales_raw = std::slice::from_raw_parts(blk.add(4), 12);
-        let (sc, mn) = unpack_q4k_scales(scales_raw);
-        let qs_ptr = blk.add(16);
-
-        let iq_base = iq_ptr.add(block * 8 * Q8_0_BLOCK_SIZE);
-        let is_base = is_ptr.add(block * 8);
-
-        for group in 0..4 {
-            // Load 32 weight bytes (two v128s) and unpack nibbles.
-            let b0 = v128_load(qs_ptr.add(group * 32) as *const v128);
-            let b1 = v128_load(qs_ptr.add(group * 32 + 16) as *const v128);
-
-            let lo0 = v128_and(b0, mask_0f);
-            let lo1 = v128_and(b1, mask_0f);
-            let hi0 = u8x16_shr(b0, 4);
-            let hi1 = u8x16_shr(b1, 4);
-
-            // Load the matching 32-byte Q8 input chunks for both the
-            // low-nibble sub-block (2 * group) and the high-nibble sub-block
-            // (2 * group + 1).
-            let il0 = v128_load(iq_base.add(2 * group * Q8_0_BLOCK_SIZE) as *const v128);
-            let il1 = v128_load(iq_base.add(2 * group * Q8_0_BLOCK_SIZE + 16) as *const v128);
-            let ih0 = v128_load(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE) as *const v128);
-            let ih1 = v128_load(iq_base.add((2 * group + 1) * Q8_0_BLOCK_SIZE + 16) as *const v128);
-
-            // --- SDOT-equivalent: 32 int8 × int8 -> 4 int32 partial sums ---
-            // For each 16-byte chunk: extmul gives 8 int16 products; pairwise-add
-            // to int32x4; then sum all 4 lanes to a scalar.
-            let dot_lo_vec = i32x4_add(
-                i32x4_extadd_pairwise_i16x8(i16x8_extmul_low_i8x16(lo0, il0)),
-                i32x4_extadd_pairwise_i16x8(i16x8_extmul_high_i8x16(lo0, il0)),
-            );
-            let dot_lo_vec = i32x4_add(
-                dot_lo_vec,
-                i32x4_add(
-                    i32x4_extadd_pairwise_i16x8(i16x8_extmul_low_i8x16(lo1, il1)),
-                    i32x4_extadd_pairwise_i16x8(i16x8_extmul_high_i8x16(lo1, il1)),
+        let mut dots = f32x4_splat(0.0);
+        for sub in 0..8 {
+            // Sub-blocks 2g and 2g + 1 are the low and high nibbles of byte
+            // group g.
+            let q = blk.add(16 + sub / 2 * 32);
+            let (q0, q1) = (load(q), load(q.add(16)));
+            let (w0, w1) = if sub % 2 == 0 {
+                (v128_and(q0, m4), v128_and(q1, m4))
+            } else {
+                (u8x16_shr(q0, 4), u8x16_shr(q1, 4))
+            };
+            let x = xq.as_ptr().add((b * 8 + sub) * Q8_0_BLOCK_SIZE) as *const u8;
+            let (x0, x1) = (load(x), load(x.add(16)));
+            // |w * x| <= 15 * 128, so four products fit in i16.
+            let pairs = i16x8_add(
+                i16x8_add(
+                    i16x8_extmul_low_i8x16(w0, x0),
+                    i16x8_extmul_high_i8x16(w0, x0),
+                ),
+                i16x8_add(
+                    i16x8_extmul_low_i8x16(w1, x1),
+                    i16x8_extmul_high_i8x16(w1, x1),
                 ),
             );
-            let dot_hi_vec = i32x4_add(
-                i32x4_extadd_pairwise_i16x8(i16x8_extmul_low_i8x16(hi0, ih0)),
-                i32x4_extadd_pairwise_i16x8(i16x8_extmul_high_i8x16(hi0, ih0)),
-            );
-            let dot_hi_vec = i32x4_add(
-                dot_hi_vec,
-                i32x4_add(
-                    i32x4_extadd_pairwise_i16x8(i16x8_extmul_low_i8x16(hi1, ih1)),
-                    i32x4_extadd_pairwise_i16x8(i16x8_extmul_high_i8x16(hi1, ih1)),
-                ),
-            );
-
-            let dot_lo_i32 = i32x4_extract_lane::<0>(dot_lo_vec)
-                + i32x4_extract_lane::<1>(dot_lo_vec)
-                + i32x4_extract_lane::<2>(dot_lo_vec)
-                + i32x4_extract_lane::<3>(dot_lo_vec);
-            let dot_hi_i32 = i32x4_extract_lane::<0>(dot_hi_vec)
-                + i32x4_extract_lane::<1>(dot_hi_vec)
-                + i32x4_extract_lane::<2>(dot_hi_vec)
-                + i32x4_extract_lane::<3>(dot_hi_vec);
-
-            // --- qsum for dmin correction: horizontal sum of all 32 i8 inputs ---
-            // extadd_pairwise_i8x16_s: i8x16 -> i16x8 (pairs added).
-            // Repeat extadd_pairwise to get i32x4, then sum the 4 lanes.
-            let qsum_lo_vec = i32x4_add(
-                i32x4_extadd_pairwise_i16x8(i16x8_extadd_pairwise_i8x16(il0)),
-                i32x4_extadd_pairwise_i16x8(i16x8_extadd_pairwise_i8x16(il1)),
-            );
-            let qsum_hi_vec = i32x4_add(
-                i32x4_extadd_pairwise_i16x8(i16x8_extadd_pairwise_i8x16(ih0)),
-                i32x4_extadd_pairwise_i16x8(i16x8_extadd_pairwise_i8x16(ih1)),
-            );
-            let qsum_lo_i32 = i32x4_extract_lane::<0>(qsum_lo_vec)
-                + i32x4_extract_lane::<1>(qsum_lo_vec)
-                + i32x4_extract_lane::<2>(qsum_lo_vec)
-                + i32x4_extract_lane::<3>(qsum_lo_vec);
-            let qsum_hi_i32 = i32x4_extract_lane::<0>(qsum_hi_vec)
-                + i32x4_extract_lane::<1>(qsum_hi_vec)
-                + i32x4_extract_lane::<2>(qsum_hi_vec)
-                + i32x4_extract_lane::<3>(qsum_hi_vec);
-
-            // Scale fold (scalar).
-            let s_lo = *is_base.add(2 * group);
-            let s_hi = *is_base.add(2 * group + 1);
-            let d_sc_lo = d * sc[group] as f32;
-            let dmin_mn_lo = dmin * mn[group] as f32;
-            let d_sc_hi = d * sc[group + 4] as f32;
-            let dmin_mn_hi = dmin * mn[group + 4] as f32;
-
-            acc += s_lo * (d_sc_lo * dot_lo_i32 as f32 - dmin_mn_lo * qsum_lo_i32 as f32);
-            acc += s_hi * (d_sc_hi * dot_hi_i32 as f32 - dmin_mn_hi * qsum_hi_i32 as f32);
+            let dot = f32x4_convert_i32x4(i32x4_extadd_pairwise_i16x8(pairs));
+            let scale = sc[sub / 4][sub % 4] as f32 * *xs.get_unchecked(b * 8 + sub);
+            dots = f32x4_add(dots, f32x4_mul(dot, f32x4_splat(scale)));
         }
-    }
 
-    acc
+        let mn = u16x8_extend_low_u8x16(mn);
+        let sums = sums.as_ptr().add(b * 8);
+        let mins = f32x4_add(
+            f32x4_mul(
+                f32x4_convert_i32x4(u32x4_extend_low_u16x8(mn)),
+                v128_load(sums as *const v128),
+            ),
+            f32x4_mul(
+                f32x4_convert_i32x4(u32x4_extend_high_u16x8(mn)),
+                v128_load(sums.add(4) as *const v128),
+            ),
+        );
+        acc = f32x4_add(acc, f32x4_mul(dots, f32x4_splat(d)));
+        acc = f32x4_sub(acc, f32x4_mul(mins, f32x4_splat(dmin)));
+    }
+    (f32x4_extract_lane::<0>(acc) + f32x4_extract_lane::<1>(acc))
+        + (f32x4_extract_lane::<2>(acc) + f32x4_extract_lane::<3>(acc))
 }
 
 /// 2-token Q4_K × Q8_0 dot product: stream one weight row once, compute against 2 tokens.
@@ -10748,6 +10752,7 @@ pub fn matvec_q4k_q8_into(
     debug_assert_eq!(output.len(), rows);
 
     let blocks_per_row = cols / Q4K_BLOCK_VALUES;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     let bytes_per_row = blocks_per_row * Q4K_BLOCK_BYTES;
 
     #[cfg(target_arch = "aarch64")]
@@ -10813,13 +10818,9 @@ pub fn matvec_q4k_q8_into(
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        for (i, out) in output.iter_mut().enumerate() {
-            let start = i * bytes_per_row;
-            let row_bytes = &weight_data[start..start + bytes_per_row];
-            *out = unsafe {
-                dot_q4k_q8_0_wasm_simd(row_bytes, &preq.scales, &preq.quants, blocks_per_row)
-            };
-        }
+        for_each_q4k_dot_simd128(weight_data, preq, rows, blocks_per_row, |row, v| {
+            output[row] = v;
+        });
     }
 
     #[cfg(all(
