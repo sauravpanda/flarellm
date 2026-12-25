@@ -155,12 +155,18 @@ impl<'a> Generator<'a> {
 
     /// Returns whether n-gram speculative decoding is active for the current params.
     fn is_speculative(&self) -> bool {
-        self.params.speculative && self.params.temperature == 0.0 && self.constraint.is_none()
+        self.params.speculative
+            && self.params.temperature == 0.0
+            && self.constraint.is_none()
+            && !self.model.has_own_graph()
     }
 
     /// Returns whether self-speculative (layer-skipping) decoding is active.
     fn is_self_speculative(&self) -> bool {
-        self.params.self_speculative && self.params.temperature == 0.0 && self.constraint.is_none()
+        self.params.self_speculative
+            && self.params.temperature == 0.0
+            && self.constraint.is_none()
+            && !self.model.has_own_graph()
     }
 
     /// Prefill: process the prompt as a batch, returning logits for the last token.
@@ -800,6 +806,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
             rope_factors: None,
+            graph: None,
         };
 
         Model::new(config, weights)
@@ -1569,6 +1576,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: make_tensor(vocab * dim),
             rope_factors: None,
+            graph: None,
         };
 
         Model::new(config, weights)

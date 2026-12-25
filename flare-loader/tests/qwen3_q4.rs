@@ -33,6 +33,7 @@ fn packed_model(bytes: &[u8]) -> (Model, ByteSource) {
             output_norm: empty(),
             output_weight: empty(),
             rope_factors: None,
+            graph: None,
         },
     );
     let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
