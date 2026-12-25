@@ -168,6 +168,18 @@ for title, new, old in (
         print(f"    {name}: median {median(r[name]['ttft_ms'] for r in rounds):.0f} ms,"
               f" {median(r[name]['decode_tok_s'] for r in rounds):.1f} tok/s")
 
+print("\n12. SmolLM2-135M in Chromium, 128-token prompt")
+rounds = load("benchmarks/browser/2026-12-25-apple-m1-max-smollm2-gpu-cpu.json")["rounds"]
+for title, new, old, key in (
+    ("first token speed, GPU / CPU", "gpu_32", "cpu_32", "ttft_ms"),
+    ("generation speed, GPU / CPU", "gpu_32", "cpu_32", "decode_tok_s"),
+    ("whole 32-token reply, GPU / CPU", "gpu_32", "cpu_32", "total_ms"),
+    ("first token, 2 tokens, new / old", "gpu_2", "gpu_2_before", "ttft_ms"),
+    ("first token, 2 / 32 tokens", "gpu_2", "gpu_32", "ttft_ms"),
+):
+    pairs = [(median(r[new][key]), median(r[old][key])) for r in rounds]
+    show_ratio(title, [a / b if key == "decode_tok_s" else b / a for a, b in pairs])
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),
