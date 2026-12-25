@@ -660,7 +660,7 @@ impl FlareLoader {
         }
         if let Some(rl) = raw_layers {
             model.set_raw_weights(rl);
-        } else if !model.has_own_graph() {
+        } else {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
             );
@@ -865,7 +865,7 @@ impl FlareEngine {
 
         if let Some(raw_layers) = raw_layers {
             model.set_raw_weights(raw_layers);
-        } else if !model.has_own_graph() {
+        } else {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
             );
