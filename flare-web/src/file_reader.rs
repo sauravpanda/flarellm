@@ -62,11 +62,12 @@ pub(crate) fn from_js(read: js_sys::Function) -> FileReader {
     })
 }
 
-/// The message of a thrown value.
+/// The message of a thrown value, or its name: some browsers leave the message
+/// of a failed file read empty.
 fn describe(error: &JsValue) -> String {
-    let message = js_sys::Reflect::get(error, &"message".into())
-        .ok()
-        .and_then(|message| message.as_string())
-        .filter(|message| !message.is_empty());
-    message.unwrap_or_else(|| format!("{error:?}"))
+    ["message", "name"]
+        .iter()
+        .filter_map(|&key| js_sys::Reflect::get(error, &key.into()).ok()?.as_string())
+        .find(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("{error:?}"))
 }
