@@ -56,6 +56,10 @@ pub enum ModelError {
 
     #[error("conversation context lost: {0}; process the whole prompt again")]
     GpuContextLost(String),
+
+    /// Weights left in a file could not be read during inference.
+    #[error("cannot read model weights: {0}")]
+    WeightRead(String),
 }
 
 /// Convenience result type using FlareError.

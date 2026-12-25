@@ -218,6 +218,9 @@ pub struct ModelReport {
     pub compatibility: Compatibility,
     /// At least one backend is supported or experimental.
     pub loadable: bool,
+    /// The model keeps reading its file while it runs, so a browser must store
+    /// the file first (in the origin-private file system).
+    pub requires_stored_file: bool,
     pub memory: Option<PeakMemoryEstimate>,
     pub recommendation: Option<Recommendation>,
     pub warnings: Vec<String>,
@@ -460,6 +463,8 @@ fn build_report(
         Some(packed) => packed.contains(name),
         None => is_matmul(name),
     };
+    // Never copied into browser memory.
+    let in_file = crate::weights::file_backed_tensor(gguf).filter(|_| browser);
     // Tensor table: validate bounds and tally formats.
     let mut names = HashSet::with_capacity(gguf.tensors.len());
     let mut by_format: BTreeMap<String, FormatUsage> = BTreeMap::new();
@@ -493,7 +498,9 @@ fn build_report(
                 GgufError::InvalidFormat(format!("tensor {} offset overflows", t.name))
             })?;
         data_end = data_end.max(end);
-        largest_tensor = largest_tensor.max(bytes);
+        if in_file.is_none_or(|in_file| in_file.name != t.name) {
+            largest_tensor = largest_tensor.max(bytes);
+        }
         let elements = tensor_elements(t);
         parameters = parameters.saturating_add(elements);
         let label = format_name(t.dtype);
@@ -599,7 +606,9 @@ fn build_report(
 
     // Per-format backend support.
     for &format in &matmul_formats {
-        if browser {
+        if in_file.is_some() {
+            // `check_streamed_layout` decides below.
+        } else if browser {
             let (level, reason) = browser_matmul_support(format);
             if let Some(reason) = reason {
                 cpu.downgrade(level, reason.clone());
@@ -648,6 +657,10 @@ fn build_report(
                 ));
             }
         }
+    }
+
+    if let Some(bytes) = in_file.and_then(tensor_bytes) {
+        resident_raw_bytes = resident_raw_bytes.saturating_sub(bytes);
     }
 
     // A graph's own packed tensors, its embedding included, are counted above.
@@ -707,6 +720,10 @@ fn build_report(
     let gemma4 = config
         .as_ref()
         .is_some_and(|c| c.architecture == Architecture::Gemma4);
+    let streamed_layout = match in_file {
+        Some(_) => crate::arch::check_streamed_layout(gguf),
+        None => Ok(()),
+    };
     if let Some(config) = &config {
         if own_packed.is_some() && !crate::arch::supports_webgpu(gguf) {
             webgpu.downgrade(
@@ -757,12 +774,13 @@ fn build_report(
                 "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
             );
         }
-        if gemma4 && browser {
-            // Advice about layer formats would not help.
-            cpu.reasons.clear();
+        if let Err(error) = &streamed_layout {
             cpu.downgrade(
                 SupportLevel::Unsupported,
-                "Gemma 4 needs a memory-mapped file, which browsers do not have; it runs only in the native engine",
+                match error {
+                    GgufError::UnsupportedArchitecture(reason) => reason.clone(),
+                    other => other.to_string(),
+                },
             );
         } else if gemma4 {
             cpu.downgrade(
@@ -825,6 +843,7 @@ fn build_report(
                         | Architecture::Granite
                         | Architecture::Lfm3
                         | Architecture::Nanbeige
+                        | Architecture::Gemma4
                 )
             {
                 ctx.min(512)
@@ -905,10 +924,12 @@ fn build_report(
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
-        if gemma4 && !browser {
-            // Read from the mapped file, never copied.
+        if gemma4 {
+            // The file is mapped natively and stays on disk in a browser.
             input.file_bytes = 0;
-            input.load_bytes = 0;
+            if !browser {
+                input.load_bytes = 0;
+            }
         }
         let estimate = estimate_peak_memory(&input);
         if estimate.gpu_fits == Some(false) {
@@ -921,8 +942,7 @@ fn build_report(
             );
         }
         // No context or format makes an unsupported architecture load.
-        let refused = browser && gemma4;
-        if !estimate.fits && !refused {
+        if !estimate.fits && streamed_layout.is_ok() {
             recommendation = Some(recommend(&input, &estimate, &quantization, browser));
         }
         memory = Some(estimate);
@@ -946,6 +966,7 @@ fn build_report(
         tokenizer,
         compatibility: Compatibility { cpu, webgpu },
         loadable,
+        requires_stored_file: in_file.is_some(),
         memory,
         recommendation,
         warnings,

@@ -1073,6 +1073,7 @@ mod tests {
         let id_to_token: Vec<String> = (0..128u8).map(|b| (b as char).to_string()).collect();
         let vocab = GgufVocab {
             nanbeige: None,
+            gemma4: None,
             token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
             scores: vec![0.0; id_to_token.len()],
             token_types: vec![flare_loader::tokenizer::TokenType::Normal; id_to_token.len()],
@@ -1145,6 +1146,7 @@ mod tests {
         };
         let nanbeige = GgufVocab {
             nanbeige: Some(Box::new(NanbeigeTokenizer::from_gguf(&gguf).unwrap())),
+            gemma4: None,
             token_to_id: HashMap::new(),
             scores: vec![0.0; tokens.len()],
             token_types: vec![TokenType::Byte; tokens.len()],

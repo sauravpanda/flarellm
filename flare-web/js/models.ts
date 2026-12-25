@@ -66,6 +66,9 @@ export interface ModelReport {
   compatibility: { cpu: BackendSupport; webgpu: BackendSupport };
   /** At least one backend is supported or experimental. */
   loadable: boolean;
+  /** The model keeps reading its file while it runs: load it with
+   * `cache: true` in a browser that has OPFS. */
+  requiresStoredFile: boolean;
   memory: MemoryEstimate | null;
   recommendation: { contextLength: number | null; quantization: string | null; message: string } | null;
   warnings: string[];

@@ -4,8 +4,9 @@
 //! untrusted: `config` must check every tensor name, shape and format, so that
 //! `assemble` and the graph can rely on them.
 //!
-//! Gemma 4 has tables too large to copy or decode, so it is only built from a
-//! complete, usually memory-mapped file ([`load_mapped`]).
+//! Gemma 4 has a table too large to copy or decode. It is built from a complete,
+//! usually memory-mapped file ([`load_mapped`]), or from tensors loaded one at a
+//! time while that table stays in the file ([`assemble_file_backed`]).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -14,7 +15,8 @@ use flare_core::config::ModelConfig;
 use flare_core::model::{ByteSource, ModelWeights, RawWeight};
 use flare_core::tensor::Tensor;
 
-use crate::gguf::{GgufError, GgufFile};
+use crate::gguf::{GgufError, GgufFile, TensorInfo};
+use crate::weights::FileReader;
 
 pub(crate) mod gemma4;
 mod lfm3;
@@ -33,13 +35,47 @@ pub(crate) fn load_mapped(
     }
 }
 
-/// Fail before reading tensors one by one if the model needs [`load_mapped`].
+/// Fail before reading tensors one by one if some must stay in the file, which
+/// only [`load_mapped`] and [`assemble_file_backed`] allow.
 pub(crate) fn check_streamable(gguf: &GgufFile) -> Result<(), GgufError> {
     match gguf.architecture() {
         Some(gemma4::ARCHITECTURE) => Err(GgufError::UnsupportedArchitecture(
-            "gemma4 without a memory-mapped file (it runs only in the native engine)".into(),
+            "gemma4 without a memory-mapped or stored file to read its per-layer table from".into(),
         )),
         _ => Ok(()),
+    }
+}
+
+/// The tensor to leave in the file for [`assemble_file_backed`], if any.
+pub(crate) fn file_backed_tensor(gguf: &GgufFile) -> Option<&TensorInfo> {
+    match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::file_backed_tensor(gguf),
+        _ => None,
+    }
+}
+
+/// Fail before reading tensors one by one if [`assemble_file_backed`] would
+/// refuse the file.
+pub(crate) fn check_streamed_layout(gguf: &GgufFile) -> Result<(), GgufError> {
+    match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => gemma4::check_streamed_layout(gguf),
+        _ => Ok(()),
+    }
+}
+
+/// [`assemble`] for a model with a [`file_backed_tensor`], whose rows `read`
+/// fetches; `None` for every other model.
+pub(crate) fn assemble_file_backed(
+    gguf: &GgufFile,
+    dense: &mut HashMap<String, Tensor>,
+    packed: &mut HashMap<String, RawWeight>,
+    read: FileReader,
+) -> Result<Option<ModelWeights>, GgufError> {
+    match gguf.architecture() {
+        Some(gemma4::ARCHITECTURE) => {
+            gemma4::assemble_file_backed(gguf, dense, packed, read).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 

@@ -30,15 +30,19 @@ use crate::model::{
 const MAX_BATCH: usize = 256;
 
 /// Decodes single rows of a large table, so the table itself can stay packed
-/// (and, natively, memory-mapped).
+/// (and memory-mapped, or in a file).
 pub trait RowTable: Send + Sync {
     fn rows(&self) -> usize;
     fn cols(&self) -> usize;
     /// Decode `row` into `out`, which holds [`Self::cols`] values.
     ///
+    /// # Errors
+    /// [`ModelError::WeightRead`] if the row cannot be read. Tables in memory
+    /// never fail.
+    ///
     /// # Panics
     /// Panics if `row` is outside the table.
-    fn row_into(&self, row: usize, out: &mut [f32]);
+    fn row_into(&self, row: usize, out: &mut [f32]) -> Result<(), ModelError>;
 }
 
 /// A weight matrix: `rows` outputs from `cols` inputs.
@@ -336,6 +340,7 @@ pub struct Gemma4Model {
     /// End of the furthest position written since the last reset. A cache has
     /// overwritten everything older than this minus its capacity.
     written: usize,
+    error: Option<ModelError>,
 }
 
 impl Gemma4Model {
@@ -363,6 +368,7 @@ impl Gemma4Model {
             freqs_global,
             position: 0,
             written: 0,
+            error: None,
         })
     }
 
@@ -379,23 +385,25 @@ impl Gemma4Model {
 
     /// Run one batch at `self.position`. Returns the last token's normalized
     /// hidden state if `want_output`, else only fills the caches.
-    fn forward_batch(&mut self, tokens: &[u32], want_output: bool) -> Vec<f32> {
+    ///
+    /// Tables are read first, so an error leaves the caches unchanged.
+    fn forward_batch(&mut self, tokens: &[u32], want_output: bool) -> Result<Vec<f32>, ModelError> {
         let (config, weights) = (&self.config, &self.weights);
         let (dim, eps) = (config.hidden_dim, config.rms_norm_eps);
         let mut hidden = vec![0.0; tokens.len() * dim];
         let scale = (dim as f32).sqrt();
         for (&token, row) in tokens.iter().zip(hidden.chunks_exact_mut(dim)) {
-            weights.token_embedding.row_into(token as usize, row);
+            weights.token_embedding.row_into(token as usize, row)?;
             row.iter_mut().for_each(|v| *v *= scale);
         }
-        let mut per_layer = self.per_layer_inputs(tokens, &hidden);
+        let mut per_layer = self.per_layer_inputs(tokens, &hidden)?;
         let mut start = self.position;
 
         for (index, layer) in weights.layers.iter().enumerate() {
             if index == config.num_kv_layers {
                 // No later layer writes state, so other tokens are finished.
                 if !want_output {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 hidden.drain(..hidden.len() - dim);
                 let row = config.num_layers() * config.per_layer_dim;
@@ -463,14 +471,15 @@ impl Gemma4Model {
             hidden.iter_mut().for_each(|v| *v *= layer.output_scale);
         }
         if !want_output {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        rms_norm(&hidden[hidden.len() - dim..], &weights.output_norm, eps)
+        let last = &hidden[hidden.len() - dim..];
+        Ok(rms_norm(last, &weights.output_norm, eps))
     }
 
     /// `[token][layer][per_layer_dim]` inputs, from the per-layer table and a
     /// projection of the scaled token embeddings.
-    fn per_layer_inputs(&self, tokens: &[u32], embedded: &[f32]) -> Vec<f32> {
+    fn per_layer_inputs(&self, tokens: &[u32], embedded: &[f32]) -> Result<Vec<f32>, ModelError> {
         let (config, weights) = (&self.config, &self.weights);
         let width = config.per_layer_dim;
         let mut out = weights.per_layer_model_proj.apply(embedded, tokens.len());
@@ -487,12 +496,12 @@ impl Gemma4Model {
         for (&token, out) in tokens.iter().zip(out.chunks_exact_mut(row.len())) {
             weights
                 .per_layer_embedding
-                .row_into(token as usize, &mut row);
+                .row_into(token as usize, &mut row)?;
             for (o, &r) in out.iter_mut().zip(&row) {
                 *o = (*o + r * table_scale) * std::f32::consts::FRAC_1_SQRT_2;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -528,7 +537,13 @@ impl ArchGraph for Gemma4Model {
         let mut rest = tokens;
         while !rest.is_empty() {
             let (batch, later) = rest.split_at(rest.len().min(self.batch_limit()));
-            hidden = self.forward_batch(batch, later.is_empty());
+            hidden = match self.forward_batch(batch, later.is_empty()) {
+                Ok(hidden) => hidden,
+                Err(error) => {
+                    self.error = Some(error);
+                    return vec![0.0; self.config.vocab_size];
+                }
+            };
             self.position += batch.len();
             self.written = self.written.max(self.position);
             rest = later;
@@ -542,9 +557,14 @@ impl ArchGraph for Gemma4Model {
         logits
     }
 
+    fn take_error(&mut self) -> Option<ModelError> {
+        self.error.take()
+    }
+
     fn reset(&mut self) {
         self.position = 0;
         self.written = 0;
+        self.error = None;
     }
 
     /// Caches discard old positions, so a prefix that ends too far back cannot

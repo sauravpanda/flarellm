@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use flare_core::arch::gemma4::Gemma4Tokenizer;
-use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab};
+use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab, Tokenizer};
 
 pub use crate::arch::nanbeige_tokenizer::NanbeigeTokenizer;
 use crate::gguf::{GgufError, GgufFile, MetadataValue};
@@ -150,12 +150,14 @@ pub struct GgufVocab {
     /// Nanbeige's own rules, checked against the original tokenizer. When set,
     /// [`Self::encode`] and [`Self::decode`] use them.
     pub nanbeige: Option<Box<NanbeigeTokenizer>>,
+    /// The same for Gemma 4.
+    pub gemma4: Option<Box<Gemma4Tokenizer>>,
 }
 
 impl GgufVocab {
     /// Extract vocabulary from GGUF file metadata.
     ///
-    /// Only SentencePiece vocabularies are handled here. A byte-level BPE
+    /// Only SentencePiece and Gemma 4 vocabularies are handled here. A byte-level BPE
     /// GGUF (`tokenizer.ggml.model == "gpt2"`) or any other explicit model is
     /// rejected: use [`GgufTokenizer::from_gguf`] / [`bpe_tokenizer_from_gguf`].
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
@@ -163,13 +165,16 @@ impl GgufVocab {
         if gguf.architecture() == Some(crate::arch::nanbeige::ARCHITECTURE) {
             vocab.nanbeige = Some(Box::new(NanbeigeTokenizer::from_gguf(gguf)?));
         }
+        if gguf_tokenizer_model(gguf) == Some("gemma4") {
+            vocab.gemma4 = Some(Box::new(crate::arch::gemma4::tokenizer(gguf)?));
+        }
         Ok(vocab)
     }
 
     /// The vocabulary arrays, without model-specific rules.
     pub(crate) fn read(gguf: &GgufFile) -> Result<Self, GgufError> {
         match gguf_tokenizer_model(gguf) {
-            None | Some("llama") => {}
+            None | Some("llama" | "gemma4") => {}
             Some(other) => {
                 return Err(GgufError::InvalidFormat(format!(
                     "GgufVocab supports SentencePiece (tokenizer.ggml.model \"llama\") only, got {other:?}"
@@ -240,6 +245,7 @@ impl GgufVocab {
             eos_id,
             vocab_size,
             nanbeige: None,
+            gemma4: None,
         })
     }
 
@@ -258,6 +264,14 @@ impl GgufVocab {
                 .flatten()
                 .collect();
             return String::from_utf8_lossy(&bytes).into_owned();
+        }
+        if let Some(tokenizer) = &self.gemma4 {
+            let known: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|&id| (id as usize) < self.id_to_token.len())
+                .collect();
+            return tokenizer.decode(&known).unwrap_or_default();
         }
         let mut result = String::new();
         for &id in ids {
@@ -301,6 +315,9 @@ impl GgufVocab {
         }
         if let Some(tokenizer) = &self.nanbeige {
             return tokenizer.ids(text);
+        }
+        if let Some(tokenizer) = &self.gemma4 {
+            return tokenizer.encode(text).unwrap_or_default();
         }
 
         // Step 1: normalize — prepend ▁ and replace spaces with ▁
@@ -521,6 +538,7 @@ mod tests {
         }
         GgufVocab {
             nanbeige: None,
+            gemma4: None,
             id_to_token: tokens,
             token_to_id,
             scores,
@@ -564,6 +582,7 @@ mod tests {
         }
         let vocab = GgufVocab {
             nanbeige: None,
+            gemma4: None,
             id_to_token: tokens,
             token_to_id,
             scores: vec![0.0; vocab_size],

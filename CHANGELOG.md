@@ -10,7 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Gemma 4 E2B text models (`gemma4` GGUF) on the native CPU, in `flare-cli` and
   `flare-server` (experimental). Output matches llama.cpp on small test models;
-  released weights have not been run. Preflight refuses these files in the browser.
+  released weights have not been run.
+- Gemma 4 E2B on WASM CPU (experimental), for the tensor formats of the official
+  Q4_0 file. Its 1.3 GB per-layer table stays in the stored file and is read while the
+  model runs, so the SDK needs `cache: true` and a browser with OPFS; otherwise it
+  refuses before the download. A failed read rejects the request. New:
+  `requiresStoredFile` in model reports, `FlareLoader.file_backed_tensor` and
+  `finalize_with_file`, `FlareEngine.read_error`, `ModelError::WeightRead` and
+  `Model::take_error`. `ModelConfig::secondary_eos_token` is now
+  `secondary_eos_tokens`, a list, and `GgufVocab` gains a `gemma4` entry.
 - Liquid LFM3 text models (`lfm3` GGUF) on CPU and WebGPU, native and browser, experimental: `Architecture::Lfm3`, `ChatTemplate::Lfm3` and its tokenizer. Output matches llama.cpp on small random models; the official weights were not run. The weights have a revenue-limited license: see [LFM3.md](LFM3.md).
 - A model with its own graph can run on the GPU: `ArchGraph::gpu_graph` describes its weights, state and operations, and `ComputeBackend::upload_graph` and `forward_graph_gpu` run them.
 - Nanbeige 4.x (`nanbeige` GGUF) on native and WASM CPU, experimental, with its tokenizer and non-thinking chat prompt. Output matches llama.cpp and Hugging Face on fixtures; the official 3B weights were not run. Preflight counts the keys and values of every loop: the 2.8 GB Q4_K_M file needs an estimated 3.2 GiB of WASM memory at 512 tokens. WebGPU is refused. `ChatTemplate`, `Architecture` and `GgufVocab` each gain a `Nanbeige`/`nanbeige` entry.

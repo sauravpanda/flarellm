@@ -1,12 +1,28 @@
 //! Gemma 4 (E2B layout) against independent llama.cpp references. See
 //! `fixtures/gemma4/README.md`.
-use std::{io::Cursor, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
-use flare_core::{config::Architecture, model::Model, weight_bytes::ByteSource};
+use flare_core::{
+    config::Architecture,
+    error::ModelError,
+    generate::Generator,
+    model::{Model, RawWeight},
+    sampling::SamplingParams,
+    tensor::Tensor,
+    weight_bytes::ByteSource,
+};
 use flare_loader::{
     gguf::{GgufError, GgufFile, MetadataValue, TensorInfo},
     quantize::QuantFormat,
     weights::{
+        assemble_file_backed_weights, assemble_packed_weights, file_backed_tensor,
         load_model_weights, load_model_weights_with_raw, load_model_weights_zero_copy,
         matmul_skip_set, packed_tensor_set,
     },
@@ -258,12 +274,121 @@ fn config_describes_the_model() {
 
 #[test]
 fn loaders_that_copy_tensors_refuse_the_model() {
-    let gguf = header();
-    let mut reader = Cursor::new(MODEL);
+    let gguf = parse(PACKED);
+    let mut reader = Cursor::new(PACKED);
     assert!(load_model_weights(&gguf, &mut reader).is_err());
     assert!(load_model_weights_with_raw(&gguf, &mut reader).is_err());
     assert!(matmul_skip_set(&gguf).is_err());
-    assert!(packed_tensor_set(&gguf).is_err());
+    // Without a way to read the file.
+    let (tensors, raw) = stream_tensors(&gguf);
+    assert!(assemble_packed_weights(&gguf, tensors, raw).is_err());
+    // Any other tensor formats.
+    assert!(packed_tensor_set(&header()).is_err());
+}
+
+type Loaded = (HashMap<String, Tensor>, HashMap<String, RawWeight>);
+
+/// Load one tensor at a time, as the browser does, except the per-layer table.
+fn stream_tensors(gguf: &GgufFile) -> Loaded {
+    let table = file_backed_tensor(gguf).unwrap();
+    assert_eq!(table.name, "per_layer_token_embd.weight");
+    let keep_packed = packed_tensor_set(gguf).unwrap();
+    let (mut tensors, mut raw) = Loaded::default();
+    for info in gguf.tensors.iter().filter(|t| t.name != table.name) {
+        let start = (gguf.tensor_data_offset + info.offset) as usize;
+        let bytes = PACKED[start..start + info.byte_size() as usize].to_vec();
+        let packed = keep_packed.contains(&info.name);
+        let (tensor, weight) =
+            GgufFile::decode_tensor_from_bytes(info, bytes, packed, packed).unwrap();
+        raw.extend(weight.map(|w| (info.name.clone(), w)));
+        tensors.insert(info.name.clone(), tensor);
+    }
+    (tensors, raw)
+}
+
+/// `fail` makes every read of the file fail while it is set.
+fn load_streamed(fail: Arc<AtomicBool>) -> Result<Model, GgufError> {
+    let gguf = parse(PACKED);
+    let (tensors, raw) = stream_tensors(&gguf);
+    let table = file_backed_tensor(&gguf).unwrap();
+    let first = gguf.tensor_data_offset + table.offset;
+    let range = first..first + table.byte_size();
+    let read = move |offset: u64, out: &mut [u8]| {
+        assert!(range.contains(&offset) && offset + out.len() as u64 <= range.end);
+        if fail.load(Ordering::Relaxed) {
+            return Err("the file is gone".to_string());
+        }
+        out.copy_from_slice(&PACKED[offset as usize..][..out.len()]);
+        Ok(())
+    };
+    let loaded = assemble_file_backed_weights(&gguf, tensors, raw, Box::new(read))?;
+    let mut config = gguf.to_model_config()?;
+    config.max_seq_len = CONTEXT;
+    Ok(Model::new(config, loaded.weights))
+}
+
+#[test]
+fn a_model_loaded_one_tensor_at_a_time_equals_the_mapped_one() {
+    let mut streamed = load_streamed(Arc::default()).unwrap();
+    let mut mapped = try_load(&parse(PACKED), Arc::new(PACKED), CONTEXT).unwrap();
+    for case in parse_cases(include_str!("fixtures/gemma4/e2b-q4_0.json")) {
+        assert_eq!(misses(&mut streamed, &case, PACKED_BOUND, false), 0);
+        mapped.reset();
+        streamed.reset();
+        assert_eq!(
+            feed(&mut streamed, &case.prompt),
+            feed(&mut mapped, &case.prompt)
+        );
+    }
+}
+
+#[test]
+fn a_failed_file_read_is_an_error_and_leaves_a_usable_model() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let mut model = load_streamed(fail.clone()).unwrap();
+    let expected = feed(&mut model, &[1, 2, 3]);
+    fail.store(true, Ordering::Relaxed);
+
+    let error = model.forward_prefill_chunk(&[4]).unwrap_err();
+    assert!(matches!(&error, ModelError::WeightRead(e) if e.contains("gone")));
+    assert_eq!(model.kv_cache().len(), 0);
+    assert!(!model.has_error());
+
+    // Methods without an error result keep it, however often they are called.
+    model.forward(1, 0);
+    model.forward(2, 1);
+    assert!(matches!(
+        model.take_error(),
+        Some(ModelError::WeightRead(_))
+    ));
+    model.warmup();
+    assert!(model.take_error().is_some());
+
+    let mut generator = Generator::new(&mut model, SamplingParams::default());
+    let tokens = generator.generate(&[1, 2, 3], 4, None, || 0.5, |_, _| true);
+    assert!(tokens.is_empty());
+    assert!(model.take_error().is_some());
+
+    // The first token comes from the prompt, the next one needs a read.
+    fail.store(false, Ordering::Relaxed);
+    model.reset();
+    let mut generator = Generator::new(&mut model, SamplingParams::default());
+    let tokens = generator.generate(
+        &[1, 2, 3],
+        4,
+        None,
+        || 0.5,
+        |_, _| {
+            fail.store(true, Ordering::Relaxed);
+            true
+        },
+    );
+    assert_eq!(tokens.len(), 1);
+    assert!(model.take_error().is_some());
+
+    fail.store(false, Ordering::Relaxed);
+    model.reset();
+    assert_eq!(feed(&mut model, &[1, 2, 3]), expected);
 }
 
 #[test]

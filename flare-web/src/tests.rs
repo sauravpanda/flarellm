@@ -44,6 +44,7 @@ fn engine() -> FlareEngine {
         utf8_byte_buf: Vec::new(),
         json_constraint: None,
         json_error: None,
+        read_error: None,
         json_vocab: None,
     }
 }
@@ -62,8 +63,9 @@ fn chunked_prefill_matches_batch_generation() {
                 let mut batch = engine();
                 batch.add_bos_token = bos;
                 batch.bos_token_id = Some(1);
-                let expected =
-                    batch.generate_with_params(&prompt, 4, temperature, 0.9, 0, 1.2, 0.0);
+                let expected = batch
+                    .generate_with_params(&prompt, 4, temperature, 0.9, 0, 1.2, 0.0)
+                    .unwrap();
                 for chunk in [1, 2, 3, 64] {
                     let mut stream = engine();
                     stream.add_bos_token = bos;
@@ -120,15 +122,17 @@ fn streaming_batch_and_async_agree() {
                         let mut batch = engine();
                         batch.add_bos_token = bos;
                         batch.bos_token_id = Some(1);
-                        let expected = batch.generate_with_params(
-                            &prompt,
-                            budget,
-                            temperature,
-                            0.9,
-                            0,
-                            penalty,
-                            0.0,
-                        );
+                        let expected = batch
+                            .generate_with_params(
+                                &prompt,
+                                budget,
+                                temperature,
+                                0.9,
+                                0,
+                                penalty,
+                                0.0,
+                            )
+                            .unwrap();
                         let effective_len = batch.with_bos(&prompt).len();
                         let expected_pos = if effective_len == 0 {
                             budget as usize
@@ -221,6 +225,7 @@ fn streaming_utf8_flush_and_reset() {
     let mut e = engine();
     e.gguf_vocab = Some(GgufVocab {
         nanbeige: None,
+        gemma4: None,
         id_to_token: vec![
             "<0xE2>".into(),
             "<0x82>".into(),
@@ -567,4 +572,84 @@ fn cpu_prompt_chunks_do_not_depend_on_the_requested_size() {
     assert_eq!(split(5, 2, true), [2, 2, 1]);
     assert_eq!(split(3, 0, true), [1, 1, 1]);
     assert_eq!(split(113, 64, false), [64, 49]);
+}
+
+/// Tokens 0-7, then the byte tokens.
+fn gemma4_engine() -> FlareEngine {
+    let mut tokens: Vec<String> = [
+        "<pad>",
+        "<eos>",
+        "<bos>",
+        "\u{2581}",
+        "a",
+        "\u{2581}a",
+        "<turn|>",
+        "<|turn>",
+    ]
+    .map(String::from)
+    .to_vec();
+    tokens.extend((0..=255u8).map(|b| format!("<0x{b:02X}>")));
+    let strings = |values: &[String]| {
+        MetadataValue::Array(values.iter().cloned().map(MetadataValue::String).collect())
+    };
+    let kinds = (0..tokens.len()).map(|id| match id {
+        0..=2 | 6 | 7 => 3,
+        3..=5 => 1,
+        _ => 6,
+    });
+    let gguf = GgufFile {
+        version: 3,
+        metadata: HashMap::from([
+            (
+                "tokenizer.ggml.model".into(),
+                MetadataValue::String("gemma4".into()),
+            ),
+            ("tokenizer.ggml.tokens".into(), strings(&tokens)),
+            (
+                "tokenizer.ggml.merges".into(),
+                strings(&["\u{2581} a".to_string()]),
+            ),
+            (
+                "tokenizer.ggml.token_type".into(),
+                MetadataValue::Array(kinds.map(MetadataValue::Uint32).collect()),
+            ),
+        ]),
+        tensors: Vec::new(),
+        tensor_data_offset: 0,
+    };
+    let mut engine = engine();
+    engine.gguf_vocab = Some(GgufVocab::from_gguf(&gguf).unwrap());
+    engine
+}
+
+#[test]
+fn gemma4_vocabulary_encodes_and_streams_text() {
+    let mut e = gemma4_engine();
+    // Markers are single tokens, and no space is added in front.
+    assert_eq!(e.encode_text("<|turn>a a<turn|>"), [7, 4, 5, 6]);
+    let smile = e.encode_text("\u{1F600}");
+    assert_eq!(smile.len(), 4);
+    let parts: Vec<_> = smile.iter().map(|&id| e.decode_token_chunk(id)).collect();
+    assert_eq!(parts, ["", "", "", "\u{1F600}"]);
+    assert_eq!(e.decode_token_chunk(5), " a");
+    assert_eq!(e.count_tokens(" a"), 1);
+}
+
+#[test]
+fn a_tokenizer_json_with_gemma4_markers_uses_gemma4_rules() {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..=255u32)
+        .map(|b| (format!("<0x{b:02X}>"), (b + 4).into()))
+        .collect();
+    for (id, token) in ["<|turn>", "\u{2581}", "a", "\u{2581}a"].iter().enumerate() {
+        vocab.insert(token.to_string(), id.into());
+    }
+    let json = serde_json::json!({
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+        "added_tokens": [{"id": 0, "content": "<|turn>"}],
+        "model": {"type": "BPE", "byte_fallback": true, "vocab": vocab, "merges": [["\u{2581}", "a"]]},
+    });
+    let tokenizer = FlareTokenizer::from_json(&json.to_string()).unwrap();
+    assert!(matches!(tokenizer.inner, JsonTokenizer::Gemma4(_)));
+    assert_eq!(tokenizer.encode("<|turn>a a\n").unwrap(), [0, 2, 3, 14]);
+    assert_eq!(tokenizer.decode_bytes(&[3, 14]).unwrap(), b" a\n");
 }

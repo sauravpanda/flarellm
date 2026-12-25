@@ -47,7 +47,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Unsupported: CPU fallback ²⁰ | Tested, Q8_0 fixture only ²⁰ | Unsupported: rejected ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
-| Gemma 4 E2B, text only (Q4_0/F32) | Experimental: fixture tested ²¹ | Unsupported: runs on CPU ²¹ | **Unsupported**: refused at preflight ²¹ | **Unsupported**: refused at preflight ²¹ |
+| Gemma 4 E2B, text only (Q4_0/F32) | Experimental: fixture tested ²¹ | Unsupported: runs on CPU ²¹ | Experimental: official Q4_0 layout, needs OPFS, fixture tested ²¹ | **Unsupported**: refused at preflight ²¹ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
 | BitNet b1.58 ternary | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ | Experimental ¹⁰ |
 
@@ -57,7 +57,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
-| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
+| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)), except Gemma 4 ²¹ | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
 | Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
 | F16 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
 | Q5_0 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
@@ -197,9 +197,12 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     prompts and context reuse. **No released Gemma 4 weights have been run yet**;
     that is an opt-in test (`GEMMA4_GGUF`, `GEMMA4_REFERENCE`). Works in
     `flare-cli` and `flare-server`, not in `NativeEngine`. MoE variants are
-    refused; images and audio are not implemented. The loader needs a
-    memory-mapped file, so preflight refuses these models in the browser; see
-    the [survey](docs/model-survey.md#gemma-4-e2b-in-the-browser) and
+    refused; images and audio are not implemented. In the browser only the
+    tensor formats of the official E2B Q4_0 file are accepted. The 1.3 GB
+    per-layer table stays in the stored file and is read one row per token, so
+    the SDK needs `cache: true` and OPFS, and refuses before the download
+    without them. Browser CI compares the Q4_0 fixture with the same llama.cpp
+    logits. The default browser context is 512 tokens. See the [survey](docs/model-survey.md#gemma-4-e2b-in-the-browser) and
     [the fixture README](flare-loader/tests/fixtures/gemma4/README.md).
 
 ### Browsers and platforms
@@ -643,8 +646,8 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [ ] Qwen3.5 text models on native and WASM CPU. A fixture matches llama.cpp, but no trained model has been compared, and there is no GPU path ([survey](docs/model-survey.md))
-- [ ] Gemma 4 E2B. The native CPU matches llama.cpp on small fixtures; real weights and the browser are open ([survey](docs/model-survey.md#gemma-4-e2b-in-the-browser))
-- [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
+- [ ] Gemma 4 E2B. The native and WASM CPU match llama.cpp on small fixtures; real weights are open ([survey](docs/model-survey.md#gemma-4-e2b-in-the-browser))
+- [ ] Browser Q4_0 weights. Preflight refuses them, except for Gemma 4 ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))
 
