@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Q2_K, Q3_K and Q5_K now decode in ggml's block layouts on the CPU and in the WebGPU shaders; before, most weights got the wrong value. Q2_K read the scales from the wrong end of the block and four consecutive weights per byte instead of weights 32 apart, Q3_K used 8 sub-block scales instead of 16, and Q5_K had the sub-block, scale and high-bit order that Q4_K had.
 - The IQ1_S and IQ2_S WebGPU shaders now read blocks at their packed size (50 and 82 bytes). They assumed padded blocks, so every block after the first in a tensor was decoded from the wrong bytes.
 - GGUF tensor type IDs now match ggml. BF16 (30), IQ3_S (21), IQ2_S (22) and IQ4_XS (23) had the wrong IDs, so files in these formats were refused or, for IQ3_S and IQ2_S, decoded as another format, and I32 and removed Q4_0_4_8 tensors were read as IQ3_S and BF16. Types that ggml removed or Flare cannot decode are now refused by name before their data is read, and inspection no longer reports such files as truncated.
+- `flarellm-core` builds for Intel Macs (`x86_64-apple-darwin`). `matvec` compiled both its Accelerate and AVX2 branches there and failed to type-check.
 - The ggml reference vectors now cover every GGUF block format that has a decoder here except Q8_1, which ggml cannot dequantize.
 
 ### Changed
