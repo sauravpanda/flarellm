@@ -26,6 +26,8 @@ python3 benchmarks/experiment_stats.py
 | 11 | Is Qwen3 faster on the GPU in the browser? | **Yes.** The first word comes **19×** sooner and it writes **2.1×** faster. The same change made SmolLM2 write 1.85× faster, but its first word comes later | Strong, one Mac |
 | 12 | GPU or CPU for a very small model (SmolLM2)? | The GPU starts **7.7×** sooner, but the CPU writes faster. The GPU wins for replies up to roughly 90 tokens | Strong, one Mac |
 | 13 | Do the 4-bit results hold in a real browser page? | **Yes.** On the CPU, 4-bit reads as fast as 8-bit and writes at 0.81× the speed. On the GPU it starts 1.3× sooner and writes at 0.86× | Strong, one Mac |
+| 14 | From what prompt length is the GPU faster in the browser? | From the shortest we tried: Qwen3's first word comes **11×** sooner at 16 tokens and **21×** at 256 | Strong, one Mac |
+| 15 | Does remembering the conversation help in a real page? | **Yes**: the first word comes **5.7× to 19×** sooner on the CPU and **3.3× to 9.3×** on the GPU | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -190,8 +192,8 @@ time used, which background programs barely affect. *Wait* is time on the clock.
 check, three tests with random tokens picked different words where the top choices
 were almost tied.
 
-**What we can't say.** This was one model on one computer, and not yet inside a
-browser page.
+**What we can't say.** This was one model on one computer. Experiment 15 repeats it
+inside a browser page.
 
 ## 6. Same answers as llama.cpp
 
@@ -445,6 +447,58 @@ from the 8-bit one, so this says nothing about answer quality. One round was
 replaced because the browser again reported full storage while saving the model, as
 in experiment 12, this time in a CPU run.
 
+## 14. GPU against CPU by prompt length
+
+**Question.** Starting work on a GPU has a fixed cost. Are very short prompts still
+faster there, and does the lead grow with length?
+
+**Test.** Chromium on the same Mac, prompts of 16, 64 and 256 tokens, ten rounds.
+The table shows the wait for the first word.
+
+| Model | Prompt | CPU | GPU | GPU against CPU | 95% CI |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-0.6B | 16 tokens | 312 ms | 28 ms | **10.8×** | 10.3–11.2 |
+| Qwen3-0.6B | 64 tokens | 1.75 s | 98 ms | **17.1×** | 16.0–18.3 |
+| Qwen3-0.6B | 256 tokens | 7.79 s | 371 ms | **21.4×** | 20.8–22.0 |
+| SmolLM2-135M | 16 tokens | 84 ms | 20 ms | **4.2×** | 4.0–4.3 |
+| SmolLM2-135M | 64 tokens | 348 ms | 63 ms | **5.6×** | 4.9–6.3 |
+| SmolLM2-135M | 256 tokens | 1.49 s | 134 ms | **11.0×** | 9.9–12.2 |
+
+**What it means.** The GPU wins at every length we tried, and by more for longer
+prompts. We found no length at which the CPU starts sooner.
+
+**Limits.** One Mac, whose GPU is strong for a laptop. The browser runs the CPU
+version on one core. A small or old GPU could give a different answer.
+
+## 15. Remembering the conversation in a real page
+
+**Question.** Does experiment 5 hold in Chromium, and is it still worth it on the
+GPU, where reading is already fast?
+
+**Test.** The same chats as experiment 5 with Qwen3-0.6B, through the public SDK.
+Ten rounds each, with and without memory in turns. The wait for the first word:
+
+| Chat so far | Prompt | CPU without | CPU with | Sooner | GPU without | GPU with | Sooner |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 exchange | 113 tokens | 3.3 s | 0.59 s | **5.7×** (5.6–5.8) | 163 ms | 50 ms | **3.3×** (3.3–3.3) |
+| 2 exchanges | 207 tokens | 6.5 s | 0.61 s | **10.5×** (10.2–10.8) | 298 ms | 54 ms | **5.5×** (5.5–5.6) |
+| 4 exchanges | 378 tokens | 11.8 s | 0.63 s | **18.8×** (18.5–19.1) | 567 ms | 61 ms | **9.3×** (9.2–9.4) |
+
+**What it means.** With memory, the wait hardly grows with the chat on either
+device. With both the GPU and memory, the first word of a fifth message takes about
+0.06 s, against 11.8 s with neither.
+
+**Were the replies the same?** On the GPU, all 30 pairs were. On the CPU, 28 of 30
+were; two differed from the second and the fourth token on. The model picks the
+word with the highest score, and in one of the two the best two were almost tied.
+In the other they were not that close, so we looked further: just cutting the
+prompt into different chunks moved the gap between them from 0.01 to 0.37, with or
+without memory. The SDK sizes its chunks by time, so on the CPU a close choice can
+go either way between runs, even at temperature 0. We didn't reproduce the exact
+split, so this is the likely cause, not a proven one.
+
+**Limits.** One model on one Mac, and 8-token replies.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -457,7 +511,7 @@ in experiment 12, this time in a CPU run.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 13 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 15 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -469,9 +523,8 @@ in experiment 12, this time in a CPU run.
 ## What to test next
 
 1. Record a clean baseline on an idle machine, with at least 10 rounds.
-2. Repeat experiment 5 in a real browser; it ran under Node.js.
-3. Test tool calling with a larger model, to see whether the details improve.
-4. Test other hardware: newer Macs, Windows and Linux PCs, and phones.
+2. Test tool calling with a larger model, to see whether the details improve.
+3. Test other hardware: newer Macs, Windows and Linux PCs, and phones.
 
 ## Where the data is
 
@@ -490,3 +543,5 @@ in experiment 12, this time in a CPU run.
 | 11 | [`2026-12-25-apple-m1-max-qwen3-webgpu.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-webgpu.json), from `flare-web/tests/browser/run.mjs --bench` |
 | 12 | [`2026-12-25-apple-m1-max-smollm2-gpu-cpu.json`](../benchmarks/browser/2026-12-25-apple-m1-max-smollm2-gpu-cpu.json), same tool |
 | 13 | [`2026-12-25-apple-m1-max-qwen3-chromium-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-q4km.json), same tool |
+| 14 | [`2026-12-25-apple-m1-max-chromium-prompt-lengths.json`](../benchmarks/browser/2026-12-25-apple-m1-max-chromium-prompt-lengths.json), same tool |
+| 15 | [`2026-12-25-apple-m1-max-qwen3-chromium-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-reuse.json), from [`reuse_browser.mjs`](../benchmarks/reuse_browser.mjs) |

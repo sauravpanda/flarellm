@@ -191,6 +191,26 @@ for name in ("q8_cpu", "q4_cpu", "q8_gpu", "q4_gpu"):
                   for k in ("wasm_heap_bytes", "process_tree_peak_over_idle_bytes"))
     print(f"{name}: WASM heap {heap:.2f} GiB, browser peak over idle {tree:.2f} GiB")
 
+print("\n14. First token in Chromium by prompt length, GPU / CPU")
+rounds = load("benchmarks/browser/2026-12-25-apple-m1-max-chromium-prompt-lengths.json")["rounds"]
+for model in ("qwen3", "smollm2"):
+    for length in ("16", "64", "256"):
+        cpu, gpu = ([r[f"{model}_{b}"][length] for r in rounds] for b in ("cpu", "gpu"))
+        show_ratio(f"{model}, {length} tokens", [c / g for c, g in zip(cpu, gpu)])
+        print(f"      median {median(cpu):.0f} ms on the CPU, {median(gpu):.0f} ms on the GPU")
+
+print("\n15. Follow-up messages in Chromium, first token without reuse / with reuse")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-reuse.json")
+for backend, cases in data["results"].items():
+    for case in cases:
+        rounds = case["rounds"]
+        show_ratio(f"{backend}, {case['history_turns']} earlier exchanges",
+                   [r["full"]["ttft_ms"] / r["reuse"]["ttft_ms"] for r in rounds])
+        same = sum(r["full"]["tokens"] == r["reuse"]["tokens"] for r in rounds)
+        print(f"      {rounds[0]['full']['prompt_tokens']} tokens, {rounds[0]['reuse']['reused']} reused; median"
+              f" {median(r['full']['ttft_ms'] for r in rounds):.0f} ms without,"
+              f" {median(r['reuse']['ttft_ms'] for r in rounds):.0f} ms with; same reply {same}/{len(rounds)}")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),
