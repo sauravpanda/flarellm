@@ -33,7 +33,10 @@ export interface MemoryEstimate {
   budgetBytes: number;
   wasmLimitBytes: number;
   fits: boolean;
+  /** Weights in GPU buffers. */
   gpuUploadBytes: number | null;
+  /** Keys, values and other state in GPU buffers, if stored as f32. */
+  gpuStateBytes: number | null;
   gpuFits: boolean | null;
   contextLen: number;
   /** What the estimate assumes; it is not a guarantee of available memory. */

@@ -1,4 +1,9 @@
-"""Redistributable deterministic Nanbeige GGUFs, generated without ML packages."""
+"""Redistributable deterministic Nanbeige GGUFs, generated without ML packages.
+
+`python3 generate.py` writes both. `decoded(name)` returns one with the same
+weights as F32: what an engine computes that does not quantize activations
+(see export_reference.py).
+"""
 import hashlib
 import random
 import struct
@@ -52,11 +57,43 @@ def q6_k(rng):
     return noise(rng, 192) + pack('<16b', *scales) + pack('<e', rng.uniform(3.1e-5, 4.5e-5))
 
 
+def six_bit_values(packed):
+    """Inverse of six_bit."""
+    scales = [packed[j] & 63 for j in range(4)] + [packed[8 + j] & 15 | packed[j] >> 6 << 4 for j in range(4)]
+    mins = [packed[4 + j] & 63 for j in range(4)] + [packed[8 + j] >> 4 | packed[4 + j] >> 6 << 4 for j in range(4)]
+    return scales, mins
+
+
+def decode(kind, block):
+    """The weights of one block, as ggml's dequantize_row functions give them."""
+    if kind == Q8_0:
+        d, *q = struct.unpack('<e32b', block)
+        return [d * v for v in q]
+    if kind == Q6_K:
+        q = []
+        for half in range(2):
+            low, high = block[64 * half:64 * (half + 1)], block[128 + 32 * half:160 + 32 * half]
+            for part in range(4):
+                nibbles = low[32 * (part % 2):32 * (part % 2 + 1)]
+                q += [((n >> 4 * (part // 2)) & 15 | (h >> 2 * part & 3) << 4) - 32 for n, h in zip(nibbles, high)]
+        *scales, d = struct.unpack('<16be', block[192:])
+        return [d * scales[i // 16] * v for i, v in enumerate(q)]
+    d, dmin = struct.unpack('<ee', block[:4])
+    scales, mins = six_bit_values(block[4:16])
+    high, low = (block[16:48], block[48:]) if kind == Q5_K else (bytes(32), block[16:])
+    q = []
+    for group in range(4):
+        nibbles = low[32 * group:32 * (group + 1)]
+        for part in range(2):
+            q += [n >> 4 * part & 15 | (h >> (2 * group + part) & 1) << 4 for n, h in zip(nibbles, high)]
+    return [d * scales[i // 32] * v - dmin * mins[i // 32] for i, v in enumerate(q)]
+
+
 BLOCKS = {Q8_0: (32, q8_0), Q4_K: (256, q4_k), Q5_K: (256, q5_k), Q6_K: (256, q6_k)}
 
 
-def build(seed, hidden, ffn, heads, kv_heads, head_dim, file_type, kind_of):
-    """`kind_of(tensor, layer)` picks the ggml type of a matrix."""
+def build(seed, hidden, ffn, heads, kv_heads, head_dim, file_type, kind_of, as_f32=False):
+    """`kind_of(tensor, layer)` picks the ggml type of a matrix; `as_f32` decodes it."""
     rng = random.Random(seed)
     vocab, layers = 128, 2
     # Nanbeige 4.3 conventions: two loops, a norm after each of them, a head
@@ -83,7 +120,11 @@ def build(seed, hidden, ffn, heads, kv_heads, head_dim, file_type, kind_of):
         else:
             size, block = BLOCKS[kind]
             assert cols % size == 0
-            data = b''.join(block(rng) for _ in range(rows * cols // size))
+            blocks = [block(rng) for _ in range(rows * cols // size)]
+            data = b''.join(blocks)
+            if as_f32:
+                data = b''.join(pack(f'<{size}f', *decode(kind, b)) for b in blocks)
+                kind = F32
         # Q/K rows are in GGUF adjacent-pair (llama.cpp LlamaModel.permute) order.
         tensors.append((tensor_name, dims, kind, data))
 
@@ -140,6 +181,11 @@ FIXTURES = {
 }
 # Seeds picked by select_seeds.py, from llama.cpp's output alone.
 SEEDS = {'gqa.gguf': 23, 'q4km.gguf': 139}
+
+
+def decoded(fixture):
+    return build(SEEDS[fixture], *FIXTURES[fixture], as_f32=True)
+
 
 if __name__ == '__main__':
     for fixture, arguments in FIXTURES.items():

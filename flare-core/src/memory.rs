@@ -270,7 +270,11 @@ pub struct PeakMemoryEstimate {
     pub budget_bytes: u64,
     pub wasm_limit_bytes: u64,
     pub fits: bool,
+    /// Weights in GPU buffers.
     pub gpu_upload_bytes: Option<u64>,
+    /// Keys, values and other state in GPU buffers, if stored as f32. Keys
+    /// and values take half of it on devices with f16 support.
+    pub gpu_state_bytes: Option<u64>,
     /// `None` when no GPU plan was supplied.
     pub gpu_fits: Option<bool>,
     pub context_len: u64,
@@ -343,6 +347,9 @@ pub fn estimate_peak_memory(input: &PeakMemoryInput) -> PeakMemoryEstimate {
         "WASM linear memory never shrinks, so the load peak is also its steady-state size".into(),
         "Allocator fragmentation, the JS engine and browser overhead are not included".into(),
     ];
+    let gpu_state_bytes = input
+        .gpu
+        .map(|_| kv_cache_bytes(&input.shape, input.context_len, KvDtype::F32));
     let (gpu_upload_bytes, gpu_fits) = match &input.gpu {
         Some(gpu) => {
             assumptions.push(format!(
@@ -356,7 +363,11 @@ pub fn estimate_peak_memory(input: &PeakMemoryInput) -> PeakMemoryEstimate {
             }
             let limit = gpu.max_binding_bytes.min(gpu.max_buffer_bytes);
             let fits = gpu.largest_buffer_bytes <= limit
-                && gpu.budget_bytes.is_none_or(|b| gpu.upload_bytes <= b);
+                && gpu.budget_bytes.is_none_or(|b| {
+                    gpu.upload_bytes
+                        .saturating_add(gpu_state_bytes.unwrap_or(0))
+                        <= b
+                });
             (Some(gpu.upload_bytes), Some(fits))
         }
         None => (None, None),
@@ -374,6 +385,7 @@ pub fn estimate_peak_memory(input: &PeakMemoryInput) -> PeakMemoryEstimate {
         wasm_limit_bytes: input.wasm_limit_bytes,
         fits,
         gpu_upload_bytes,
+        gpu_state_bytes,
         gpu_fits,
         context_len: input.context_len,
         assumptions,

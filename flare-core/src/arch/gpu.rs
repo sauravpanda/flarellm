@@ -104,6 +104,11 @@ pub enum GpuOp {
         inv_freqs: VectorId,
         data: ScratchId,
     },
+    /// Like `Rope`, for the adjacent pairs of GGUF Q and K rows.
+    RopePairs {
+        inv_freqs: VectorId,
+        data: ScratchId,
+    },
     /// Write the rows of `input` to their positions in `state`.
     Append {
         input: ScratchId,
@@ -178,12 +183,18 @@ impl<'a> GpuGraph<'a> {
 
     /// Add a matrix and multiply `input` by it.
     pub fn mat_mul(&mut self, matrix: GpuMatrix<'a>, input: ScratchId, output: ScratchId) {
-        self.matrices.push(matrix);
+        let matrix = self.matrix(matrix);
         self.ops.push(GpuOp::MatMul {
-            matrix: MatrixId(self.matrices.len() - 1),
+            matrix,
             input,
             output,
         });
+    }
+
+    /// Add a matrix. It is uploaded once, however many operations use it.
+    pub fn matrix(&mut self, matrix: GpuMatrix<'a>) -> MatrixId {
+        self.matrices.push(matrix);
+        MatrixId(self.matrices.len() - 1)
     }
 
     /// Add norm weights and normalize `input` with them.
@@ -253,7 +264,7 @@ impl<'a> GpuGraph<'a> {
                         && scratch(input)?.is_multiple_of(width)
                         && scratch(input)? == scratch(output)?
                 }
-                GpuOp::Rope { inv_freqs, data } => {
+                GpuOp::Rope { inv_freqs, data } | GpuOp::RopePairs { inv_freqs, data } => {
                     let half = vector(inv_freqs)?;
                     half > 0 && scratch(data)?.is_multiple_of(2 * half)
                 }

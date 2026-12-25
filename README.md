@@ -43,7 +43,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested, fixture only ¹⁵ | Experimental: fixture only ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ |
-| Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Unsupported: CPU fallback ¹⁹ | Tested, fixture only ¹⁹ | Unsupported: rejected ¹⁹ |
+| Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ |
 | Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Unsupported: CPU fallback ²⁰ | Tested, Q8_0 fixture only ²⁰ | Unsupported: rejected ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
@@ -168,14 +168,15 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 19. `flare-loader/tests/nanbeige.rs` checks two untrained Nanbeige-convention
     fixtures, one with Q8_0 layers and one with the official Q4_K_M type mix,
     against pinned llama.cpp logits and greedy tokens on native CPU in CI. The
-    packaged browser runner repeats this on WASM CPU. Token IDs are checked
-    against Hugging Face, including non-ASCII text. **The official 3B weights
+    packaged browser runner repeats this on WASM CPU.
+    `flare-gpu/tests/nanbeige_fixture.rs` and the same browser runner check one,
+    two and three loops on WebGPU. Token IDs are checked against Hugging Face, including non-ASCII text. **The official 3B weights
     have not been run**, natively or in a browser: only their header and
     vocabulary were checked, so preflight says experimental. An opt-in test
     (`NANBEIGE_GGUF`) is ready for them. The official Q4_K_M file needs an
     estimated 3.2 GiB of WASM memory at 512 tokens, under the 4 GiB limit; the SDK
-    refuses contexts above 2048. WebGPU is refused. See
-    [the fixture README](flare-loader/tests/fixtures/nanbeige/README.md).
+    refuses contexts above 2048. On WebGPU the weights take about 2.45 GB of GPU
+    memory as well. See [the fixture README](flare-loader/tests/fixtures/nanbeige/README.md).
 20. `flare-loader/tests/qwen35.rs` checks a fixture with Gated DeltaNet and
     gated full-attention layers, partial rotary positions, a tied output and an
     unused MTP block against 16 steps of pinned llama.cpp logits, with Q8_0 and
@@ -609,7 +610,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
 - [x] Liquid LFM3 text architecture on CPU and WebGPU, native and browser, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
-- [x] Nanbeige 4.3 architecture on native and WASM CPU, tested on fixtures; the official 3B weights were not run ([survey](docs/model-survey.md))
+- [x] Nanbeige 4.3 architecture on CPU and WebGPU, native and browser, tested on fixtures; the official 3B weights were not run ([survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API
 - [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths

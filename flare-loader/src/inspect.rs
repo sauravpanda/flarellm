@@ -617,6 +617,32 @@ fn build_report(
             webgpu.downgrade(SupportLevel::Unsupported, reason);
         }
     }
+    // What the GPU gets from a model with its own graph: every matrix once, as
+    // the loader holds it. The embedding stays on the CPU unless it is the output.
+    let mut upload_bytes = raw_bytes;
+    if let Some(packed) = &own_packed {
+        let resident = |t: &TensorInfo| {
+            if !packed.contains(&t.name) {
+                tensor_elements(t).saturating_mul(4)
+            } else if crate::gguf::has_cpu_kernel(t.dtype) {
+                tensor_bytes(t).unwrap_or(0)
+            } else {
+                (tensor_elements(t) / 32).saturating_mul(34)
+            }
+        };
+        let untied = gguf.find_tensor("output.weight").is_some();
+        let uploaded = gguf.tensors.iter().filter(|t| {
+            (packed.is_empty() || packed.contains(&t.name))
+                && !(untied && t.name == "token_embd.weight")
+        });
+        (upload_bytes, largest_raw) = (0, 0);
+        for t in uploaded {
+            upload_bytes = upload_bytes.saturating_add(resident(t));
+            if !matches!(t.name.as_str(), "token_embd.weight" | "output.weight") {
+                largest_raw = largest_raw.max(resident(t));
+            }
+        }
+    }
     // What the browser loader keeps in memory (see `weights::matmul_skip_set`).
     let mut resident_raw_bytes = raw_bytes;
     if browser {
@@ -735,6 +761,10 @@ fn build_report(
                 SupportLevel::Experimental,
                 "Nanbeige was checked with small reference models, not with the official weights",
             );
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "Nanbeige on WebGPU was checked with small reference models, not with the official weights",
+            );
         }
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
@@ -846,7 +876,7 @@ fn build_report(
     if let (Some(dims), false) = (&dimensions, truncated) {
         let default_budget = if browser { 2 << 30 } else { 16 << 30 };
         let gpu = (webgpu.status != SupportLevel::Unsupported).then(|| GpuPlanInput {
-            upload_bytes: raw_bytes,
+            upload_bytes,
             largest_buffer_bytes: largest_raw,
             max_binding_bytes: options
                 .gpu_max_binding_bytes

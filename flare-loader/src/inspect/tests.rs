@@ -459,13 +459,19 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let r = complete(&header, Some(size), &options);
     assert_eq!(r.dimensions.map(|d| d.layers), Some(22));
     assert_eq!(r.context.engine_default, 512);
-    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Experimental);
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
     let memory = r.memory.expect("memory");
     // 352 KiB per token: 22 layers x 2 loops x (keys + values) x 8 x 128 x f32.
     assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
     // Every tensor is held as stored, once: no f32 embedding or output layer.
     assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
+    // The GPU gets the same weights once, without the embedding and the norms.
+    let on_cpu = 3072 * 166_144 / 256 * 144 + 45 * 3072 * 4;
+    let uploaded = memory.weights_bytes - on_cpu;
+    assert_eq!(memory.gpu_upload_bytes, Some(uploaded));
+    assert_eq!(memory.gpu_state_bytes, Some(memory.kv_cache_bytes));
+    assert_eq!(memory.gpu_fits, Some(true));
     // Loaded a tensor at a time, so the file is never in WASM memory as a whole.
     let output = 3072 * 166_144 / 256 * 210;
     let load = memory.wasm_peak_bytes
@@ -489,6 +495,8 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let once = complete(&header, Some(size), &options);
     let once = once.memory.expect("memory");
     assert_eq!(once.kv_cache_bytes, 512 * 176 * 1024);
+    assert_eq!(once.gpu_state_bytes, Some(512 * 176 * 1024));
+    assert_eq!(once.gpu_upload_bytes, Some(uploaded));
 
     let native = InspectOptions {
         target: Target::Native,

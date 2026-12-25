@@ -13,12 +13,14 @@ on:
       - 'flare-loader/src/rope_layout.rs'
       - 'flare-loader/tests/fixtures/granite/**'
       - 'flare-loader/tests/fixtures/lfm3/**'
+      - 'flare-loader/tests/fixtures/nanbeige/**'
       - 'flare-loader/tests/fixtures/q4km/**'
       - 'flare-loader/tests/fixtures/qwen3/**'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/src/lib.rs'
       - 'flare-web/tests/browser/gpu-regression.mjs'
       - 'flare-web/tests/browser/lfm3-reference.mjs'
+      - 'flare-web/tests/browser/nanbeige-reference.mjs'
       - 'flare-web/tests/browser/rope-reference.mjs'
   workflow_dispatch:
   schedule:
