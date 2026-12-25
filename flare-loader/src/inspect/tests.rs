@@ -670,3 +670,53 @@ fn report_serializes_with_camel_case_keys() {
     assert_eq!(options.context_length, Some(512));
     assert_eq!(options.kv_dtype, Some(KvDtype::F16));
 }
+
+#[test]
+fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
+    let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
+    let size = Some(fixture.len() as u64);
+    let options = InspectOptions {
+        context_length: Some(100),
+        ..Default::default()
+    };
+    let r = complete(fixture, size, &options);
+    assert_eq!(r.architecture.as_deref(), Some("qwen35"));
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen35 WebGPU"));
+    assert_eq!(r.quantization.dominant, "Q8_0");
+    // The fixture has no vocabulary. No matrix is reported as f32 or converted.
+    assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);
+    // Only one of the four layers stores keys and values: 2 heads of 32 floats.
+    // The other three keep 3 convolution rows and 4 heads of 32 x 32. The
+    // estimate rounds the sum up to whole K/V layers.
+    let memory = r.memory.unwrap();
+    let kv_layer = 2 * 2 * 32 * 4 * 100u64;
+    let state = kv_layer + 3 * (3 * 256 + 4 * 32 * 32) * 4;
+    assert_eq!(memory.kv_cache_bytes, state.div_ceil(kv_layer) * kv_layer);
+    // The tied embedding counts once, packed; only small tensors are f32.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    let (packed, dense): (Vec<_>, Vec<_>) = gguf
+        .tensors
+        .iter()
+        .partition(|t| crate::gguf::can_pack_for_cpu(t));
+    assert!(packed.iter().any(|t| t.name == "token_embd.weight"));
+    assert!(gguf.find_tensor("output.weight").is_none());
+    let packed: u64 = packed.iter().map(|t| t.byte_size()).sum();
+    let dense: u64 = dense.iter().map(|t| t.numel() * 4).sum();
+    assert_eq!(memory.weights_bytes, packed + dense);
+
+    let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    gguf.metadata.insert(
+        "qwen35.context_length".into(),
+        MetadataValue::Uint32(262_144),
+    );
+    let r = build_report(&gguf, size, &InspectOptions::default()).unwrap();
+    assert_eq!(r.context.engine_default, 512);
+
+    // An unusable model is a reason, not a failed inspection.
+    gguf.tensors.retain(|t| t.name != "blk.1.ssm_a");
+    let r = build_report(&gguf, None, &InspectOptions::default()).unwrap();
+    assert!(!r.loadable);
+    assert!(r.compatibility.cpu.reasons[0].contains("blk.1.ssm_a"));
+}

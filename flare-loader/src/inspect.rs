@@ -510,7 +510,10 @@ fn build_report(
         if is_matmul(&t.name) {
             raw_bytes = raw_bytes.saturating_add(bytes);
             largest_raw = largest_raw.max(bytes);
-            *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            // A packed embedding is not a layer matrix.
+            if t.name.starts_with("blk.") {
+                *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            }
             if !matmul_formats.contains(&t.dtype) {
                 matmul_formats.push(t.dtype);
             }
@@ -714,6 +717,12 @@ fn build_report(
                 "LFM3 was checked with a small reference model, not with the official weights",
             );
         }
+        if config.architecture == Architecture::Qwen35 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Qwen3.5 was checked with a small reference model, not with trained weights",
+            );
+        }
         if config.architecture == Architecture::Nanbeige {
             cpu.downgrade(
                 SupportLevel::Experimental,
@@ -789,6 +798,7 @@ fn build_report(
                 && matches!(
                     c.architecture,
                     Architecture::Qwen3
+                        | Architecture::Qwen35
                         | Architecture::Granite
                         | Architecture::Lfm3
                         | Architecture::Nanbeige

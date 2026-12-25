@@ -1495,6 +1495,7 @@ impl FlareEngine {
             ChatTemplate::ChatML => "ChatML".to_string(),
             ChatTemplate::Qwen2 => "Qwen2.5".to_string(),
             ChatTemplate::Qwen3 => "Qwen3 (non-thinking)".to_string(),
+            ChatTemplate::Qwen35 => "Qwen3.5 (non-thinking)".to_string(),
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
@@ -2585,11 +2586,8 @@ impl FlareEngine {
 
     fn json_eos_tokens(&self) -> Vec<u32> {
         let mut eos: Vec<u32> = self.eos_token_id.into_iter().collect();
-        if self.model.config().architecture == flare_core::config::Architecture::Qwen3
-            && !eos.contains(&151643)
-        {
-            eos.push(151643);
-        }
+        let secondary = self.model.config().secondary_eos_token();
+        eos.extend(secondary.filter(|id| !eos.contains(id)));
         eos
     }
 
@@ -3862,6 +3860,7 @@ fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
     if matches!(
         config.architecture,
         flare_core::config::Architecture::Qwen3
+            | flare_core::config::Architecture::Qwen35
             | flare_core::config::Architecture::Granite
             | flare_core::config::Architecture::Lfm3
             | flare_core::config::Architecture::Nanbeige

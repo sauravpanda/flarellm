@@ -33,6 +33,8 @@ pub enum ChatTemplate {
     Qwen2,
     /// Qwen3 text-only template with enable_thinking=false.
     Qwen3,
+    /// Qwen3.5 text-only template without thinking (its default).
+    Qwen35,
     /// Phi-3 / Phi-3.5 instruct format (`<|user|>...<|end|>`)
     Phi3,
     /// Gemma 2 instruct format (`<start_of_turn>...<end_of_turn>`)
@@ -69,6 +71,7 @@ impl ChatTemplate {
         match arch.to_lowercase().as_str() {
             "llama" => ChatTemplate::Llama3,
             "qwen3" => ChatTemplate::Qwen3,
+            "qwen35" => ChatTemplate::Qwen35,
             "qwen2" | "mistral" => ChatTemplate::ChatML,
             "phi3" => ChatTemplate::Phi3,
             "gemma2" => ChatTemplate::Gemma,
@@ -84,6 +87,8 @@ impl ChatTemplate {
     pub fn from_gguf_template(template_str: &str, arch: &str) -> Self {
         if arch.eq_ignore_ascii_case("qwen3") {
             ChatTemplate::Qwen3
+        } else if arch.eq_ignore_ascii_case("qwen35") {
+            ChatTemplate::Qwen35
         } else if arch.eq_ignore_ascii_case("granite") && template_str.contains("<|im_start|>") {
             ChatTemplate::Granite
         } else if arch.eq_ignore_ascii_case("lfm3") && template_str.contains("<|im_start|>") {
@@ -115,6 +120,7 @@ impl ChatTemplate {
             ChatTemplate::ChatML => format_chatml(messages),
             ChatTemplate::Qwen2 => format_qwen2(messages),
             ChatTemplate::Qwen3 => format_qwen3(messages),
+            ChatTemplate::Qwen35 => format_qwen35(messages),
             ChatTemplate::Phi3 => format_phi3(messages),
             ChatTemplate::Gemma => format_gemma(messages),
             ChatTemplate::Granite => format_granite(messages),
@@ -177,6 +183,50 @@ fn format_qwen3(messages: &[ChatMessage]) -> String {
             out.push_str(&message.content);
         }
         out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    out
+}
+
+/// The official Qwen3.5 template for text messages, without tools. Unlike
+/// Qwen3's, it trims every message and always writes a think block for
+/// assistant turns after the last user query. The official template refuses
+/// conversations without a user query; this renders them as if the last
+/// message were one.
+fn format_qwen35(messages: &[ChatMessage]) -> String {
+    let last_query = messages
+        .iter()
+        .rposition(|m| {
+            let content = m.content.trim();
+            m.role == Role::User
+                && !(content.starts_with("<tool_response>")
+                    && content.ends_with("</tool_response>"))
+        })
+        .unwrap_or(messages.len().saturating_sub(1));
+    let mut out = String::new();
+    for (index, message) in messages.iter().enumerate() {
+        let content = message.content.trim();
+        let role = match message.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => {
+                let first = content.split("</think>").next().unwrap_or("");
+                let last = content.rsplit("</think>").next().unwrap_or("");
+                let (reasoning, answer) = if content.contains("</think>") {
+                    let reasoning = first.rsplit("<think>").next().unwrap_or("");
+                    (reasoning.trim(), last.trim_start_matches('\n'))
+                } else {
+                    ("", content)
+                };
+                out.push_str("<|im_start|>assistant\n");
+                if index > last_query {
+                    out.push_str(&format!("<think>\n{reasoning}\n</think>\n\n"));
+                }
+                out.push_str(&format!("{answer}<|im_end|>\n"));
+                continue;
+            }
+        };
+        out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
     }
     out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
     out

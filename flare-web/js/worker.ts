@@ -259,7 +259,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
               ? 'LFM3 WebGPU execution is unsupported; select backend: cpu'
               : architecture === 'nanbeige'
                 ? 'Nanbeige WebGPU execution is unsupported; select backend: cpu'
-                : 'WebGPU initialization failed');
+                : architecture === 'qwen35'
+                  ? 'Qwen3.5 WebGPU execution is unsupported; select backend: cpu'
+                  : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Failures other than lack of room surface to callers.
         if (cache && bytes && source === 'network') {

@@ -67,6 +67,9 @@ pub enum Architecture {
     Qwen2,
     /// Dense Qwen3 with per-head Q/K RMSNorm and independent head dimensions.
     Qwen3,
+    /// Qwen3.5 text models: Gated DeltaNet layers with full attention in between
+    /// ([`crate::arch::qwen35`]).
+    Qwen35,
     Mistral,
     /// Phi-3 / Phi-3.5 mini — forward pass identical to Llama, different chat template.
     Phi3,
@@ -85,11 +88,19 @@ pub enum Architecture {
 }
 
 impl ModelConfig {
-    /// Recognize the configured EOS plus Qwen3's secondary end-of-text token.
-    /// The official Qwen3 generation config uses both 151645 and 151643.
+    /// The end-of-text token that official Qwen3 and Qwen3.5 configurations use
+    /// besides the end-of-turn token named in GGUF files.
+    pub fn secondary_eos_token(&self) -> Option<u32> {
+        match self.architecture {
+            Architecture::Qwen3 => Some(151643),
+            Architecture::Qwen35 => Some(248044),
+            _ => None,
+        }
+    }
+
+    /// Recognize the configured EOS plus [`Self::secondary_eos_token`].
     pub fn is_eos_token(&self, token: u32, configured_eos: Option<u32>) -> bool {
-        configured_eos == Some(token)
-            || (self.architecture == Architecture::Qwen3 && token == 151643)
+        configured_eos == Some(token) || self.secondary_eos_token() == Some(token)
     }
 
     /// Factor applied to query vectors so that the standard
@@ -221,6 +232,14 @@ mod tests {
         assert!(config.is_eos_token(151643, Some(151645)));
         assert!(!config.is_eos_token(151644, Some(151645)));
         assert!(!ModelConfig::default().is_eos_token(151643, Some(2)));
+
+        let config = ModelConfig {
+            architecture: Architecture::Qwen35,
+            ..ModelConfig::default()
+        };
+        assert!(config.is_eos_token(248046, Some(248046)));
+        assert!(config.is_eos_token(248044, Some(248046)));
+        assert!(!config.is_eos_token(151643, Some(248046)));
     }
 
     #[test]

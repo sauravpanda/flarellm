@@ -32,7 +32,7 @@ code but no reference tests.
 | Model (official GGUF) | Released | Sizes ≤4B | License | GGUF `general.architecture` | Differences from what Flare ran | Preflight before this work | Class |
 |---|---|---|---|---|---|---|---|
 | **IBM Granite 4.2** (`ibm-granite/granite-4.2-3b-GGUF`, official) | 2026-08 | 3B (40 layers, 2560 wide, GQA 40/8, head 64) | Apache-2.0 | `granite` | Llama graph plus `attention.scale` = 1/head_dim (not 1/√head_dim). Embedding, residual and logit multipliers are all 1.0. RoPE base 1e7, untied head, ChatML tokens with an empty `<think></think>` generation prompt, lone GPT-2 ByteLevel tokenizer | Unsupported architecture | **Small changes (done, see below)** |
-| Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | New ops |
+| Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | **New ops: text on CPU done, see below** |
 | Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also a tensor type 30 that Flare cannot dequantize) | New ops |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
 | Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | Fixture verified on CPU; official weights not run; restrictive license |
@@ -68,8 +68,9 @@ available to evaluate.
    native-only. It belongs in the same #448 verification.
 3. **Qwen3.5 0.8B/2B: the best next new architecture for the browser.** It is
    small, Apache-2.0 and strong. It needs Gated DeltaNet (a recurrent state per
-   layer), short convolutions, output gating and partial M-RoPE. This is a
-   significant CPU and WGSL project. Track it as its own issue.
+   layer), short convolutions, output gating and partial M-RoPE. **The CPU part
+   is implemented** for text; see [what was verified](#qwen35-what-was-verified).
+   WebGPU is refused until its kernels exist.
 4. **Defer:** Gemma 4 E2B/E4B (per-layer embeddings and KV sharing; E2B's Q8_0
    is 5 GB), Aion and olmicro (no GGUF yet).
 5. **LFM3 1.7B: architecture implemented on CPU, official weights not run.**
@@ -143,6 +144,37 @@ original.
   `\s+` alternative of the Hugging Face ByteLevel regex. Flare therefore
   requires the original `tokenizer.json` for Granite, which preflight already
   reports.
+
+## Qwen3.5: what was verified
+
+Formulas and tensor names follow llama.cpp
+`f3f1a8f2760f28325a5ec20c05b171e5b7c83a29`.
+
+| Checked | How | Result |
+|---|---|---|
+| Logits and greedy tokens, Q8_0 and F32 | Synthetic 4-layer model against pinned llama.cpp, 16 steps. Both on native CPU, Q8_0 also on WASM CPU | Within the documented bounds, same tokens ([fixture](../flare-loader/tests/fixtures/qwen35/README.md)) |
+| Prompt splitting and context reuse | Whole prompt, chunks and single tokens; exact prefix extended, anything else starts over | Same result up to rounding |
+| Tokenizer and chat template | 99 texts and 6 conversations against Hugging Face tokenizers and Jinja2 | Identical IDs ([fixture](../flare-core/tests/fixtures/qwen35/README.md)) |
+| Preflight and embedded tokenizer | Headers of `unsloth/Qwen3.5-0.8B-GGUF` Q8_0 and Q4_K_M, without weights | Accepted as experimental |
+| Malformed files | Wrong metadata, shapes, formats, truncation and random header damage | Errors, no panics |
+
+**Not verified:** any trained Qwen3.5 model, so neither its answers nor its real
+memory use or speed. The 2B size was checked only by reading its configuration,
+which differs from 0.8B in width. The 4B size and larger ones were not looked at.
+
+Notes for later work:
+
+- For text, interleaved M-RoPE is ordinary RoPE: the time, height and width
+  positions are equal, and the sections `[11, 11, 10, 0]` never reach the fourth,
+  which is always 0. The loader refuses layouts where that is not so.
+- Only every fourth layer stores keys and values. In 0.8B that is 24 KiB for each
+  token as F32, plus about 20 MB of recurrent state whatever the length.
+- The recurrent state cannot go back, so speculative decoding is off, and a
+  prompt that changes earlier text is processed from the start. A follow-up chat
+  message does change it: the template drops the empty `<think>` block of earlier
+  replies.
+- Tool calls use Flare's generic format. Qwen3.5's own template has a different
+  one, which is not implemented.
 
 ## Sources
 
