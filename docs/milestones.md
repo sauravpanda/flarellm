@@ -183,11 +183,11 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
-| 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 1 | A 3B model in the browser | None | M | Granite 4.2 3B now fits the memory limit; it needs the GPU to be quick | The real 4-bit model answers in Chromium on the GPU, with memory and speed recorded |
+| 2 | New small models: Qwen3.5, LFM3, Gemma 4 E2B, Nanbeige 4.3 | None | L | The recent small models do not run yet | Each matches llama.cpp on a fixture and on the real model. Qwen3.5 and LFM3 also run in the browser |
+| 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
 
-Items 1 and 2 finish milestones 1 and 4. Qwen3 on the GPU, the
+0.5.0 was published on 2026-12-25; a clean install answered in Chromium. Item 3 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue

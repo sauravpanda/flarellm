@@ -57,8 +57,9 @@ available to evaluate.
    one scalar (the attention multiplier), a tokenizer variant and a chat
    template. Strict validation rejects the Granite variants Flare cannot run
    (non-unit multipliers as in Granite 3.x, MoE, biases, NoPE, RoPE scaling).
-   Its 3B size means it is a **native** model. Preflight estimates a 7.9 GB
-   browser peak even at Q4_K_M, beyond the 4 GiB WASM limit. See
+   Its 3B size means it is a **native** model. At the time of
+   the survey its Q4_K_M needed more than the 4 GiB WASM limit; since then the
+   browser loader needs about 2.6 GB for it. See
    [GRANITE.md](../GRANITE.md).
 2. **Qwen2.5 0.5B/1.5B (#448): verified on CPU.** It is older but
    browser-sized and Apache-2.0. Reference tests now cover the fixture and
