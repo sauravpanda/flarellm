@@ -1,4 +1,4 @@
-# Qwen3-0.6B
+# Qwen3
 
 Flare supports the official **Qwen/Qwen3-0.6B Q8_0 GGUF with its original
 JSON tokenizer** on native CPU and browser WASM CPU. Browser chat defaults to
@@ -23,15 +23,34 @@ console.log(answer.text);
 flare.dispose();
 ```
 
-Build/install the package from this branch to use this support; this change
-publishes no npm release. See [SDK setup](flare-web/README.md) for module workers,
+The published npm package (0.2.21) does not include this support yet, so build
+and install the package from source. See [SDK setup](flare-web/README.md) for module workers,
 import maps/bundlers, CORS and serving `dist/` and `pkg/`. The sample uses greedy
 sampling to reproduce the recorded reference, not as a universal sampling
 recommendation. No model weights are included in the package or repository.
 
-## Scope and memory
+## 4-bit and 1.7B models (native CPU)
 
-- Dense Qwen3: 28 layers, hidden size 1,024, FFN 3,072, 16 Q heads and 8 KV
+On native CPU, `NativeEngine` (crate `flarellm-native`) also runs **Q4_0** and
+**Q4_K_M** files, and models up to **Qwen3-1.7B**. Weights stay packed and
+memory-mapped. Measured on an M1 Max with 64 generated tokens; the last column
+compares 32 greedy tokens on one prompt with llama.cpp (#568):
+
+| File | Decode | Peak RSS | Against llama.cpp |
+|---|---:|---:|---|
+| Qwen3-0.6B Q8_0 | 33.7 tok/s | 740 MB | identical |
+| Qwen3-0.6B Q4_0 | 32.3 tok/s | 493 MB | identical |
+| Qwen3-0.6B Q4_K_M | 39.4 tok/s | 509 MB | first 21 words identical, then a near-tie flips |
+| Qwen3-1.7B Q4_K_M | 22.5 tok/s | 1,185 MB | identical |
+
+The real files are an opt-in test (`flare-native/tests/q4.rs`); CI runs a small
+synthetic 4-bit model. **In the browser, 4-bit Qwen3 is untested**: preflight
+accepts Q4_K_M and refuses Q4_0 ([#529](https://github.com/sauravpanda/flarellm/issues/529)).
+Use Q8_0 there.
+
+## Scope and memory (0.6B Q8_0)
+
+- Dense Qwen3-0.6B: 28 layers, hidden size 1,024, FFN 3,072, 16 Q heads and 8 KV
   heads, **head_dim 128** (Q projection width 2,048), vocabulary 151,936.
 - Head-shared Q/K RMSNorm precedes full split-half RoPE. Epsilon is 1e-6;
   RoPE base is 1,000,000 with no scaling. No attention biases. SiLU is computed
@@ -71,9 +90,10 @@ recommendation. No model weights are included in the package or repository.
   `<tool_call>` format ([TOOLS.md](TOOLS.md)). It does not execute arbitrary Jinja
   or provide a thinking-mode API/reasoning parser. Raw prompt
   generation is available, but thinking-mode behavior is not certified.
-- Q8_0/F32 GGUF tensors are supported for this architecture. Qwen3 SafeTensors
+- F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K layer tensors are accepted for this
+  architecture; other formats are rejected. Qwen3 SafeTensors
   auto-inference is rejected because config semantics cannot be inferred from
-  shapes. Q4, MoE, Qwen3.5/DeltaNet, multimodal models and custom classifier heads remain unsupported. An
+  shapes. MoE, Qwen3.5/DeltaNet, multimodal models and custom classifier heads remain unsupported. An
   experimental CPU [bounded-decision API](DECISIONS.md) is available separately.
 
 ## Reference results

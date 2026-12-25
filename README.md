@@ -40,6 +40,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Unsupported: CPU fallback ⁶ | Tested ⁵ | Unsupported: rejected ⁶ |
+| Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Unsupported: CPU fallback ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Unsupported: rejected ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
@@ -56,9 +57,10 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
 | Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
 | F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
-| Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K, Q5_K, IQ1_S–IQ4_XS | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_1, Q5_0, Q8_1, Q2_K, Q3_K, Q5_K, IQ4_NL | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q5_1, IQ1_S–IQ3_S, IQ4_XS | **Unsupported**: no CPU decoder | Experimental: kernel ¹² | **Unsupported**: refused at preflight | **Unsupported**: refused at preflight |
 
-Qwen3 accepts only Q8_0/F32 GGUF tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
+Qwen3 accepts F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K layer tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
 Granite follows the Llama kernels above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
 The same holds for Qwen2.5 (`qwen2` GGUF): only Q8_0 is reference-tested.
 Recent small models and what each would need are surveyed in [docs/model-survey.md](docs/model-survey.md).
@@ -99,7 +101,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    On-demand expert loading ([#387](../../issues/387)) is **not** implemented.
 10. Ternary CPU and WGSL kernels exist. No end-to-end BitNet model is tested in CI.
 11. CPU dequantization/matvec unit tests in `flare-loader`/`flare-core`. No
-    end-to-end model reference test.
+    end-to-end comparison with llama.cpp for the Llama family. F16 and Q5_0 layers
+    are compared with the f32 model on a small fixture ¹⁴.
 12. Each format has a WGSL dequant-matvec kernel compared with CPU in the weekly
     software-Vulkan job. No full-model GPU run.
 13. A small Q4_K_M fixture (Q4_K and Q6_K, GQA, tied output, Llama 3 RoPE
@@ -116,8 +119,10 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     f32 (4 bytes per weight). `flare-loader/tests/layer_formats.rs` checks Q5_0
     and F16 on every load path against f32, natively. Only Q8_0
     and Q4_K_M are exercised in browser CI. SDK preflight accepts F16, Q4_K and
-    Q6_K as supported, marks other formats experimental, and refuses Q4_0 before downloading,
-    because its layer weights trap during CPU warmup ([#529](../../issues/529)).
+    Q6_K as supported, marks other decodable formats experimental, and refuses Q4_0
+    before downloading because of a reported trap during CPU warmup
+    ([#529](../../issues/529)). A Q4_0 SmolLM2-135M has since loaded and generated in
+    the WASM build under Node, but not yet in a browser, so the refusal stays.
     This matrix counts only tested paths, so preflight acceptance alone is not "Tested".
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
     (attention scale 1/head_dim) against 16 steps of pinned llama.cpp logits
@@ -140,6 +145,13 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     models with attention biases, browser `init_gpu()` returns false, and the
     SDK rejects `backend: 'webgpu'`. See
     [the fixture README](flare-loader/tests/fixtures/qwen2/README.md).
+17. A synthetic model mixing Q4_K, Q6_K and Q4_0 runs in `CI / Test`: its logits
+    must stay within error bounds of the f32 model (`flare-loader/tests/qwen3_q4.rs`)
+    and it must generate deterministically in `NativeEngine` (`flare-native/tests/q4.rs`).
+    It is not compared with llama.cpp. Real Qwen3-0.6B Q4_0 and Q4_K_M and Qwen3-1.7B
+    Q4_K_M are opt-in native tests (`QWEN3_Q4_GGUF`) that compare greedy text with
+    llama.cpp. 1.7B is the limit of `NativeEngine`. No 4-bit Qwen3 has been run in a
+    browser: preflight accepts Q4_K_M and refuses Q4_0 ¹⁴.
 
 ### Browsers and platforms
 
