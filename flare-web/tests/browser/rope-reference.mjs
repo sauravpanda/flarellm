@@ -3,8 +3,8 @@ import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
 self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false } }) => {
-  // These models refuse WebGPU (Qwen3 Q/K norm, Granite attention scale, Qwen2 biases).
-  const refused = qwen || granite || qwen2;
+  // These models refuse WebGPU (Granite attention scale, Qwen2 biases).
+  const refused = granite || qwen2;
   const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, q4km, paths: [], devices: [], errors: [] };
   let engine;
   try {
@@ -54,7 +54,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       const onGpu = gpu && path !== 'f32';
       if (onGpu) {
         const enabled = await engine.init_gpu();
-        assert(refused ? !enabled : enabled, refused ? 'Qwen3, Granite and Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
+        assert(refused ? !enabled : enabled, refused ? 'Granite and Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
       // Q4_K_M: the dequantized path has its own, tighter llama.cpp F32 run.
       const exact = q4km && path === 'f32';

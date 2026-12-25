@@ -148,7 +148,7 @@ test('inspectModel reports unsupported models instead of loading them', async ()
   assert.equal(qwen.architecture, 'qwen3');
   assert.equal(qwen.context.engineDefault <= 512, true);
   assert.doesNotThrow(() => assertLoadable(qwen, 'cpu'));
-  assert.throws(() => assertLoadable(qwen, 'webgpu'), /Qwen3 WebGPU execution is unsupported/);
+  assert.doesNotThrow(() => assertLoadable(qwen, 'webgpu'));
 });
 
 test('models that exceed the WASM memory limit are refused with a usable context', async () => {

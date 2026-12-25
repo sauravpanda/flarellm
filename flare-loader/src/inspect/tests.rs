@@ -208,7 +208,7 @@ fn growth_loop_converges_on_real_fixture() {
     );
     assert_eq!(
         report.compatibility.webgpu.status,
-        SupportLevel::Unsupported
+        SupportLevel::Experimental
     );
     assert_ne!(report.compatibility.cpu.status, SupportLevel::Unsupported);
 }

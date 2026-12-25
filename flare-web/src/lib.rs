@@ -384,9 +384,6 @@ fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
         return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
     }
     match model.config().architecture {
-        Architecture::Qwen3 => {
-            Some("Qwen3 uses WASM CPU: resident WebGPU Q/K normalization is not implemented")
-        }
         Architecture::Granite => {
             Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
         }

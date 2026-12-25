@@ -462,7 +462,7 @@ fn real_reference_tokens(model: &mut flare_core::model::Model) -> Vec<u32> {
 }
 
 #[test]
-fn decisions_reject_unsupported_models_and_preserve_qwen_cpu_fallback() {
+fn decisions_reject_unsupported_models_and_backends() {
     use flare_core::{
         decision::{decide, DecisionRequest},
         model::{ComputeBackend, Model},
@@ -514,13 +514,6 @@ fn decisions_reject_unsupported_models_and_preserve_qwen_cpu_fallback() {
         let error = decide(&mut model, &tokenizer, &request)
             .unwrap_err()
             .to_string();
-        if unsupported_backend {
-            assert_eq!(model.backend().name(), "cpu");
-            // Existing Qwen3 selection deliberately falls back to CPU. The
-            // tiny vocabulary then rejects official prompt IDs before inference.
-            assert!(error.contains("outside model vocabulary"));
-        } else {
-            assert!(error.contains("requires Qwen3 CPU"));
-        }
+        assert!(error.contains("requires Qwen3 CPU"));
     }
 }

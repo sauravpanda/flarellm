@@ -14,7 +14,7 @@ use super::*;
 /// `MAX_BATCH * intermediate_dim * 4` bytes, 16 MiB at 8192.
 const MAX_BATCH: usize = 512;
 /// The matmul kernels read inputs for whole groups of this many tokens.
-const TOKEN_GROUP: usize = 4;
+pub(super) const TOKEN_GROUP: usize = 4;
 
 const ROPE_SHADER: &str = include_str!("../../shaders/prefill/rope.wgsl");
 const ATTENTION_F32_SHADER: &str = concat!(
@@ -39,7 +39,7 @@ const MATMUL_Q6K_SHADER: &str = concat!(
 );
 
 /// Intermediate buffers for one batch, reused by every layer.
-struct PrefillBuffers {
+pub(super) struct PrefillBuffers {
     x: wgpu::Buffer,
     normed: wgpu::Buffer,
     q: wgpu::Buffer,
@@ -51,9 +51,33 @@ struct PrefillBuffers {
     gate: wgpu::Buffer,
     up: wgpu::Buffer,
     hidden: wgpu::Buffer,
+    inv_freqs: wgpu::Buffer,
 }
 
 impl WebGpuBackend {
+    fn create_prefill_buffers(
+        &self,
+        weights: &GpuResidentWeights,
+        capacity: usize,
+        inv_freqs: usize,
+    ) -> PrefillBuffers {
+        let buffer = |width: usize| self.create_intermediate_buffer(capacity * width);
+        PrefillBuffers {
+            x: buffer(weights.dim),
+            normed: buffer(weights.dim),
+            q: buffer(weights.q_dim),
+            k: buffer(weights.kv_dim),
+            v: buffer(weights.kv_dim),
+            attn_out: buffer(weights.q_dim),
+            block_out: buffer(weights.dim),
+            gate: buffer(weights.intermediate_dim),
+            up: buffer(weights.intermediate_dim),
+            hidden: buffer(weights.intermediate_dim),
+            // Not `create_buffer_init`, which panics instead of reporting device loss.
+            inv_freqs: self.create_intermediate_buffer(inv_freqs),
+        }
+    }
+
     /// Whether the kernels and buffers below can run `input`.
     fn can_prefill(&self, input: &GpuPrefillInput<'_>) -> bool {
         let fits_cache = self
@@ -67,6 +91,8 @@ impl WebGpuBackend {
             && input.seq_len > 0
             && input.head_dim.is_multiple_of(4)
             && input.head_dim <= 256
+            // The per-head norms run one workgroup per head and token.
+            && input.num_heads * MAX_BATCH <= 65_535
             && input.rope_inv_freqs.len() == input.head_dim / 2
     }
 
@@ -114,23 +140,20 @@ impl WebGpuBackend {
 
         let dim = weights.dim;
         let capacity = input.seq_len.min(MAX_BATCH).next_multiple_of(TOKEN_GROUP);
-        let buffer = |width: usize| self.create_intermediate_buffer(capacity * width);
-        let buffers = PrefillBuffers {
-            x: buffer(dim),
-            normed: buffer(dim),
-            q: buffer(weights.q_dim),
-            k: buffer(weights.kv_dim),
-            v: buffer(weights.kv_dim),
-            attn_out: buffer(weights.q_dim),
-            block_out: buffer(dim),
-            gate: buffer(weights.intermediate_dim),
-            up: buffer(weights.intermediate_dim),
-            hidden: buffer(weights.intermediate_dim),
+        let create = || self.create_prefill_buffers(weights, capacity, input.rope_inv_freqs.len());
+        // Decoding allocates its buffers once, not for every token.
+        let prompt_buffers;
+        let buffers = if capacity == TOKEN_GROUP {
+            forward.decode.get_or_init(create)
+        } else {
+            prompt_buffers = create();
+            &prompt_buffers
         };
-        // Not `create_buffer_init`, which panics instead of reporting device loss.
-        let inv_freqs = self.create_intermediate_buffer(input.rope_inv_freqs.len());
-        self.queue
-            .write_buffer(&inv_freqs, 0, bytemuck::cast_slice(input.rope_inv_freqs));
+        self.queue.write_buffer(
+            &buffers.inv_freqs,
+            0,
+            bytemuck::cast_slice(input.rope_inv_freqs),
+        );
         let logits_size = (weights.vocab_size * 4) as u64;
         let staging = self.pool.get_staging(&self.device, logits_size);
 
@@ -152,8 +175,7 @@ impl WebGpuBackend {
                     weights,
                     layer,
                     (kv.key_buf(layer_idx), kv.val_buf(layer_idx), kv.is_f16()),
-                    &buffers,
-                    &inv_freqs,
+                    buffers,
                     input,
                     start,
                     batch,
@@ -192,7 +214,6 @@ impl WebGpuBackend {
         layer: &GpuLayerWeights,
         (keys, values, kv_f16): (&wgpu::Buffer, &wgpu::Buffer, bool),
         b: &PrefillBuffers,
-        inv_freqs: &wgpu::Buffer,
         input: &GpuPrefillInput<'_>,
         start: usize,
         batch: usize,
@@ -219,14 +240,33 @@ impl WebGpuBackend {
             batch,
             eps,
         );
-        self.dispatch_prefill_matmul(&mut pass, arena, &layer.wq, &b.normed, &b.q, batch);
-        self.dispatch_prefill_matmul(&mut pass, arena, &layer.wk, &b.normed, &b.k, batch);
+        for (weight, norm, heads, out) in [
+            (&layer.wq, &layer.q_norm, input.num_heads, &b.q),
+            (&layer.wk, &layer.k_norm, input.num_kv_heads, &b.k),
+        ] {
+            // Normalized per head (Qwen3) by way of `attn_out`, free until the
+            // attention below.
+            let projected = if norm.is_some() { &b.attn_out } else { out };
+            self.dispatch_prefill_matmul(&mut pass, arena, weight, &b.normed, projected, batch);
+            if let Some(norm) = norm {
+                self.dispatch_rmsnorm(
+                    &mut pass,
+                    arena,
+                    projected,
+                    norm,
+                    out,
+                    input.head_dim,
+                    batch * heads,
+                    eps,
+                );
+            }
+        }
         self.dispatch_prefill_matmul(&mut pass, arena, &layer.wv, &b.normed, &b.v, batch);
         for (data, heads) in [(&b.q, input.num_heads), (&b.k, input.num_kv_heads)] {
             self.dispatch_prefill_rope(
                 &mut pass,
                 arena,
-                inv_freqs,
+                &b.inv_freqs,
                 data,
                 heads,
                 input.head_dim,
@@ -338,6 +378,42 @@ impl WebGpuBackend {
         output: &wgpu::Buffer,
         batch: usize,
     ) {
+        self.dispatch_matmul_into(
+            pass,
+            arena,
+            weight,
+            input,
+            output.as_entire_binding(),
+            batch,
+        );
+    }
+
+    /// Logits of one shard of a packed output head, from `final_normed`.
+    pub(super) fn dispatch_packed_head(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        weight: &GpuWeightBuffer,
+        row_offset: usize,
+        forward: &GpuForwardBuffers,
+    ) {
+        let logits = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &forward.logits,
+            offset: (row_offset * 4) as u64,
+            size: std::num::NonZeroU64::new((weight.num_rows * 4) as u64),
+        });
+        self.dispatch_matmul_into(pass, arena, weight, &forward.final_normed, logits, 1);
+    }
+
+    fn dispatch_matmul_into(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        weight: &GpuWeightBuffer,
+        input: &wgpu::Buffer,
+        output: wgpu::BindingResource<'_>,
+        batch: usize,
+    ) {
         let rows = weight.num_rows as u32;
         let tiled = match weight.format {
             WeightFormat::Q8_0 => Some(("prefill_matmul_q8_0", MATMUL_Q8_0_SHADER)),
@@ -363,7 +439,11 @@ impl WebGpuBackend {
             arena,
             kernel,
             &Self::standard_layout(),
-            &[&weight.buf, input, output],
+            &[
+                weight.buf.as_entire_binding(),
+                input.as_entire_binding(),
+                output,
+            ],
             &params,
             workgroups,
         );
@@ -387,7 +467,7 @@ impl WebGpuBackend {
             arena,
             ("prefill_rope", ROPE_SHADER, "prefill_rope"),
             &Self::single_input_layout(),
-            &[inv_freqs, data],
+            &[inv_freqs.as_entire_binding(), data.as_entire_binding()],
             &params,
             [((heads * head_dim / 2) as u32).div_ceil(64), batch as u32],
         );
@@ -423,13 +503,13 @@ impl WebGpuBackend {
             arena,
             (name, shader, "prefill_attention"),
             &Self::attention_layout(),
-            &[&b.q, keys, values, &b.attn_out],
+            &[&b.q, keys, values, &b.attn_out].map(wgpu::Buffer::as_entire_binding),
             &params,
             [batch as u32, input.num_heads as u32],
         );
     }
 
-    /// Record one dispatch. `buffers` fill bindings 0.. and `params` the
+    /// Record one dispatch. `resources` fill bindings 0.. and `params` the
     /// uniform binding after them.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_prefill_kernel(
@@ -438,15 +518,12 @@ impl WebGpuBackend {
         arena: &mut UniformArena,
         (name, shader, entry): (&'static str, &'static str, &'static str),
         layout: &[wgpu::BindGroupLayoutEntry],
-        buffers: &[&wgpu::Buffer],
+        resources: &[wgpu::BindingResource<'_>],
         params: &[u32],
         [x, y]: [u32; 2],
     ) {
         let slot = arena.push(&self.device, bytemuck::cast_slice(params));
-        let resources = buffers
-            .iter()
-            .map(|buffer| buffer.as_entire_binding())
-            .chain([arena.binding(slot)]);
+        let resources = resources.iter().cloned().chain([arena.binding(slot)]);
         let entries: Vec<_> = (0..)
             .zip(resources)
             .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })

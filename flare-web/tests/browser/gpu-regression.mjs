@@ -27,16 +27,18 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       device.addEventListener('uncapturederror', ({ error }) => result.errors.push(error.message));
       return device;
     };
+    let injected = false;
     const pipeline = GPUDevice.prototype.createComputePipeline;
     GPUDevice.prototype.createComputePipeline = function (descriptor) {
-      if (mode === 'pipeline' && descriptor.label?.startsWith('attention_scores')) {
+      if (mode === 'pipeline' && descriptor.label?.startsWith('prefill_attention')) {
         descriptor.compute.entryPoint = 'injected_missing_entry_point';
+        injected = true;
       }
       return pipeline.call(this, descriptor);
     };
     const dispatch = GPUComputePassEncoder.prototype.dispatchWorkgroups;
-    // `dispatch` fails the first GPU prefill, `dispatch-decode` the first decode step.
-    let injected = false, dispatches = 0, decoding = false;
+    // `pipeline` and `dispatch` fail the first GPU prefill, `dispatch-decode` the first decode step.
+    let dispatches = 0, decoding = false;
     GPUComputePassEncoder.prototype.dispatchWorkgroups = function (...args) {
       dispatches++;
       if (!injected && (mode === 'dispatch' || (mode === 'dispatch-decode' && decoding))) { args[0] = 65536; injected = true; }
@@ -123,7 +125,12 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       if (mode === 'normal') {
         assert(!result.gpu.error && result.gpu.ids.length === (synthetic ? 5 : 8), 'Multiple GPU decode steps must succeed');
         assert(result.gpu.logits.every(x => x.finite && x.nonzero > 0), 'Meaningful model logits must be finite and nonzero');
-      } else if (mode === 'dispatch') {
+      } else if (mode === 'device16') {
+        // The kernels need no more workgroup storage than WebGPU guarantees.
+        assert(!result.gpu.error && JSON.stringify(result.gpu.ids) === JSON.stringify(result.cpu.ids),
+          'A device with default workgroup storage must decode');
+        assert(JSON.parse(engine.backend_info()).backend === 'webgpu', 'The GPU must stay active');
+      } else if (mode === 'pipeline' || mode === 'dispatch') {
         assert(injected, 'The fault must be injected');
         assert(!result.gpu.error && JSON.stringify(result.gpu.ids) === JSON.stringify(result.cpu.ids),
           'A failed GPU prefill must continue on the CPU');

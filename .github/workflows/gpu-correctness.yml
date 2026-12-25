@@ -11,6 +11,7 @@ on:
       - 'flare-loader/src/quantize.rs'
       - 'flare-loader/src/rope_layout.rs'
       - 'flare-loader/tests/fixtures/q4km/**'
+      - 'flare-loader/tests/fixtures/qwen3/**'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/src/lib.rs'
       - 'flare-web/tests/browser/gpu-regression.mjs'

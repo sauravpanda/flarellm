@@ -655,8 +655,8 @@ fn build_report(
     if let Some(config) = &config {
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
-                SupportLevel::Unsupported,
-                "Qwen3 WebGPU execution is unsupported; select backend: cpu (no WebGPU Q/K normalization)",
+                SupportLevel::Experimental,
+                "Qwen3 on WebGPU is new and tested only on Apple GPUs and software adapters",
             );
         }
         if config.architecture == Architecture::Qwen2 {
