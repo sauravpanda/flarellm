@@ -151,6 +151,11 @@ self.onmessage = async ({ data: { gpu } }) => {
       const message = await failure(() => flare.loadModel(url));
       assert(/^LOAD.*WebGPU execution is unsupported; select backend: cpu/.test(message), `WebGPU request: ${message}`);
     });
+    if (storage.usable) {
+      // Later checks start from empty storage.
+      const root = await navigator.storage.getDirectory();
+      for await (const name of root.keys()) await root.removeEntry(name, { recursive: true });
+    }
     result.passed = true;
   } catch (error) { result.failure = String(error); }
   postMessage(result);

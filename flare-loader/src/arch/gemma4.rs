@@ -588,7 +588,8 @@ struct Loaded<'a> {
 
 impl Tensors for Loaded<'_> {
     fn contains(&self, name: &str) -> bool {
-        self.dense.contains_key(name)
+        // By the file, so that a tensor nobody loaded is an error.
+        self.gguf.find_tensor(name).is_some()
     }
 
     fn vector(&mut self, name: &str) -> Result<Vec<f32>, GgufError> {

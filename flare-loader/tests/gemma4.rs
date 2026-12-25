@@ -282,6 +282,11 @@ fn loaders_that_copy_tensors_refuse_the_model() {
     // Without a way to read the file.
     let (tensors, raw) = stream_tensors(&gguf);
     assert!(assemble_packed_weights(&gguf, tensors, raw).is_err());
+    // A tensor that was never loaded, even an optional one.
+    let (mut tensors, raw) = stream_tensors(&gguf);
+    tensors.remove("blk.0.layer_output_scale.weight").unwrap();
+    let read = Box::new(|_: u64, _: &mut [u8]| Ok(()));
+    assert!(assemble_file_backed_weights(&gguf, tensors, raw, read).is_err());
     // Any other tensor formats.
     assert!(packed_tensor_set(&header()).is_err());
 }
