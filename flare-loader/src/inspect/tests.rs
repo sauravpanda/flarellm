@@ -672,7 +672,7 @@ fn report_serializes_with_camel_case_keys() {
 }
 
 #[test]
-fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
+fn qwen35_counts_recurrent_state_and_is_experimental() {
     let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
     let size = Some(fixture.len() as u64);
     let options = InspectOptions {
@@ -682,8 +682,8 @@ fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
     let r = complete(fixture, size, &options);
     assert_eq!(r.architecture.as_deref(), Some("qwen35"));
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
-    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
-    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen35 WebGPU"));
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Experimental);
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen3.5 on WebGPU"));
     assert_eq!(r.quantization.dominant, "Q8_0");
     // The fixture has no vocabulary. No matrix is reported as f32 or converted.
     assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);

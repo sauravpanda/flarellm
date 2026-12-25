@@ -26,6 +26,8 @@ Matrices are Q8_0, everything else is F32.
 
 The Q8_0 bound is wide because both programs quantize the input of every matrix
 product and round differently. llama.cpp's own two runs differ by up to 0.115.
+The GPU does not round them, so `flare-gpu/tests/qwen35_fixture.rs` compares both
+weight formats with the `f32` run, within 0.005.
 Greedy tokens must match exactly in both runs. The prompt was chosen so that
 every greedy token wins by at least 0.36.
 

@@ -538,8 +538,11 @@ impl ArchGraph for Lfm3Model {
                     g.mat_mul(head_gate.for_gpu(), normed, head_gates);
                     for (norm, input, output) in [(q_norm, q, q_normed), (k_norm, k, k_normed)] {
                         g.rms_norm(norm, input, output, eps);
-                        let data = output;
-                        g.ops.push(GpuOp::Rope { inv_freqs, data });
+                        g.ops.push(GpuOp::Rope {
+                            inv_freqs,
+                            data: output,
+                            head_dim: c.head_dim,
+                        });
                     }
                     let window = c.window(sliding);
                     let rows = GpuGraph::window_rows(window, c.max_seq_len);
