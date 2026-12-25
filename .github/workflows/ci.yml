@@ -130,6 +130,8 @@ jobs:
         env:
           BROWSER_ARTIFACTS: browser-artifacts/webkit
         run: node flare-web/tests/browser/run.mjs /tmp/flare-consumer --browser=webkit
+      - name: Follow the quick start in an empty folder
+        run: node flare-web/tests/browser/quick-start.mjs /tmp/flare-consumer
       - name: Test the demo site as GitHub Pages serves it
         run: |
           node .github/scripts/assemble_demo_site.mjs /tmp/flare-site

@@ -149,7 +149,7 @@ llama.cpp comparison shows that a gap remains.
 |---|---|---|
 | [#532] release tracker | Mostly done | See [release-status.md](release-status.md). Remaining: npm release, clean baseline, task-quality bar |
 | [#525] sessions | Done | Core #576, SDK and server #581. The native engine still resets on every request |
-| [#522] documentation | Mostly done | #546 added the matrix; it and the guides now cover 4-bit models and Qwen3-1.7B. Remaining: a quick start from the published package |
+| [#522] documentation | Ready for review | #546 added the matrix; it and the guides cover 4-bit models, Qwen3-1.7B and Qwen3 on the GPU. The [quick start](quick-start.md) starts from the published package, and CI follows it |
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
 | [#510] GPU prefill | Implemented | The whole prompt runs on the GPU with one readback (`flare-gpu/src/backend/prefill.rs`), in browsers too. Remaining: the before/after comparison on an idle machine; the numbers so far are provisional |
 | [#507] duplicate prefill | Done | `forward_prefill_at` in `flare-core/src/model.rs` is the only CPU body; the async variants share it |
@@ -185,11 +185,10 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 |---|---|---|---|---|---|
 | 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
-| 4 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
-| 5 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 3 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
+| 4 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
-Items 1, 2 and 3 finish milestones 1 and 4. Qwen3 on the GPU, the
+Items 1 and 2 finish milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue

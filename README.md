@@ -307,6 +307,9 @@ Each item states its level of verification. See the [support matrix](#support-ma
 npm install @sauravpanda/flare   # 0.4.0 or later
 ```
 
+The [quick start](docs/quick-start.md) goes from an empty folder to a working chat
+page in four steps, without a build step.
+
 Or build it from source and try the demo:
 
 ```bash
@@ -326,7 +329,7 @@ the tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
-  backend: 'cpu',                       // or 'webgpu' (async GPU decode; Llama-family only)
+  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 after 0.4.0)
   cache: true,                          // persist model bytes (OPFS, else Cache Storage)
   tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
   onProgress: (loaded, total) => console.log(loaded, total),
