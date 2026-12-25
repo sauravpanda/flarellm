@@ -25,6 +25,14 @@ const ropeRun = (gpu, forceF32 = false, qwen = false, granite = false, qwen2 = f
   worker.onerror = e => { finish(); reject(new Error(e.message)); };
   worker.postMessage({ gpu, forceF32, qwen, granite, qwen2, q4km });
 });
+const layerFormats = () => new Promise((resolve, reject) => {
+  const worker = new Worker('./layer-formats.mjs', { type: 'module' });
+  const timer = setTimeout(() => { worker.terminate(); reject(new Error('Layer formats timed out')); }, 120000);
+  const finish = () => { clearTimeout(timer); worker.terminate(); };
+  worker.onmessage = ({ data }) => { finish(); data.passed ? resolve(data) : reject(new Error(JSON.stringify(data))); };
+  worker.onerror = event => { finish(); reject(new Error(event.message)); };
+  worker.postMessage({});
+});
 const opfsProbe = () => new Promise(resolve => {
   const worker = new Worker('./opfs-probe.mjs', { type: 'module' });
   const timer = setTimeout(() => { worker.terminate(); resolve({ usable: false, reason: 'OPFS probe timed out' }); }, 30000);
@@ -51,6 +59,7 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Granite logits, attention scale and load paths', await ropeRun(gpu, false, false, true));
     record('independent Qwen2 logits, Q/K/V biases, tied output and load paths', await ropeRun(gpu, false, false, false, true));
     record('independent Q4_K_M (Q4_K + Q6_K) logits, RoPE factors, load paths and SDK generation', await ropeRun(gpu, false, false, false, false, true));
+    if (!gpu) record('F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats());
     record('independent Qwen3 tokenizer IDs', await tokenizerParity('/qwen3-tokenizer/qwen3-reduced.json', true));
     const parity = await tokenizerParity();
     if (originalTokenizer) record('full original-tokenizer IDs', await tokenizerParity('/original-tokenizer.json'));

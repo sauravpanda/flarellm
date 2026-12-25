@@ -88,11 +88,19 @@ pub fn plan_memory(
 
     // Activation memory: roughly 2 * batch_size * hidden_dim * sizeof(f32)
     // For single-token generation, this is small
-    let activation_bytes = 2 * config.hidden_dim * 4 // residual + hidden state
-        + config.intermediate_dim * 4 * 3 // FFN gate + up + hidden
-        + config.num_heads * context_len * 4; // attention scores
+    let activation_bytes = (2 * config.hidden_dim * 4 // residual + hidden state
+        + config.intermediate_dim * 4 * 3) // FFN gate + up + hidden
+        .saturating_add(
+            config
+                .num_heads
+                .saturating_mul(context_len)
+                .saturating_mul(4),
+        ); // attention scores
 
-    let total_bytes = weights_bytes + kv_cache_bytes + activation_bytes;
+    // Saturating: on wasm32 a sum past 4 GiB would wrap and seem to fit.
+    let total_bytes = weights_bytes
+        .saturating_add(kv_cache_bytes)
+        .saturating_add(activation_bytes);
     let fits = total_bytes <= budget.total_bytes;
 
     // Find recommended context if it doesn't fit
@@ -126,7 +134,7 @@ fn find_max_context(config: &ModelConfig, quant_bits: f32, budget: &MemoryBudget
     let activations_base = 2 * config.hidden_dim * 4 + config.intermediate_dim * 4 * 3;
     let remaining = budget
         .total_bytes
-        .saturating_sub(weights + activations_base);
+        .saturating_sub(weights.saturating_add(activations_base));
 
     // KV cache per token: 2 * num_layers * num_kv_heads * head_dim * 2 (F16)
     let kv_per_token = 2 * config.num_layers * config.num_kv_heads * config.head_dim * 2;
@@ -147,7 +155,7 @@ fn find_min_quant(config: &ModelConfig, context_len: usize, budget: &MemoryBudge
         let weights = config.estimate_weight_memory(bits);
         let kv = config.estimate_kv_cache_memory(context_len, 16.0);
         let activations = 2 * config.hidden_dim * 4 + config.intermediate_dim * 4 * 3;
-        if weights + kv + activations <= budget.total_bytes {
+        if weights.saturating_add(kv).saturating_add(activations) <= budget.total_bytes {
             return bits;
         }
     }
@@ -156,9 +164,10 @@ fn find_min_quant(config: &ModelConfig, context_len: usize, budget: &MemoryBudge
 
 /// Quick check: can this model run at all in the given budget?
 pub fn can_run(config: &ModelConfig, quant_bits: f32, budget: &MemoryBudget) -> bool {
-    let min_memory = config.estimate_weight_memory(quant_bits)
-        + config.estimate_kv_cache_memory(128, 16.0) // minimum 128 context
-        + 2 * config.hidden_dim * 4;
+    let min_memory = config
+        .estimate_weight_memory(quant_bits)
+        .saturating_add(config.estimate_kv_cache_memory(128, 16.0)) // minimum 128 context
+        .saturating_add(2 * config.hidden_dim * 4);
     min_memory <= budget.total_bytes
 }
 
@@ -469,6 +478,11 @@ mod tests {
         // This is roughly a 70B model - won't fit in mobile
         let plan = plan_memory(&config, 4.0, 2048, &MemoryBudget::mobile());
         assert!(!plan.fits);
+        // Sizes past 4 GiB must not wrap on 32-bit targets such as wasm32.
+        assert!(!can_run(&config, 4.0, &MemoryBudget::browser()));
+        for bits in [2.0, 8.0, 32.0] {
+            assert!(!plan_memory(&config, bits, 2048, &MemoryBudget::browser()).fits);
+        }
     }
 
     #[test]

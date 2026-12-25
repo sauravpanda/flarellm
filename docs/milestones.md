@@ -26,7 +26,7 @@ without a baseline we couldn't show that it worked.
 | # | Milestone | Issues | Size | Status |
 |---|---|---|---|---|
 | 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; **next:** clean baseline |
-| 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Mostly done |
+| 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Done, except the owner's decision on Q4_0 |
 | 3 | Live, fast multi-turn chat | [#519], [#525] | L | Done |
 | 5 | Easy model discovery | [#449] | S | Done |
 | 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Started |
@@ -68,15 +68,14 @@ before download, on every backend.
   - [x] Llama-3.2-1B Q4_K_M matches pinned llama.cpp output on native CPU,
         and its speed and quality are recorded next to Q8_0 (#577).
   - [x] Browser CI loads and generates from a Q4_K/Q6_K fixture.
-  - [ ] For each format that preflight calls supported, a browser test loads it.
-        F16, Q5_0 and mixed files are tested natively and were run by hand in
-        the WASM build (#580); browser CI does not cover them yet.
+  - [x] For each format that preflight calls supported, a browser test loads it:
+        F32, F16, Q8_0, Q5_0, Q4_K, Q6_K and mixed files.
   - [x] Q4_K_M prefill is no longer about 4× slower than Q8_0 on native CPU:
         #582 reaches 80–90% of its speed on an M1 Max.
   - [ ] Q4_0 passes the same browser test, or stays refused by owner decision.
 - **Depends on:** nothing. The 4-bit block layouts (#568, #571) and tensor type
   IDs (#578) are fixed.
-- **Risks:** Q4_0, Q4_1 and Q6_K kernels are scalar on WASM, so they may run but
+- **Risks:** Q4_0 and Q4_1 kernels are scalar on WASM, so they may run but
   be slow. No full 4-bit model has been run on a GPU.
 - **Owner only:** decide whether [#529] (external author) is approved work.
 
@@ -185,8 +184,7 @@ No issue by the owner covers these.
 | Rank | Item | Issue | Size | Done when |
 |---|---|---|---|---|
 | 1 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
-| 2 | Browser tests for the remaining 4-bit and F16 formats | [#441] | S | Milestone 2's browser box is ticked |
-| 3 | Measure GPU prefill against the clean baseline | [#510] | S | Milestone 4's boxes are ticked |
+| 2 | Measure GPU prefill against the clean baseline | [#510] | S | Milestone 4's boxes are ticked |
 
 ## Experiment queue
 
@@ -201,7 +199,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Q4_K in WASM | Can a faster kernel close the rest of the gap? | Done: decode 1.36× faster, now 0.80× of Q8_0 |
 | Harder tool calls | Does forcing a valid format help with sampling and nested details? | Queued |
 | Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
-| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 2 |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441

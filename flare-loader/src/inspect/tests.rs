@@ -261,14 +261,24 @@ fn mixed_quantization_is_reported() {
     assert!(r.quantization.mixed);
     assert_eq!(r.quantization.dominant, "Q4_K");
     assert!(r.quantization.formats.iter().any(|f| f.format == "Q6_K"));
-    // Browser CI runs this Q4_K_M mix; other companions stay experimental.
+    // Browser CI runs this Q4_K_M mix, and Q5_0 on the CPU; formats it does not
+    // run stay experimental.
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
-    let (header, size) = llama(Q8_0)
-        .tensor("blk.9.ffn_down.weight", &[256, 64], 6) // Q5_0
-        .build();
-    let r = complete(&header, Some(size), &InspectOptions::default());
-    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
-    assert!(r.warnings.iter().any(|w| w.contains("converted to Q8_0")));
+    let with_companion = |kind| {
+        let (header, size) = llama(Q8_0)
+            .tensor("blk.9.ffn_down.weight", &[256, 64], kind)
+            .build();
+        complete(&header, Some(size), &InspectOptions::default())
+    };
+    let q5_0 = with_companion(6);
+    assert_eq!(q5_0.compatibility.cpu.status, SupportLevel::Supported);
+    assert_eq!(q5_0.compatibility.webgpu.status, SupportLevel::Experimental);
+    assert!(q5_0
+        .warnings
+        .iter()
+        .any(|w| w.contains("converted to Q8_0")));
+    let q4_1 = with_companion(3);
+    assert_eq!(q4_1.compatibility.cpu.status, SupportLevel::Experimental);
 }
 
 #[test]
