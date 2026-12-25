@@ -1,0 +1,526 @@
+{
+ "question": "One-token matrix kernels on the GPU: before against after in Chromium, and SmolLM2-135M against the WASM CPU",
+ "date": "2026-12-25",
+ "builds": {
+  "before": "GPU code of 07d0511",
+  "after": "this file's commit"
+ },
+ "hardware": {
+  "cpu": "Apple M1 Max",
+  "logicalCpus": 10,
+  "memoryGiB": 64,
+  "os": "darwin",
+  "osVersion": "27.0.0",
+  "arch": "arm64"
+ },
+ "browser": "Chromium 145.0.7632.6 (chromium)",
+ "adapter": "apple / metal-3",
+ "models": {
+  "smollm2": "SmolLM2-135M Q8_0",
+  "qwen3_q8": "Qwen3-0.6B Q8_0",
+  "qwen3_q4": "Qwen3-0.6B Q4_K_M, requantized from Q8_0"
+ },
+ "prompt_tokens": 128,
+ "generated_tokens": 32,
+ "reps_per_round": 3,
+ "order": "reversed in odd rounds",
+ "provisional": "busy machine (other programs running): use the ratios",
+ "rounds": [
+  {
+   "round": 0,
+   "smollm2_gpu_before": {
+    "ttft_ms": [82.8, 101.0, 92.4],
+    "decode_tok_s": [59.82, 67.22, 57.78],
+    "total_ms": [601.1, 562.3, 629.1],
+    "load_avg_1m": 5.5
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [81.1, 102.4, 103.4],
+    "decode_tok_s": [82.99, 91.91, 70.39],
+    "total_ms": [454.8, 439.8, 543.9],
+    "load_avg_1m": 5.7
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [659.5, 664.4, 668.6],
+    "decode_tok_s": [91.84, 92.81, 92.86],
+    "total_ms": [997.2, 998.6, 1002.5],
+    "load_avg_1m": 4.8
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.5, 184.3, 189.5],
+    "decode_tok_s": [47.81, 48.08, 47.94],
+    "total_ms": [836.0, 829.1, 836.2],
+    "load_avg_1m": 4.1
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [188.5, 224.8, 230.0],
+    "decode_tok_s": [65.63, 65.18, 64.0],
+    "total_ms": [660.9, 700.6, 714.4],
+    "load_avg_1m": 5.0
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [143.9, 143.7, 143.0],
+    "decode_tok_s": [41.64, 41.77, 41.88],
+    "total_ms": [888.5, 885.9, 883.3],
+    "load_avg_1m": 4.3
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [145.5, 158.0, 166.0],
+    "decode_tok_s": [64.96, 64.58, 64.91],
+    "total_ms": [622.9, 638.1, 643.7],
+    "load_avg_1m": 3.9
+   }
+  },
+  {
+   "round": 1,
+   "smollm2_gpu_before": {
+    "ttft_ms": [83.1, 92.3, 92.2],
+    "decode_tok_s": [56.25, 53.83, 55.29],
+    "total_ms": [634.4, 668.3, 653.0],
+    "load_avg_1m": 9.0
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [86.9, 107.7, 109.3],
+    "decode_tok_s": [76.16, 90.13, 66.29],
+    "total_ms": [494.0, 451.8, 577.0],
+    "load_avg_1m": 5.6
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [665.9, 664.0, 666.9],
+    "decode_tok_s": [90.12, 91.82, 90.54],
+    "total_ms": [1010.0, 1001.7, 1009.5],
+    "load_avg_1m": 6.2
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.9, 187.4, 190.7],
+    "decode_tok_s": [48.45, 47.68, 48.17],
+    "total_ms": [827.8, 837.7, 834.4],
+    "load_avg_1m": 6.2
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [188.7, 226.7, 199.6],
+    "decode_tok_s": [64.99, 65.29, 64.7],
+    "total_ms": [665.8, 701.6, 678.9],
+    "load_avg_1m": 5.7
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [145.4, 143.5, 143.0],
+    "decode_tok_s": [41.38, 41.58, 41.56],
+    "total_ms": [894.6, 889.2, 889.0],
+    "load_avg_1m": 4.9
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [145.0, 168.6, 165.5],
+    "decode_tok_s": [65.2, 65.2, 65.99],
+    "total_ms": [620.5, 644.2, 635.4],
+    "load_avg_1m": 5.6
+   }
+  },
+  {
+   "round": 2,
+   "smollm2_gpu_before": {
+    "ttft_ms": [83.5, 82.1, 98.8],
+    "decode_tok_s": [57.5, 63.54, 65.11],
+    "total_ms": [622.7, 570.1, 575.0],
+    "load_avg_1m": 7.4
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [84.4, 102.1, 103.1],
+    "decode_tok_s": [79.14, 88.03, 85.69],
+    "total_ms": [476.2, 454.4, 465.0],
+    "load_avg_1m": 5.9
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [661.0, 658.8, 660.4],
+    "decode_tok_s": [92.87, 92.74, 92.67],
+    "total_ms": [994.9, 993.2, 995.0],
+    "load_avg_1m": 6.8
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.9, 185.9, 187.4],
+    "decode_tok_s": [48.87, 49.03, 48.35],
+    "total_ms": [822.4, 818.2, 828.6],
+    "load_avg_1m": 5.8
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [186.9, 195.6, 213.2],
+    "decode_tok_s": [65.57, 65.41, 66.65],
+    "total_ms": [659.8, 669.7, 678.5],
+    "load_avg_1m": 5.3
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [144.2, 142.5, 142.9],
+    "decode_tok_s": [41.71, 41.9, 41.67],
+    "total_ms": [887.6, 882.5, 887.0],
+    "load_avg_1m": 6.4
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [144.2, 166.4, 165.9],
+    "decode_tok_s": [64.92, 66.43, 64.86],
+    "total_ms": [621.8, 633.1, 643.9],
+    "load_avg_1m": 5.8
+   }
+  },
+  {
+   "round": 3,
+   "smollm2_gpu_before": {
+    "ttft_ms": [86.7, 95.3, 102.2],
+    "decode_tok_s": [56.66, 53.01, 51.63],
+    "total_ms": [633.9, 680.2, 702.8],
+    "load_avg_1m": 5.9
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [84.5, 104.6, 102.2],
+    "decode_tok_s": [78.13, 90.81, 91.08],
+    "total_ms": [481.4, 446.1, 442.7],
+    "load_avg_1m": 4.4
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [667.4, 668.3, 659.2],
+    "decode_tok_s": [90.14, 92.61, 92.95],
+    "total_ms": [1011.4, 1003.1, 992.8],
+    "load_avg_1m": 3.4
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [188.5, 188.4, 189.4],
+    "decode_tok_s": [48.16, 48.17, 48.3],
+    "total_ms": [832.3, 832.1, 831.2],
+    "load_avg_1m": 3.1
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [187.5, 222.2, 224.3],
+    "decode_tok_s": [64.84, 64.89, 65.25],
+    "total_ms": [665.7, 700.0, 699.5],
+    "load_avg_1m": 3.8
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [143.2, 142.3, 143.2],
+    "decode_tok_s": [41.7, 41.88, 41.71],
+    "total_ms": [886.7, 882.6, 886.5],
+    "load_avg_1m": 3.7
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [143.7, 166.5, 166.0],
+    "decode_tok_s": [64.94, 65.87, 66.78],
+    "total_ms": [621.2, 637.2, 630.4],
+    "load_avg_1m": 5.0
+   }
+  },
+  {
+   "round": 4,
+   "smollm2_gpu_before": {
+    "ttft_ms": [82.5, 82.4, 101.2],
+    "decode_tok_s": [59.27, 60.82, 66.54],
+    "total_ms": [605.7, 592.2, 567.2],
+    "load_avg_1m": 5.2
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [92.8, 93.0, 102.8],
+    "decode_tok_s": [68.71, 86.32, 90.78],
+    "total_ms": [544.1, 452.2, 444.3],
+    "load_avg_1m": 4.4
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [662.8, 660.1, 660],
+    "decode_tok_s": [92.28, 92.17, 91.48],
+    "total_ms": [998.8, 996.6, 999.0],
+    "load_avg_1m": 3.2
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [188.2, 188.2, 191.7],
+    "decode_tok_s": [48.26, 48.04, 47.76],
+    "total_ms": [830.8, 833.6, 840.9],
+    "load_avg_1m": 3.0
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [188.2, 218.3, 208.6],
+    "decode_tok_s": [63.82, 64.75, 64.19],
+    "total_ms": [674.1, 697.2, 691.7],
+    "load_avg_1m": 3.3
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [142.6, 143.8, 144.3],
+    "decode_tok_s": [41.65, 41.63, 41.6],
+    "total_ms": [887.1, 888.5, 889.6],
+    "load_avg_1m": 4.3
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [143.9, 173.1, 168.4],
+    "decode_tok_s": [64.66, 64.49, 65.05],
+    "total_ms": [623.4, 653.9, 645.1],
+    "load_avg_1m": 7.8
+   }
+  },
+  {
+   "round": 5,
+   "smollm2_gpu_before": {
+    "ttft_ms": [91.4, 95.2, 81.0],
+    "decode_tok_s": [54.71, 61.12, 60.36],
+    "total_ms": [658.1, 602.6, 594.7],
+    "load_avg_1m": 4.5
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [103.1, 107.9, 100.1],
+    "decode_tok_s": [69.03, 88.33, 89.43],
+    "total_ms": [552.3, 459.0, 446.9],
+    "load_avg_1m": 4.5
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [662.0, 664.8, 661.6],
+    "decode_tok_s": [92.19, 92.33, 92.13],
+    "total_ms": [998.4, 1000.6, 998.2],
+    "load_avg_1m": 5.2
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [188.9, 188.6, 187.5],
+    "decode_tok_s": [48.2, 48.21, 48.71],
+    "total_ms": [832.2, 831.7, 824.0],
+    "load_avg_1m": 5.7
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [186.1, 196.1, 213.4],
+    "decode_tok_s": [65.77, 65.44, 64.82],
+    "total_ms": [657.6, 669.9, 691.8],
+    "load_avg_1m": 4.4
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [143.9, 142.2, 142.9],
+    "decode_tok_s": [41.27, 41.49, 41.46],
+    "total_ms": [895.2, 889.5, 890.7],
+    "load_avg_1m": 4.6
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [150.3, 171.0, 168.1],
+    "decode_tok_s": [64.04, 65.0, 64.96],
+    "total_ms": [634.5, 648.1, 645.5],
+    "load_avg_1m": 6.1
+   }
+  },
+  {
+   "round": 6,
+   "smollm2_gpu_before": {
+    "ttft_ms": [82.8, 88.5, 83.4],
+    "decode_tok_s": [57.98, 54.53, 60.02],
+    "total_ms": [617.6, 657.2, 600.0],
+    "load_avg_1m": 3.8
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [85.1, 102.8, 107.9],
+    "decode_tok_s": [77.12, 90.26, 69.07],
+    "total_ms": [487.2, 446.4, 556.8],
+    "load_avg_1m": 3.3
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [660.8, 662.5, 672.4],
+    "decode_tok_s": [92.47, 91.73, 89.61],
+    "total_ms": [996.1, 1000.5, 1018.4],
+    "load_avg_1m": 3.9
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.7, 188.2, 187.2],
+    "decode_tok_s": [48.24, 48.7, 48.44],
+    "total_ms": [830.5, 824.8, 827.3],
+    "load_avg_1m": 4.2
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [188.2, 225.7, 224.0],
+    "decode_tok_s": [65.16, 65.21, 65.17],
+    "total_ms": [664.1, 701.2, 699.8],
+    "load_avg_1m": 4.4
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [142.8, 143.1, 142.2],
+    "decode_tok_s": [41.86, 41.94, 41.77],
+    "total_ms": [883.6, 882.5, 884.5],
+    "load_avg_1m": 4.2
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [145.6, 157.8, 167.3],
+    "decode_tok_s": [65.22, 65.14, 66.02],
+    "total_ms": [621.0, 633.8, 636.9],
+    "load_avg_1m": 5.0
+   }
+  },
+  {
+   "round": 7,
+   "smollm2_gpu_before": {
+    "ttft_ms": [94.1, 91.4, 95.5],
+    "decode_tok_s": [50.87, 63.41, 55.18],
+    "total_ms": [703.7, 580.4, 657.4],
+    "load_avg_1m": 6.0
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [104.1, 104.8, 101.0],
+    "decode_tok_s": [73.57, 88.64, 88.43],
+    "total_ms": [525.6, 454.6, 451.6],
+    "load_avg_1m": 5.4
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [664.4, 671.8, 668.4],
+    "decode_tok_s": [92.09, 91.69, 90.19],
+    "total_ms": [1001.2, 1009.9, 1012.3],
+    "load_avg_1m": 3.7
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.0, 187.9, 187.6],
+    "decode_tok_s": [48.27, 48.47, 48.26],
+    "total_ms": [829.3, 827.5, 830.1],
+    "load_avg_1m": 4.1
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [187.4, 220.7, 213.2],
+    "decode_tok_s": [64.54, 64.34, 65.57],
+    "total_ms": [667.8, 702.6, 686.1],
+    "load_avg_1m": 4.3
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [142.7, 143.2, 143.1],
+    "decode_tok_s": [41.77, 41.76, 41.9],
+    "total_ms": [885.0, 885.6, 883.0],
+    "load_avg_1m": 4.3
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [146.1, 171.3, 156.1],
+    "decode_tok_s": [63.92, 66.21, 65.31],
+    "total_ms": [631.2, 639.6, 630.9],
+    "load_avg_1m": 4.2
+   }
+  },
+  {
+   "round": 8,
+   "smollm2_gpu_before": {
+    "ttft_ms": [96.5, 91.0, 86.7],
+    "decode_tok_s": [56.21, 55.94, 60.01],
+    "total_ms": [648.2, 645.2, 603.3],
+    "load_avg_1m": 5.4
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [85.7, 106.1, 99.6],
+    "decode_tok_s": [75.64, 88.86, 87.75],
+    "total_ms": [495.7, 455.1, 453.0],
+    "load_avg_1m": 5.2
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [661.6, 663.7, 672.9],
+    "decode_tok_s": [92.69, 92.51, 90.45],
+    "total_ms": [996.2, 999.0, 1015.8],
+    "load_avg_1m": 4.1
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [187.9, 187.2, 187.9],
+    "decode_tok_s": [48.48, 48.69, 48.62],
+    "total_ms": [827.4, 824.1, 825.6],
+    "load_avg_1m": 4.0
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [187.3, 218.8, 224.6],
+    "decode_tok_s": [62.49, 62.41, 62.8],
+    "total_ms": [683.4, 715.6, 718.4],
+    "load_avg_1m": 19.9
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [143.8, 144.2, 142.4],
+    "decode_tok_s": [41.12, 41.19, 41.38],
+    "total_ms": [897.8, 897.0, 891.7],
+    "load_avg_1m": 33.4
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [145.2, 169.7, 169.3],
+    "decode_tok_s": [63.87, 64.61, 64.81],
+    "total_ms": [630.7, 649.7, 647.8],
+    "load_avg_1m": 44.7
+   }
+  },
+  {
+   "round": 9,
+   "smollm2_gpu_before": {
+    "ttft_ms": [83.8, 89.5, 83.1],
+    "decode_tok_s": [59.17, 56.38, 58.84],
+    "total_ms": [607.9, 639.4, 610.0],
+    "load_avg_1m": 22.1
+   },
+   "smollm2_gpu_after": {
+    "ttft_ms": [89.6, 91.3, 92.1],
+    "decode_tok_s": [70.0, 70.42, 70.03],
+    "total_ms": [532.6, 531.9, 534.9],
+    "load_avg_1m": 26.0
+   },
+   "smollm2_cpu": {
+    "ttft_ms": [689.6, 694.8, 708.1],
+    "decode_tok_s": [86.66, 88.05, 88.06],
+    "total_ms": [1047.4, 1046.9, 1060.3],
+    "load_avg_1m": 28.2
+   },
+   "qwen3_q8_gpu_before": {
+    "ttft_ms": [186.2, 187.5, 186.6],
+    "decode_tok_s": [48.08, 48.42, 46.95],
+    "total_ms": [831.2, 827.8, 846.9],
+    "load_avg_1m": 33.4
+   },
+   "qwen3_q8_gpu_after": {
+    "ttft_ms": [186.7, 222.3, 215.1],
+    "decode_tok_s": [64, 63.66, 64.52],
+    "total_ms": [671.2, 709.4, 695.7],
+    "load_avg_1m": 48.1
+   },
+   "qwen3_q4_gpu_before": {
+    "ttft_ms": [143.6, 143.2, 142.5],
+    "decode_tok_s": [41.07, 41.51, 41.39],
+    "total_ms": [898.6, 890.1, 891.6],
+    "load_avg_1m": 49.1
+   },
+   "qwen3_q4_gpu_after": {
+    "ttft_ms": [140.3, 206.9, 200.1],
+    "decode_tok_s": [63.3, 63.04, 61.61],
+    "total_ms": [630.1, 698.8, 703.4],
+    "load_avg_1m": 46.5
+   }
+  }
+ ],
+ "first_token_delay": {
+  "what": "Separate run: first-token ms by what came just before the prompt (137-140 tokens). after_pause is 1.5 s after a 32-token reply. Samples are sorted, so before and after are not paired.",
+  "same_32_tokens_before_and_after": "10/10 prompts for each model",
+  "smollm2": {
+   "after_32_tokens": {
+    "before": [60, 60, 60, 60, 60, 99, 100, 101, 108, 112],
+    "after": [60, 60, 60, 98, 101, 103, 105, 105, 109, 112]
+   },
+   "after_pause": {
+    "before": [97, 100, 105, 107, 109, 111, 118, 118, 122, 123],
+    "after": [97, 99, 101, 102, 108, 113, 116, 116, 118, 132]
+   },
+   "after_2_tokens": {
+    "before": [60, 60, 60, 60, 60, 61, 73, 77, 80, 80],
+    "after": [59, 60, 61, 64, 76, 76, 77, 79, 80, 81]
+   }
+  },
+  "qwen3_q8": {
+   "after_32_tokens": {
+    "before": [199, 200, 201, 201, 201, 202, 204, 204, 205, 226],
+    "after": [220, 221, 223, 225, 226, 227, 231, 231, 236, 238]
+   },
+   "after_pause": {
+    "before": [230, 231, 237, 237, 238, 239, 239, 242, 243, 245],
+    "after": [224, 235, 236, 237, 237, 237, 238, 240, 240, 242]
+   },
+   "after_2_tokens": {
+    "before": [198, 198, 198, 199, 199, 199, 200, 200, 201, 202],
+    "after": [197, 197, 197, 197, 198, 198, 198, 199, 200, 201]
+   }
+  },
+  "qwen3_q4": {
+   "after_32_tokens": {
+    "before": [151, 151, 152, 152, 152, 152, 152, 152, 152, 154],
+    "after": [168, 174, 174, 174, 194, 196, 196, 199, 203, 204]
+   },
+   "after_pause": {
+    "before": [196, 198, 199, 200, 201, 201, 201, 202, 205, 206],
+    "after": [176, 195, 196, 197, 199, 200, 200, 201, 201, 204]
+   },
+   "after_2_tokens": {
+    "before": [151, 151, 152, 152, 152, 152, 152, 153, 154, 159],
+    "after": [150, 151, 151, 151, 151, 151, 152, 152, 152, 153]
+   }
+  }
+ }
+}
