@@ -229,6 +229,19 @@ for model in ("smollm2", "qwen3_q8", "qwen3_q4"):
         f"{case} {median(ms['before']):.0f} -> {median(ms['after']):.0f}"
         for case, ms in data["first_token_delay"][model].items()))
 
+print("\n17. Reusing bind groups between tokens in Chromium, 32-token replies")
+comparisons = load("benchmarks/browser/2026-12-25-apple-m1-max-gpu-bind-group-reuse.json")["comparisons"]
+for model, new, old in (
+    ("smollm2", "after", "before"), ("qwen3_q8", "after", "before"), ("qwen3_q4", "after", "before"),
+    ("smollm2", "after", "cpu"),
+):
+    print(f"  {model}, {new} / {old}")
+    for title, key in (("first token", "ttft_ms"), ("generation", "decode_tok_s"), ("whole reply", "total_ms")):
+        pairs = [(median(r[new][key]), median(r[old][key])) for r in comparisons[model]["rounds"]]
+        show_ratio(f"    {title}", [a / b if key == "decode_tok_s" else b / a for a, b in pairs])
+        print(f"      median {median(b for _, b in pairs):.1f} -> {median(a for a, _ in pairs):.1f}")
+    print(f"      same replies: {comparisons[model]['same_replies_as_first']}")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),

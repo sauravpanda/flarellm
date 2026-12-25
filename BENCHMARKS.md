@@ -119,6 +119,10 @@ Same setup, with three replies per round ([experiment 16](docs/experiments.md#16
 
 The first token is slower when a prompt directly follows a longer reply, not after a pause.
 
+Reusing bind groups between tokens then gave 1.21× (1.17–1.26) for SmolLM2 and 1.13× for
+Qwen3 in both formats. SmolLM2 now decodes 1.31× (1.29–1.32) faster on the GPU than on the
+WASM CPU ([experiment 17](docs/experiments.md#17-skipping-repeated-setup-on-the-gpu)).
+
 ### GPU prefill (#510), provisional
 
 Measured on 2026-12-24 on an M1 Max that was busy with other work (load average

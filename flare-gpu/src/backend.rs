@@ -2912,6 +2912,7 @@ impl WebGpuBackend {
             decode: std::sync::OnceLock::new(),
         };
 
+        self.forget_bind_groups();
         *self
             .gpu_forward_buffers
             .lock()
@@ -3477,6 +3478,38 @@ impl WebGpuBackend {
         );
     }
 
+    /// Record one dispatch. `resources` fill bindings 0.. and `params` the
+    /// uniform binding after them.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_kernel(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        (name, shader, entry): (&'static str, &'static str, &'static str),
+        layout: &[wgpu::BindGroupLayoutEntry],
+        resources: &[wgpu::BufferBinding<'_>],
+        params: &[u32],
+        [x, y]: [u32; 2],
+    ) {
+        let slot = arena.push(&self.device, bytemuck::cast_slice(params));
+        self.cache
+            .with_pipeline(&self.device, name, shader, entry, layout, |cached| {
+                let bind_group =
+                    arena.bind_group(&self.device, name, &cached.layout, resources, slot);
+                pass.set_pipeline(&cached.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(x, y, 1);
+            });
+    }
+
+    /// Drop the bind groups kept for decoding, which hold on to their buffers.
+    fn forget_bind_groups(&self) {
+        self.uniform_arena
+            .lock()
+            .expect("uniform_arena mutex poisoned")
+            .forget_bind_groups();
+    }
+
     /// Dispatch an rmsnorm on an existing compute pass.
     fn dispatch_rmsnorm(
         &self,
@@ -3489,44 +3522,18 @@ impl WebGpuBackend {
         batch: usize,
         eps: f32,
     ) {
-        let params: [u32; 3] = [dim as u32, batch as u32, eps.to_bits()];
-        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-        let layout_entries = Self::standard_layout();
-        self.cache.with_pipeline(
-            &self.device,
-            "batched_rmsnorm",
-            BATCHED_RMSNORM_SHADER,
-            "batched_rmsnorm",
-            &layout_entries,
-            |cached| {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &cached.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: input_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: weight_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: output_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: arena.binding(params_slot),
-                        },
-                    ],
-                });
-
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(batch as u32, 1, 1);
-            },
+        self.dispatch_kernel(
+            pass,
+            arena,
+            ("batched_rmsnorm", BATCHED_RMSNORM_SHADER, "batched_rmsnorm"),
+            &Self::standard_layout(),
+            &[
+                input_buf.as_entire_buffer_binding(),
+                weight_buf.as_entire_buffer_binding(),
+                output_buf.as_entire_buffer_binding(),
+            ],
+            &[dim as u32, batch as u32, eps.to_bits()],
+            [batch as u32, 1],
         );
     }
 
@@ -3760,41 +3767,17 @@ impl WebGpuBackend {
         count: usize,
         dst_elem_offset: usize,
     ) {
-        let params: [u32; 2] = [count as u32, dst_elem_offset as u32];
-        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-        let layout_entries = Self::single_input_layout();
-        self.cache.with_pipeline(
-            &self.device,
-            "f32_to_f16",
-            F32_TO_F16_SHADER,
-            "f32_to_f16",
-            &layout_entries,
-            |cached| {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &cached.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: src_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: dst_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: arena.binding(params_slot),
-                        },
-                    ],
-                });
-
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                let workgroups = (count as u32).div_ceil(256);
-                pass.dispatch_workgroups(workgroups, 1, 1);
-            },
+        self.dispatch_kernel(
+            pass,
+            arena,
+            ("f32_to_f16", F32_TO_F16_SHADER, "f32_to_f16"),
+            &Self::single_input_layout(),
+            &[
+                src_buf.as_entire_buffer_binding(),
+                dst_buf.as_entire_buffer_binding(),
+            ],
+            &[count as u32, dst_elem_offset as u32],
+            [(count as u32).div_ceil(256), 1],
         );
     }
 
@@ -3894,45 +3877,18 @@ impl WebGpuBackend {
         output_buf: &wgpu::Buffer,
         size: usize,
     ) {
-        let params: [u32; 1] = [size as u32];
-        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-        let layout_entries = Self::standard_layout();
-        self.cache.with_pipeline(
-            &self.device,
-            "silu_mul",
-            SILU_MUL_SHADER,
-            "silu_mul",
-            &layout_entries,
-            |cached| {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &cached.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: gate_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: up_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: output_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: arena.binding(params_slot),
-                        },
-                    ],
-                });
-
-                let dispatch_x = (size as u32).div_ceil(256);
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(dispatch_x, 1, 1);
-            },
+        self.dispatch_kernel(
+            pass,
+            arena,
+            ("silu_mul", SILU_MUL_SHADER, "silu_mul"),
+            &Self::standard_layout(),
+            &[
+                gate_buf.as_entire_buffer_binding(),
+                up_buf.as_entire_buffer_binding(),
+                output_buf.as_entire_buffer_binding(),
+            ],
+            &[size as u32],
+            [(size as u32).div_ceil(256), 1],
         );
     }
 
@@ -4008,41 +3964,17 @@ impl WebGpuBackend {
         x_buf: &wgpu::Buffer,
         size: usize,
     ) {
-        let params: [u32; 1] = [size as u32];
-        let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-        let layout_entries = Self::single_input_layout();
-        self.cache.with_pipeline(
-            &self.device,
-            "add_residual",
-            ADD_RESIDUAL_SHADER,
-            "add_residual",
-            &layout_entries,
-            |cached| {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &cached.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: residual_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: x_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: arena.binding(params_slot),
-                        },
-                    ],
-                });
-
-                let dispatch_x = (size as u32).div_ceil(256);
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(dispatch_x, 1, 1);
-            },
+        self.dispatch_kernel(
+            pass,
+            arena,
+            ("add_residual", ADD_RESIDUAL_SHADER, "add_residual"),
+            &Self::single_input_layout(),
+            &[
+                residual_buf.as_entire_buffer_binding(),
+                x_buf.as_entire_buffer_binding(),
+            ],
+            &[size as u32],
+            [(size as u32).div_ceil(256), 1],
         );
     }
 
@@ -4653,52 +4585,24 @@ impl WebGpuBackend {
         };
         for shard in shards {
             let shard_rows = shard.num_rows;
-            let params: [u32; 3] = [shard_rows as u32, dim as u32, 1u32];
-            let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-            let logit_byte_offset = (shard.row_offset * 4) as u64;
-            let logit_byte_size = (shard_rows * 4) as u64;
-
-            let layout_entries = Self::standard_layout();
-            let (mv_name, mv_shader) = self.batched_matvec_shader_pair();
-            self.cache.with_pipeline(
-                &self.device,
-                mv_name,
-                mv_shader,
-                "batched_matvec",
-                &layout_entries,
-                |cached| {
-                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: None,
-                        layout: &cached.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: shard.buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: fwd.final_normed.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &fwd.logits,
-                                    offset: logit_byte_offset,
-                                    size: Some(std::num::NonZeroU64::new(logit_byte_size).unwrap()),
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: arena.binding(params_slot),
-                            },
-                        ],
-                    });
-
-                    pass.set_pipeline(&cached.pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    pass.dispatch_workgroups(shard_rows as u32, 1, 1);
-                },
+            let logits = wgpu::BufferBinding {
+                buffer: &fwd.logits,
+                offset: (shard.row_offset * 4) as u64,
+                size: wgpu::BufferSize::new((shard_rows * 4) as u64),
+            };
+            let (name, shader) = self.batched_matvec_shader_pair();
+            self.dispatch_kernel(
+                &mut pass,
+                arena,
+                (name, shader, "batched_matvec"),
+                &Self::standard_layout(),
+                &[
+                    shard.buf.as_entire_buffer_binding(),
+                    fwd.final_normed.as_entire_buffer_binding(),
+                    logits,
+                ],
+                &[shard_rows as u32, dim as u32, 1],
+                [shard_rows as u32, 1],
             );
         }
     }
@@ -5173,6 +5077,7 @@ impl ComputeBackend for WebGpuBackend {
                 head_dim,
             )
         };
+        self.forget_bind_groups();
         *self
             .gpu_kv_cache
             .lock()
