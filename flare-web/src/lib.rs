@@ -388,9 +388,12 @@ fn prefill_chunk_len(remaining: usize, max: usize, on_cpu: bool) -> usize {
 /// Models whose browser WebGPU path is not implemented: `init_gpu` returns
 /// false and inference stays on WASM CPU.
 fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
+    if model.has_attention_biases() {
+        return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
+    }
     model
-        .has_attention_biases()
-        .then_some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases")
+        .has_own_graph()
+        .then_some("this architecture uses WASM CPU: its graph has no WebGPU version")
 }
 
 #[wasm_bindgen]
@@ -1495,6 +1498,7 @@ impl FlareEngine {
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
+            ChatTemplate::Lfm3 => "LFM3 (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }
@@ -3856,7 +3860,9 @@ mod tests;
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
     if matches!(
         config.architecture,
-        flare_core::config::Architecture::Qwen3 | flare_core::config::Architecture::Granite
+        flare_core::config::Architecture::Qwen3
+            | flare_core::config::Architecture::Granite
+            | flare_core::config::Architecture::Lfm3
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

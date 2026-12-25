@@ -9,6 +9,8 @@
 //! These models run on the CPU: [`crate::model::Model::set_backend`] keeps the
 //! CPU backend, layer skipping is unavailable and LoRA adapters are refused.
 
+pub mod lfm3;
+
 /// A complete model graph: embedding to logits, plus its state.
 pub trait ArchGraph: Send + Sync {
     /// Allocate state for `max_seq_len` positions. `Model::new` calls this once,

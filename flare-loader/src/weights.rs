@@ -37,10 +37,10 @@ where
     R: Read + Seek,
     F: Fn(usize, usize),
 {
-    let mut tensors = gguf.load_all_tensors(reader)?;
-    if let Some(weights) = crate::arch::assemble(gguf, &mut tensors, &mut HashMap::new())? {
+    if let Some(weights) = crate::arch::load(gguf, reader)? {
         return Ok(weights);
     }
+    let mut tensors = gguf.load_all_tensors(reader)?;
     crate::rope_layout::normalize_maps(gguf, &mut tensors, &mut HashMap::new())?;
     let config = gguf.to_model_config()?;
 
@@ -174,6 +174,9 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     reader: &mut R,
     skip_f32_for_matmul: bool,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
+    if let Some(weights) = crate::arch::load(gguf, reader)? {
+        return Ok((weights, None));
+    }
     let (tensors, raw_map) = if skip_f32_for_matmul {
         let skip = matmul_skip_set(gguf)?;
         if skip.is_empty() {

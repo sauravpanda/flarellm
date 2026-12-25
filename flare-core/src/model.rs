@@ -19,6 +19,7 @@ mod packed;
 pub(crate) use packed::dot_q6k_q8_0_scalar;
 use packed::matvec_packed_q8_stacked_into;
 pub(crate) use packed::Q6K_BLOCK_BYTES;
+pub(crate) use packed::{dequant_packed_row_into, packed_row_bytes};
 pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
 
 /// A failed GPU step must not be sampled or advance the conversation.
@@ -9819,7 +9820,7 @@ fn output_matvec_into(
 }
 
 /// Allocating form of [`output_matvec_into`], matching [`matvec`].
-fn output_matvec(
+pub(crate) fn output_matvec(
     quantized: Option<&RawWeight>,
     mat: &[f32],
     vec: &[f32],
