@@ -350,12 +350,45 @@ pub struct UniformSlot {
 ///
 /// Reusing the chunks on the next token is safe: writes queued after a
 /// submit are ordered after that submit's commands.
+///
+/// The arena also makes the bind groups, because every one of them ends in a
+/// slot. Decoding records the same dispatches for each token, so with
+/// [`UniformArena::keep_bind_groups`] the n-th bind group of a submit is taken
+/// from the submit before, if it binds exactly the same buffers.
 pub struct UniformArena {
     align: u64,
     chunks: Vec<wgpu::Buffer>,
     /// CPU copy of each chunk's slots for the current submit.
     data: Vec<Vec<u8>>,
     used: usize,
+    kept: Vec<KeptBindGroup>,
+    /// Position in `kept` of the next bind group; `None` when not keeping them.
+    next_kept: Option<usize>,
+}
+
+/// A bind group and what it was made of. This keeps the buffers alive.
+struct KeptBindGroup {
+    layout: wgpu::BindGroupLayout,
+    buffers: Vec<(wgpu::Buffer, u64, Option<wgpu::BufferSize>)>,
+    bind_group: wgpu::BindGroup,
+}
+
+impl KeptBindGroup {
+    fn matches(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        bindings: &[wgpu::BufferBinding<'_>],
+    ) -> bool {
+        self.layout == *layout
+            && self.buffers.len() == bindings.len()
+            && self
+                .buffers
+                .iter()
+                .zip(bindings)
+                .all(|((buffer, offset, size), binding)| {
+                    buffer == binding.buffer && *offset == binding.offset && *size == binding.size
+                })
+    }
 }
 
 impl UniformArena {
@@ -366,6 +399,8 @@ impl UniformArena {
             chunks: Vec::new(),
             data: Vec::new(),
             used: 0,
+            kept: Vec::new(),
+            next_kept: None,
         }
     }
 
@@ -375,6 +410,68 @@ impl UniformArena {
             d.clear();
         }
         self.used = 0;
+        self.next_kept = None;
+    }
+
+    /// Reuse and keep the bind groups of the submit that [`Self::reset`] just
+    /// started. Only for submits whose buffers outlive them.
+    pub fn keep_bind_groups(&mut self) {
+        self.next_kept = Some(0);
+    }
+
+    /// Drop the kept bind groups, and with them their hold on the buffers.
+    pub fn forget_bind_groups(&mut self) {
+        self.kept.clear();
+        self.next_kept = None;
+    }
+
+    /// Bind group with `resources` at bindings 0.. and `slot` after them.
+    pub fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        label: &'static str,
+        layout: &wgpu::BindGroupLayout,
+        resources: &[wgpu::BufferBinding<'_>],
+        slot: UniformSlot,
+    ) -> wgpu::BindGroup {
+        let uniform = wgpu::BufferBinding {
+            buffer: &self.chunks[slot.chunk],
+            offset: slot.offset,
+            size: wgpu::BufferSize::new(slot.size),
+        };
+        let bindings: Vec<_> = resources.iter().cloned().chain([uniform]).collect();
+        if let Some(kept) = self.next_kept.and_then(|at| self.kept.get(at)) {
+            if kept.matches(layout, &bindings) {
+                self.next_kept = self.next_kept.map(|at| at + 1);
+                return kept.bind_group.clone();
+            }
+        }
+        let entries: Vec<_> = (0..)
+            .zip(&bindings)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::Buffer(buffer.clone()),
+            })
+            .collect();
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &entries,
+        });
+        if let Some(at) = self.next_kept {
+            // From here on the submit differs from the one before.
+            self.kept.truncate(at);
+            self.kept.push(KeptBindGroup {
+                layout: layout.clone(),
+                buffers: bindings
+                    .iter()
+                    .map(|b| (b.buffer.clone(), b.offset, b.size))
+                    .collect(),
+                bind_group: bind_group.clone(),
+            });
+            self.next_kept = Some(at + 1);
+        }
+        bind_group
     }
 
     /// Reserve a slot holding `bytes` (at most one chunk).

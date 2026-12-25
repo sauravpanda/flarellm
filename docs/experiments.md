@@ -29,6 +29,7 @@ python3 benchmarks/experiment_stats.py
 | 14 | From what prompt length is the GPU faster in the browser? | From the shortest we tried: Qwen3's first word comes **11×** sooner at 16 tokens and **21×** at 256 | Strong, one Mac |
 | 15 | Does remembering the conversation help in a real page? | **Yes**: the first word comes **5.7× to 19×** sooner on the CPU and **3.3× to 9.3×** on the GPU | Strong, one Mac |
 | 16 | Why did very small models write slowly on the GPU? | It was mostly waiting. After the fix, SmolLM2 writes **1.43×** faster and Qwen3 **1.34×** (8-bit) and **1.56×** (4-bit). Right after a reply, the next first word comes a little later | Strong, one Mac |
+| 17 | Can the GPU skip repeated setup between tokens? | **Yes**: SmolLM2 writes **1.21×** faster and Qwen3 **1.13×**. SmolLM2 is now **1.31×** faster on the GPU than on the CPU | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -412,8 +413,7 @@ writes would explain that, but we didn't measure the clock.
 **What it means.** With a prompt like this, choose the GPU for short answers from a
 very small model, and the CPU for long ones. Qwen3-0.6B is better on the GPU for both.
 
-*Since then:* experiment 16 made the GPU faster at writing, so it now wins for much
-longer replies too.
+*Since then:* experiments 16 and 17 made the GPU faster than the CPU at writing too.
 
 **Limits.** As in experiment 11. One round was replaced: both GPU runs of the new
 code in it stopped while saving the model, because the browser reported that its
@@ -556,6 +556,41 @@ when it has less to do would explain all this, but we didn't measure the clock.
 **Limits.** One Mac with an Apple GPU, which was also doing other work. Other GPUs may
 gain more or less.
 
+## 17. Skipping repeated setup on the GPU
+
+**Question.** For every token, the engine told the GPU which data each of its 512 steps
+uses, although that never changes while writing. Does it help to say it only once?
+
+**The change.** The engine keeps these descriptions ("bind groups") and uses one again
+only if it names exactly the same data.
+
+**Test.** Chromium on the M1 Max, ten rounds with three 32-token replies each, in
+alternating order. All versions stayed loaded side by side in one browser, in place of a
+fresh browser each time. Compare the ratios, not the speeds, with earlier experiments.
+
+| Writing on the GPU | Before | After | After against before | 95% CI |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M | 102.9 tokens/s | 122.5 tokens/s | **1.21× faster** | 1.17–1.26 |
+| Qwen3-0.6B, 8-bit | 68.9 tokens/s | 77.5 tokens/s | **1.13× faster** | 1.12–1.13 |
+| Qwen3-0.6B, 4-bit | 70.2 tokens/s | 78.9 tokens/s | **1.13× faster** | 1.12–1.14 |
+
+The first word took about as long as before: 1.04× (0.95–1.15) for SmolLM2, and 0.99×
+(0.99–1.00) and 0.98× (0.97–1.00) for Qwen3, about 1 ms.
+
+| SmolLM2-135M, 117-token prompt | CPU | GPU | GPU against CPU | 95% CI |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 583 ms | 54 ms | **10.9× sooner** | 10.8–11.0 |
+| Writing | 93.8 tokens/s | 122.5 tokens/s | **1.31× faster** | 1.29–1.32 |
+
+**What it means.** On this Mac the GPU is now faster at both, for every model we tried.
+This replaces the advice in experiment 12.
+
+**Were the replies the same?** Before and after: all 30 for each model. SmolLM2 on the
+CPU gave the same 32 tokens as on the GPU in 16 of 30. The two round differently, which
+can change a close choice; the version before this change differed just as often.
+
+**Limits.** As in experiment 16.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -568,7 +603,7 @@ gain more or less.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 16 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 17 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -603,3 +638,4 @@ gain more or less.
 | 14 | [`2026-12-25-apple-m1-max-chromium-prompt-lengths.json`](../benchmarks/browser/2026-12-25-apple-m1-max-chromium-prompt-lengths.json), same tool |
 | 15 | [`2026-12-25-apple-m1-max-qwen3-chromium-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-reuse.json), from [`reuse_browser.mjs`](../benchmarks/reuse_browser.mjs) |
 | 16 | [`2026-12-25-apple-m1-max-gpu-one-token-kernels.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-one-token-kernels.json), from the same tool as 11, plus a separate check of the delay |
+| 17 | [`2026-12-25-apple-m1-max-gpu-bind-group-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-bind-group-reuse.json), from [`compare_browser.mjs`](../benchmarks/compare_browser.mjs) |

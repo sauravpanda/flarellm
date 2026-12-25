@@ -129,9 +129,14 @@ impl WebGpuBackend {
         let validation = validation_scope.pop();
         let internal = internal_scope.pop();
         let oom = oom_scope.pop();
-        self.read_logits_checked(staging, [validation, internal, oom])
-            .await
-            .map(Some)
+        let logits = self
+            .read_logits_checked(staging, [validation, internal, oom])
+            .await;
+        if logits.is_err() {
+            // One of them may be what failed.
+            self.forget_bind_groups();
+        }
+        logits.map(Some)
     }
 
     /// Record and submit every batch. Returns the staging buffer that receives
@@ -177,6 +182,9 @@ impl WebGpuBackend {
             let batch = embeddings.len() / dim;
             let start = input.start_pos + index * MAX_BATCH;
             arena.reset();
+            if capacity == TOKEN_GROUP {
+                arena.keep_bind_groups();
+            }
             self.queue
                 .write_buffer(&buffers.x, 0, bytemuck::cast_slice(embeddings));
             let mut encoder = self
@@ -399,7 +407,7 @@ impl WebGpuBackend {
             arena,
             weight,
             input,
-            output.as_entire_binding(),
+            output.as_entire_buffer_binding(),
             batch,
         );
     }
@@ -413,11 +421,11 @@ impl WebGpuBackend {
         row_offset: usize,
         forward: &GpuForwardBuffers,
     ) {
-        let logits = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        let logits = wgpu::BufferBinding {
             buffer: &forward.logits,
             offset: (row_offset * 4) as u64,
             size: std::num::NonZeroU64::new((weight.num_rows * 4) as u64),
-        });
+        };
         self.dispatch_matmul_into(pass, arena, weight, &forward.final_normed, logits, 1);
     }
 
@@ -427,7 +435,7 @@ impl WebGpuBackend {
         arena: &mut UniformArena,
         weight: &GpuWeightBuffer,
         input: &wgpu::Buffer,
-        output: wgpu::BindingResource<'_>,
+        output: wgpu::BufferBinding<'_>,
         batch: usize,
     ) {
         let rows = weight.num_rows as u32;
@@ -453,14 +461,14 @@ impl WebGpuBackend {
             }
         };
         let params = [rows, weight.blocks_per_row as u32, batch as u32];
-        self.dispatch_prefill_kernel(
+        self.dispatch_kernel(
             pass,
             arena,
             kernel,
             &Self::standard_layout(),
             &[
-                weight.buf.as_entire_binding(),
-                input.as_entire_binding(),
+                weight.buf.as_entire_buffer_binding(),
+                input.as_entire_buffer_binding(),
                 output,
             ],
             &params,
@@ -481,12 +489,15 @@ impl WebGpuBackend {
         batch: usize,
     ) {
         let params = [heads as u32, head_dim as u32, batch as u32, start as u32];
-        self.dispatch_prefill_kernel(
+        self.dispatch_kernel(
             pass,
             arena,
             ("prefill_rope", ROPE_SHADER, "prefill_rope"),
             &Self::single_input_layout(),
-            &[inv_freqs.as_entire_binding(), data.as_entire_binding()],
+            &[
+                inv_freqs.as_entire_buffer_binding(),
+                data.as_entire_buffer_binding(),
+            ],
             &params,
             [((heads * head_dim / 2) as u32).div_ceil(64), batch as u32],
         );
@@ -517,47 +528,15 @@ impl WebGpuBackend {
             input.head_dim as u32,
             (1.0 / (input.head_dim as f32).sqrt()).to_bits(),
         ];
-        self.dispatch_prefill_kernel(
+        self.dispatch_kernel(
             pass,
             arena,
             (name, shader, "prefill_attention"),
             &Self::attention_layout(),
-            &[&b.q, keys, values, &b.attn_out].map(wgpu::Buffer::as_entire_binding),
+            &[&b.q, keys, values, &b.attn_out].map(wgpu::Buffer::as_entire_buffer_binding),
             &params,
             [batch as u32, input.num_heads as u32],
         );
-    }
-
-    /// Record one dispatch. `resources` fill bindings 0.. and `params` the
-    /// uniform binding after them.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_prefill_kernel(
-        &self,
-        pass: &mut wgpu::ComputePass<'_>,
-        arena: &mut UniformArena,
-        (name, shader, entry): (&'static str, &'static str, &'static str),
-        layout: &[wgpu::BindGroupLayoutEntry],
-        resources: &[wgpu::BindingResource<'_>],
-        params: &[u32],
-        [x, y]: [u32; 2],
-    ) {
-        let slot = arena.push(&self.device, bytemuck::cast_slice(params));
-        let resources = resources.iter().cloned().chain([arena.binding(slot)]);
-        let entries: Vec<_> = (0..)
-            .zip(resources)
-            .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
-            .collect();
-        self.cache
-            .with_pipeline(&self.device, name, shader, entry, layout, |cached| {
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(name),
-                    layout: &cached.layout,
-                    entries: &entries,
-                });
-                pass.set_pipeline(&cached.pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(x, y, 1);
-            });
     }
 }
 
@@ -581,6 +560,47 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU adapter"]
+    fn bind_groups_are_reused_only_for_the_same_buffers() {
+        let gpu = pollster::block_on(WebGpuBackend::new()).expect("GPU adapter required");
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &WebGpuBackend::single_input_layout(),
+            });
+        let [a, b, c] = [0; 3].map(|_| gpu.create_intermediate_buffer(64));
+        let mut arena = UniformArena::new(256);
+        let mut submit = |keep: bool, pairs: &[[&wgpu::Buffer; 2]]| -> Vec<wgpu::BindGroup> {
+            arena.reset();
+            if keep {
+                arena.keep_bind_groups();
+            }
+            let groups = pairs.iter().map(|pair| {
+                let slot = arena.push(&gpu.device, &[0; 4]);
+                let resources = pair.map(wgpu::Buffer::as_entire_buffer_binding);
+                arena.bind_group(&gpu.device, "test", &layout, &resources, slot)
+            });
+            groups.collect()
+        };
+
+        let first = submit(true, &[[&a, &b], [&b, &c]]);
+        assert!(first == submit(true, &[[&a, &b], [&b, &c]]), "reused");
+        // A submit that doesn't keep them neither uses nor replaces them.
+        assert!(first[0] != submit(false, &[[&a, &b]])[0]);
+        let changed = submit(true, &[[&a, &b], [&a, &c]]);
+        assert!(first[0] == changed[0] && first[1] != changed[1]);
+        assert!(changed == submit(true, &[[&a, &b], [&a, &c]]));
+
+        arena.forget_bind_groups();
+        arena.reset();
+        arena.keep_bind_groups();
+        let slot = arena.push(&gpu.device, &[0; 4]);
+        let resources = [&a, &b].map(wgpu::Buffer::as_entire_buffer_binding);
+        assert!(first[0] != arena.bind_group(&gpu.device, "test", &layout, &resources, slot));
     }
 
     /// The tiled kernels against the per-row kernels that the format tests
