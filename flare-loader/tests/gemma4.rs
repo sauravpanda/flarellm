@@ -8,7 +8,7 @@ use flare_loader::{
     quantize::QuantFormat,
     weights::{
         load_model_weights, load_model_weights_with_raw, load_model_weights_zero_copy,
-        matmul_skip_set,
+        matmul_skip_set, packed_tensor_set,
     },
 };
 
@@ -263,6 +263,7 @@ fn loaders_that_copy_tensors_refuse_the_model() {
     assert!(load_model_weights(&gguf, &mut reader).is_err());
     assert!(load_model_weights_with_raw(&gguf, &mut reader).is_err());
     assert!(matmul_skip_set(&gguf).is_err());
+    assert!(packed_tensor_set(&gguf).is_err());
 }
 
 #[test]

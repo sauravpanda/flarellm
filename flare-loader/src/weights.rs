@@ -433,6 +433,7 @@ const MATMUL_TENSORS: [&str; 7] = [
 /// (F32, F16, BF16): decoding uses packed weights for every layer or for none,
 /// so then all of them need their f32 data.
 pub fn matmul_skip_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    crate::arch::check_streamable(gguf)?;
     if let Some(packed) = crate::arch::packed_tensors(gguf)? {
         return Ok(packed);
     }
