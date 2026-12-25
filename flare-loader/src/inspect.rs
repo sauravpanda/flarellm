@@ -380,6 +380,7 @@ fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>)
     match format {
         QuantFormat::F32
         | QuantFormat::F16
+        | QuantFormat::Q5_0
         | QuantFormat::Q8_0
         | QuantFormat::Q4K
         | QuantFormat::Q6K => (SupportLevel::Supported, None),
