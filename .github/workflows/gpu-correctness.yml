@@ -16,6 +16,7 @@ on:
       - 'flare-loader/tests/fixtures/nanbeige/**'
       - 'flare-loader/tests/fixtures/q4km/**'
       - 'flare-loader/tests/fixtures/qwen3/**'
+      - 'flare-loader/tests/fixtures/qwen35/**'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/src/lib.rs'
       - 'flare-web/tests/browser/gpu-regression.mjs'

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab};
 
 pub use crate::arch::nanbeige_tokenizer::NanbeigeTokenizer;
@@ -28,6 +29,8 @@ pub enum GgufTokenizer {
     SentencePiece(GgufVocab),
     /// Byte-level BPE (`tokenizer.ggml.model == "gpt2"`), e.g. SmolLM2, Qwen.
     ByteLevelBpe(BpeTokenizer),
+    /// Gemma 4 BPE (`tokenizer.ggml.model == "gemma4"`).
+    Gemma4(Gemma4Tokenizer),
 }
 
 impl GgufTokenizer {
@@ -36,12 +39,13 @@ impl GgufTokenizer {
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         match gguf_tokenizer_model(gguf) {
             Some("gpt2") => bpe_tokenizer_from_gguf(gguf).map(Self::ByteLevelBpe),
+            Some("gemma4") => crate::arch::gemma4::tokenizer(gguf).map(Self::Gemma4),
             _ => GgufVocab::from_gguf(gguf).map(Self::SentencePiece),
         }
     }
 }
 
-fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>, GgufError> {
+pub(crate) fn string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>, GgufError> {
     match gguf.metadata.get(key) {
         Some(MetadataValue::Array(arr)) => arr
             .iter()
@@ -148,6 +152,12 @@ pub struct GgufVocab {
     pub nanbeige: Option<Box<NanbeigeTokenizer>>,
 }
 
+/// The byte of a SentencePiece byte token such as `<0x0A>`.
+fn byte_token(token: &str) -> Option<u8> {
+    let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
+    (hex.len() == 2).then(|| u8::from_str_radix(hex, 16).ok())?
+}
+
 impl GgufVocab {
     /// Extract vocabulary from GGUF file metadata.
     ///
@@ -244,34 +254,26 @@ impl GgufVocab {
         self.id_to_token.get(id as usize).map(|s| s.as_str())
     }
 
-    /// Decode a sequence of token IDs.
+    /// Decode a sequence of token IDs. Unknown IDs are left out.
     pub fn decode(&self, ids: &[u32]) -> String {
-        if let Some(tokenizer) = &self.nanbeige {
-            // Unknown IDs are left out, as below.
-            let bytes: Vec<u8> = ids
-                .iter()
-                .filter_map(|&id| tokenizer.decode_bytes(&[id]).ok())
-                .flatten()
-                .collect();
-            return String::from_utf8_lossy(&bytes).into_owned();
-        }
-        let mut result = String::new();
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// Bytes of a sequence of token IDs, which may end inside a character: see
+    /// [`flare_core::tokenizer::Utf8Stream`].
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
         for &id in ids {
-            if let Some(token) = self.decode_token(id) {
-                // Handle SentencePiece byte-level encoding
-                if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
-                    // Byte token like <0x0A> -> actual byte
-                    if let Ok(byte) = u8::from_str_radix(&token[3..5], 16) {
-                        result.push(byte as char);
-                        continue;
-                    }
+            if let Some(tokenizer) = &self.nanbeige {
+                out.extend(tokenizer.decode_bytes(&[id]).unwrap_or_default());
+            } else if let Some(token) = self.decode_token(id) {
+                match byte_token(token) {
+                    Some(byte) => out.push(byte),
+                    None => out.extend(token.replace('\u{2581}', " ").into_bytes()),
                 }
-                // Handle SentencePiece space marker
-                let token = token.replace('\u{2581}', " ");
-                result.push_str(&token);
             }
         }
-        result
+        out
     }
 
     /// Look up a single token string by exact match.
@@ -451,6 +453,22 @@ mod tests {
         let vocab = GgufVocab::from_gguf(&gguf).unwrap();
         // <0x0A> = newline
         assert_eq!(vocab.decode(&[5]), "\n");
+    }
+
+    #[test]
+    fn byte_tokens_join_into_characters() {
+        let mut vocab = GgufVocab::from_gguf(&make_test_gguf()).unwrap();
+        let first = vocab.id_to_token.len() as u32;
+        let bytes = "\u{e9}\u{1F600}".bytes();
+        vocab
+            .id_to_token
+            .extend(bytes.map(|b| format!("<0x{b:02X}>")));
+        let ids: Vec<u32> = (first..first + 6).collect();
+        assert_eq!(vocab.decode(&ids), "\u{e9}\u{1F600}");
+        // Not byte tokens.
+        for token in ["<0x>", "<0xZZ>", "<0x\u{e9}>", "<0x0A", "0x0A>"] {
+            assert_eq!(byte_token(token), None, "{token}");
+        }
     }
 
     #[test]
@@ -700,7 +718,7 @@ mod tests {
         let gguf = make_gpt2_gguf("smollm");
         let tok = match GgufTokenizer::from_gguf(&gguf).unwrap() {
             GgufTokenizer::ByteLevelBpe(t) => t,
-            GgufTokenizer::SentencePiece(_) => panic!("gpt2 must not use SentencePiece"),
+            _ => panic!("gpt2 must use byte-level BPE"),
         };
         assert_eq!(tok.encode("hi hi\n<|endoftext|>").unwrap(), [4, 5, 6, 0]);
         assert_eq!(tok.decode(&[4, 5, 6]).unwrap(), "hi hi\n");

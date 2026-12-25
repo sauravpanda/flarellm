@@ -17,9 +17,49 @@ pub enum TokenizerError {
 pub trait Tokenizer {
     fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError>;
     fn decode(&self, tokens: &[u32]) -> Result<String, TokenizerError>;
+    /// Decode without losing characters split across tokens: feed the bytes of
+    /// each token to a [`Utf8Stream`]. The default only has whole characters.
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        self.decode(tokens).map(String::into_bytes)
+    }
     fn vocab_size(&self) -> usize;
     fn bos_token_id(&self) -> Option<u32>;
     fn eos_token_id(&self) -> Option<u32>;
+}
+
+/// Turns the bytes of generated tokens into text. A token can end in the middle
+/// of a character (e.g. an emoji), so bytes wait until the character is complete.
+#[derive(Debug, Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    /// Add the bytes of one token; returns any newly completed text.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<String> {
+        self.pending.extend_from_slice(bytes);
+        let ready = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            // Invalid, not merely incomplete: no later byte can repair it.
+            Err(e) if e.error_len().is_some() => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        self.take(ready)
+    }
+
+    /// What is left when generation ends inside a character.
+    pub fn finish(&mut self) -> Option<String> {
+        self.take(self.pending.len())
+    }
+
+    fn take(&mut self, len: usize) -> Option<String> {
+        if len == 0 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&self.pending[..len]).into_owned();
+        self.pending.drain(..len);
+        Some(text)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -776,6 +816,10 @@ impl Tokenizer for BpeTokenizer {
         Ok(String::from_utf8_lossy(&self.decode_bytes(tokens)?).into_owned())
     }
 
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        Self::decode_bytes(self, tokens)
+    }
+
     fn vocab_size(&self) -> usize {
         if self.vocab.is_empty() {
             // Fallback for the simple constructor
@@ -921,6 +965,20 @@ fn unicode_to_byte(c: char) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_stream_waits_for_whole_characters() {
+        let mut stream = Utf8Stream::default();
+        let mut push = |bytes: &[u8]| stream.push(bytes);
+        assert_eq!(push(b"a\xF0\x9F").as_deref(), Some("a"));
+        assert_eq!(push(b"\x98"), None);
+        assert_eq!(push(b"\x80b\xC3").as_deref(), Some("\u{1F600}b"));
+        // An ASCII byte cannot continue the character: show what is there.
+        assert_eq!(push(b"c").as_deref(), Some("\u{FFFD}c"));
+        assert_eq!(push(b"\xE2\x82"), None);
+        assert_eq!(stream.finish().as_deref(), Some("\u{FFFD}"));
+        assert_eq!(stream.finish(), None);
+    }
 
     /// Build a minimal tokenizer.json string for testing.
     fn make_test_tokenizer_json() -> String {

@@ -333,6 +333,25 @@ fn browser_estimate_keeps_vocabulary_tables_packed() {
     assert!(q8_tied.wasm_peak_bytes < f32_tied.wasm_peak_bytes);
 }
 
+/// A 6 GB file needs no 4 GiB of WASM memory natively.
+#[test]
+fn the_wasm_limit_applies_only_to_browsers() {
+    let (header, _) = llama(Q8_0).build();
+    let size = Some(6 << 30);
+    let report = |target| {
+        let options = InspectOptions {
+            target,
+            budget_bytes: Some(32 << 30),
+            ..Default::default()
+        };
+        complete(&header, size, &options)
+    };
+    let native = report(Target::Native);
+    assert!(native.memory.unwrap().fits && native.recommendation.is_none());
+    let limit = |target| report(target).memory.unwrap().wasm_limit_bytes;
+    assert_eq!(limit(Target::Browser), 4 << 30);
+}
+
 #[test]
 fn byte_level_bpe_requires_tokenizer_json() {
     let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
@@ -466,8 +485,8 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
     // Every tensor is held as stored, once: no f32 embedding or output layer.
     assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
-    // The GPU gets the same weights once, without the embedding and the norms.
-    let on_cpu = 3072 * 166_144 / 256 * 144 + 45 * 3072 * 4;
+    // The GPU gets the same weights once, without the embedding.
+    let on_cpu = 3072 * 166_144 / 256 * 144;
     let uploaded = memory.weights_bytes - on_cpu;
     assert_eq!(memory.gpu_upload_bytes, Some(uploaded));
     assert_eq!(memory.gpu_state_bytes, Some(memory.kv_cache_bytes));
@@ -501,8 +520,6 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let native = InspectOptions {
         target: Target::Native,
         context_length: Some(4096),
-        // The estimate applies the WASM limit to native targets too.
-        wasm_limit_bytes: Some(u64::MAX),
         ..Default::default()
     };
     let (header, size) = nanbeige_3b(2).build();
@@ -516,6 +533,72 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
         let r = complete(&header, Some(size), &options);
         assert!(!r.loadable && r.memory.is_none(), "{loops}");
     }
+}
+
+/// Bytes that the loaded model hands to the GPU, and preflight's estimate.
+fn uploaded_and_estimated(model: &[u8]) -> (u64, u64) {
+    use flare_core::arch::gpu::GpuMatrix;
+    use flare_core::model::GpuOutputHead;
+    let mut reader = std::io::Cursor::new(model);
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let weights = crate::arch::load(&gguf, &mut reader).unwrap().unwrap();
+    let graph = weights.graph.as_ref().unwrap().gpu_graph().unwrap();
+    let matrices = graph.matrices.iter().map(|m| match m {
+        GpuMatrix::Packed(raw) => raw.data.len(),
+        GpuMatrix::Dense { data, .. } => data.len() * 4,
+    });
+    let head = match graph.output_head {
+        GpuOutputHead::Packed(raw) => raw.data.len(),
+        GpuOutputHead::F32(data) => data.len() * 4,
+    };
+    let vectors = graph.vectors.iter().map(|v| v.len() * 4);
+    let uploaded = matrices.chain(vectors).sum::<usize>() + head + graph.output_norm.len() * 4;
+    let report = complete(model, Some(model.len() as u64), &InspectOptions::default());
+    let estimate = report.memory.unwrap().gpu_upload_bytes.unwrap();
+    (uploaded as u64, estimate)
+}
+
+#[test]
+fn lfm3_upload_estimate_matches_the_graph() {
+    let f32_model: &[u8] = include_bytes!("../../tests/fixtures/lfm3/f32.gguf");
+    let q8_0: &[u8] = include_bytes!("../../tests/fixtures/lfm3/q8_0.gguf");
+    for model in [f32_model, q8_0] {
+        let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(model)).unwrap();
+        assert!(gguf.find_tensor("output.weight").is_none());
+        let (uploaded, estimate) = uploaded_and_estimated(model);
+        // Two tables of 8 frequencies instead of the file's one of 8 factors.
+        assert_eq!(uploaded, estimate + 8 * 4);
+    }
+}
+
+#[test]
+fn qwen35_upload_estimate_matches_the_graph() {
+    let model: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
+    let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(model)).unwrap();
+    // The prediction block is in the file, but not in the graph.
+    let unused = |t: &&TensorInfo| crate::arch::is_unused(&gguf, &t.name);
+    let unused: Vec<_> = gguf.tensors.iter().filter(unused).collect();
+    assert!(!unused.is_empty() && unused.iter().all(|t| t.name.starts_with("blk.4.")));
+    assert!(gguf.find_tensor("output.weight").is_none());
+    let (uploaded, estimate) = uploaded_and_estimated(model);
+    // The graph adds 4 frequencies and 32 unit-norm values per linear layer.
+    assert_eq!(uploaded, estimate + (4 + 3 * 32) * 4);
+
+    // A tied embedding that stays f32 counts too, next to packed layers.
+    let upload = |gguf: &GgufFile| {
+        let r = build_report(gguf, None, &InspectOptions::default()).unwrap();
+        r.memory.unwrap().gpu_upload_bytes.unwrap()
+    };
+    let before = upload(&gguf);
+    let embedding = gguf.tensors.iter_mut();
+    let embedding = embedding
+        .into_iter()
+        .find(|t| t.name == "token_embd.weight");
+    let embedding = embedding.unwrap();
+    let (packed, values) = (embedding.byte_size(), embedding.numel());
+    embedding.dtype = QuantFormat::F16;
+    embedding.offset = 1 << 30; // room for the larger tensor
+    assert_eq!(upload(&gguf), before - packed + 4 * values);
 }
 
 #[test]
@@ -680,7 +763,60 @@ fn report_serializes_with_camel_case_keys() {
 }
 
 #[test]
-fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
+fn gemma4_is_native_only() {
+    let model = include_bytes!("../../tests/fixtures/gemma4/e2b-q4_0.gguf");
+    let size = Some(model.len() as u64);
+    let native = InspectOptions {
+        target: Target::Native,
+        ..InspectOptions::default()
+    };
+    let native = complete(model, size, &native);
+    assert!(native.architecture_supported && native.loadable);
+    assert_eq!(native.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(
+        native.compatibility.webgpu.status,
+        SupportLevel::Unsupported
+    );
+    // The state is rounded up to whole layers of the reported shape.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(&model[..])).unwrap();
+    let state = own_state_bytes(&gguf, native.context.estimated)
+        .unwrap()
+        .unwrap();
+    let memory = native.memory.unwrap();
+    let dims = native.dimensions.unwrap();
+    let kv_layer = 2 * dims.kv_heads * dims.head_dim * 4 * native.context.estimated;
+    assert_eq!(memory.kv_cache_bytes, state.div_ceil(kv_layer) * kv_layer);
+    // Every tensor counts once: packed as in the file, or as f32.
+    let expected: u64 = gguf
+        .tensors
+        .iter()
+        .map(|t| match crate::gguf::can_pack_for_cpu(t) {
+            true => t.byte_size(),
+            false => t.numel() * 4,
+        })
+        .sum();
+    assert_eq!(memory.weights_bytes, expected);
+    // The file is mapped, not copied.
+    assert_eq!(memory.js_staging_bytes, 0);
+
+    let browser = InspectOptions::default();
+    let report = complete(model, size, &browser);
+    assert!(!report.loadable);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    assert!(reasons.contains("memory-mapped"), "{reasons}");
+    let limited = InspectOptions {
+        wasm_limit_bytes: Some(1 << 18),
+        ..browser
+    };
+    let report = complete(model, size, &limited);
+    let reasons = report.compatibility.cpu.reasons.join("; ");
+    // No advice about formats or contexts: none would make it load.
+    assert!(!reasons.contains("Q4_0"), "{reasons}");
+    assert!(report.recommendation.is_none());
+}
+
+#[test]
+fn qwen35_counts_recurrent_state_and_is_experimental() {
     let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
     let size = Some(fixture.len() as u64);
     let options = InspectOptions {
@@ -690,8 +826,8 @@ fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
     let r = complete(fixture, size, &options);
     assert_eq!(r.architecture.as_deref(), Some("qwen35"));
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
-    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
-    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen35 WebGPU"));
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Experimental);
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen3.5 on WebGPU"));
     assert_eq!(r.quantization.dominant, "Q8_0");
     // The fixture has no vocabulary. No matrix is reported as f32 or converted.
     assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);

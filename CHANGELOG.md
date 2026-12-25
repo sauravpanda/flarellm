@@ -8,11 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Gemma 4 E2B text models (`gemma4` GGUF) on the native CPU, in `flare-cli` and
+  `flare-server` (experimental). Output matches llama.cpp on small test models;
+  released weights have not been run. Preflight refuses these files in the browser.
 - Liquid LFM3 text models (`lfm3` GGUF) on CPU and WebGPU, native and browser, experimental: `Architecture::Lfm3`, `ChatTemplate::Lfm3` and its tokenizer. Output matches llama.cpp on small random models; the official weights were not run. The weights have a revenue-limited license: see [LFM3.md](LFM3.md).
 - A model with its own graph can run on the GPU: `ArchGraph::gpu_graph` describes its weights, state and operations, and `ComputeBackend::upload_graph` and `forward_graph_gpu` run them.
 - Preflight reports `memory.gpuStateBytes`, the keys, values and other state in GPU buffers. A GPU budget now has to hold them as well as the weights.
 - Nanbeige 4.x (`nanbeige` GGUF) on CPU and WebGPU, native and browser, experimental, with its tokenizer and non-thinking chat prompt. Output matches llama.cpp and Hugging Face on fixtures; the official 3B weights were not run. Preflight counts the keys and values of every loop: the 2.8 GB Q4_K_M file needs an estimated 3.2 GiB of WASM memory at 512 tokens. On the GPU all loops share one copy of the weights. `ChatTemplate`, `Architecture` and `GgufVocab` each gain a `Nanbeige`/`nanbeige` entry.
-- Qwen3.5 text models (`qwen35` GGUF, 0.8B and 2B layout) on native and WASM CPU, experimental: Gated DeltaNet layers with recurrent state, gated full attention, the Qwen3.5 tokenizer and its non-thinking chat template. Output matches llama.cpp on a small fixture; no trained model has been compared yet. WebGPU is refused.
+- Qwen3.5 text models (`qwen35` GGUF, 0.8B and 2B layout) on CPU and WebGPU, native and browser, experimental: Gated DeltaNet layers with recurrent state, gated full attention, the Qwen3.5 tokenizer and its non-thinking chat template. Output matches llama.cpp on a small fixture; no trained model has been compared yet.
 - Granite 4.2 runs on WebGPU (experimental), prompts and generation. A stand-in file the
   size of the 3B Q4_K_M model writes about 33 tokens per second in Chromium on an M1 Max,
   against 3.3 on the CPU ([GRANITE.md](GRANITE.md)).
@@ -27,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FlareEngine.load` also keeps these tables packed. New: `begin_load_with_context`.
 
 ### Fixed
+- `flare-cli` prints emoji and other characters that are split across tokens, instead of
+  replacement characters, and `GgufVocab::decode` joins SentencePiece byte tokens into
+  characters. New: `Utf8Stream`, `Tokenizer::decode_bytes`, `GgufVocab::decode_bytes`.
+- Preflight no longer applies the 4 GiB WebAssembly limit to native targets.
 - A GGUF tensor that claims to be larger than the file is an error before any memory is allocated for it.
 
 ## [@sauravpanda/flare 0.5.0]

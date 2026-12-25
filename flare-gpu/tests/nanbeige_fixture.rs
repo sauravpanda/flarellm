@@ -194,7 +194,11 @@ fn wrong_pairs_or_shared_loop_state_fails_the_reference() {
         let mut changed = 0;
         for op in &mut graph.ops {
             if let GpuOp::RopePairs { inv_freqs, data } = *op {
-                *op = GpuOp::Rope { inv_freqs, data };
+                *op = GpuOp::Rope {
+                    inv_freqs,
+                    data,
+                    head_dim: 32,
+                };
                 changed += 1;
             }
         }

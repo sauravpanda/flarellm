@@ -5,7 +5,8 @@
 //! in `prefill.rs`, whose kernels it reuses. State stays in GPU buffers.
 
 use flare_core::arch::gpu::{
-    GpuAttention, GpuGraph, GpuMatrix, GpuOp, GpuStateBuffer, ScratchId, GPU_MAX_BATCH,
+    GpuAttention, GpuGatedDeltaNet, GpuGraph, GpuMatrix, GpuOp, GpuStateBuffer, ScratchId,
+    GPU_MAX_BATCH,
 };
 
 use super::prefill::TOKEN_GROUP;
@@ -13,6 +14,10 @@ use super::*;
 
 const ROPE_PAIRS_SHADER: &str = include_str!("../../shaders/graph/rope_pairs.wgsl");
 const SIGMOID_GATE_SHADER: &str = include_str!("../../shaders/graph/sigmoid_gate.wgsl");
+const SLICE_SHADER: &str = include_str!("../../shaders/graph/slice.wgsl");
+const CAUSAL_CONV_SHADER: &str = include_str!("../../shaders/graph/causal_conv.wgsl");
+const CAUSAL_CONV_SAVE_SHADER: &str = include_str!("../../shaders/graph/causal_conv_save.wgsl");
+const GATED_DELTA_NET_SHADER: &str = include_str!("../../shaders/graph/gated_delta_net.wgsl");
 const SHORT_CONV_SHADER: &str = include_str!("../../shaders/graph/short_conv.wgsl");
 const SHORT_CONV_SAVE_SHADER: &str = include_str!("../../shaders/graph/short_conv_save.wgsl");
 
@@ -140,7 +145,10 @@ fn check_graph(graph: &GpuGraph<'_>, limits: &wgpu::Limits) -> Result<(), String
                 let pieces = graph.scratch[input.0] / graph.vectors[weight.0].len();
                 pieces * GPU_MAX_BATCH <= MAX_WORKGROUPS
             }
-            GpuOp::Attention(a) => a.head_dim.is_multiple_of(4) && a.head_dim <= 256,
+            GpuOp::Attention(GpuAttention { head_dim, .. })
+            | GpuOp::GatedDeltaNet(GpuGatedDeltaNet { head_dim, .. }) => {
+                head_dim.is_multiple_of(4) && head_dim <= 256
+            }
             _ => true,
         };
         if !ok {
@@ -330,9 +338,13 @@ impl WebGpuBackend {
                 let (input, output) = (b.buffer(input), b.buffer(output));
                 self.dispatch_rmsnorm(pass, arena, input, weight, output, *len, rows, eps);
             }
-            GpuOp::Rope { inv_freqs, data } => {
+            GpuOp::Rope {
+                inv_freqs,
+                data,
+                head_dim,
+            } => {
                 let (freqs, half) = &b.graph.vectors[inv_freqs.0];
-                let heads = b.width(data) / (2 * half);
+                let heads = b.width(data) / head_dim;
                 let data = b.buffer(data);
                 self.dispatch_prefill_rope(
                     pass,
@@ -340,7 +352,7 @@ impl WebGpuBackend {
                     freqs,
                     data,
                     heads,
-                    2 * half,
+                    (2 * half, head_dim),
                     b.start,
                     b.tokens,
                 );
@@ -374,6 +386,59 @@ impl WebGpuBackend {
             }
             GpuOp::Attention(attention) => {
                 self.record_graph_attention(pass, arena, b, &attention);
+            }
+            GpuOp::GatedDeltaNet(net) => self.record_graph_delta_net(pass, arena, b, &net),
+            GpuOp::Slice {
+                input,
+                output,
+                stride,
+                offset,
+            } => {
+                let pieces = b.width(input) / stride;
+                let len = b.width(output) / pieces;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_slice", SLICE_SHADER, "graph_slice"),
+                    &Self::single_input_layout(),
+                    &[input, output].map(|id| b.buffer(id).as_entire_buffer_binding()),
+                    &[pieces, stride, offset, len].map(|n| n as u32),
+                    [(b.width(output) as u32).div_ceil(64), tokens],
+                );
+            }
+            GpuOp::CausalConv {
+                input,
+                kernel,
+                state,
+                output,
+            } => {
+                let state = &b.graph.state[state.0];
+                let (rows, width) = (state.shape.rows as u32, state.shape.width as u32);
+                let input = b.buffer(input);
+                let kernel = &b.graph.vectors[kernel.0].0;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_causal_conv", CAUSAL_CONV_SHADER, "graph_causal_conv"),
+                    &Self::attention_layout(),
+                    &[input, kernel, &state.buf, b.buffer(output)]
+                        .map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, rows + 1],
+                    [width.div_ceil(64), tokens],
+                );
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    (
+                        "graph_causal_conv_save",
+                        CAUSAL_CONV_SAVE_SHADER,
+                        "graph_causal_conv_save",
+                    ),
+                    &Self::single_input_layout(),
+                    &[input, &state.buf].map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, rows, tokens],
+                    [width.div_ceil(64), tokens.min(rows)],
+                );
             }
             GpuOp::SigmoidGate { gate, data } => {
                 let (heads, width) = (b.width(gate) as u32, b.width(data) as u32);
@@ -440,6 +505,53 @@ impl WebGpuBackend {
                 );
             }
         }
+    }
+
+    fn record_graph_delta_net(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        arena: &mut UniformArena,
+        b: &Batch<'_>,
+        net: &GpuGatedDeltaNet,
+    ) {
+        self.dispatch_kernel(
+            pass,
+            arena,
+            (
+                "graph_gated_delta_net",
+                GATED_DELTA_NET_SHADER,
+                "graph_gated_delta_net",
+            ),
+            &[
+                storage_ro_entry(0),
+                storage_ro_entry(1),
+                storage_ro_entry(2),
+                storage_ro_entry(3),
+                storage_ro_entry(4),
+                storage_rw_entry(5),
+                storage_rw_entry(6),
+                uniform_entry(7),
+            ],
+            &[
+                b.buffer(net.unit),
+                b.buffer(net.values),
+                b.buffer(net.alpha),
+                b.buffer(net.beta),
+                &b.graph.vectors[net.decay.0].0,
+                &b.graph.state[net.state.0].buf,
+                b.buffer(net.output),
+            ]
+            .map(wgpu::Buffer::as_entire_buffer_binding),
+            &[
+                b.start as u32,
+                b.tokens as u32,
+                net.key_heads as u32,
+                net.value_heads as u32,
+                net.head_dim as u32,
+                net.scale.to_bits(),
+            ],
+            [(net.head_dim as u32).div_ceil(64), net.value_heads as u32],
+        );
     }
 
     fn record_graph_attention(
@@ -565,6 +677,21 @@ mod tests {
     #[test]
     fn recurrent_convolution_rows_must_stay_f32() {
         let (norm, weights, kernel) = ([1.0; 8], [0.0; 64], [0.0; 24]);
+        let causal = |half: bool| {
+            let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&weights));
+            let [input, output] = [0; 2].map(|_| g.scratch(8));
+            let kernel = g.vector(&kernel);
+            let state = g.state(2, 8, half);
+            g.ops.push(GpuOp::CausalConv {
+                input,
+                kernel,
+                state,
+                output,
+            });
+            g.validate()
+        };
+        assert_eq!(causal(false), Ok(()));
+        assert!(causal(true).is_err());
         let graph = |half: bool| {
             let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&weights));
             let (input, output) = (g.scratch(24), g.scratch(8));
@@ -583,11 +710,48 @@ mod tests {
     }
 
     #[test]
+    fn delta_net_state_must_be_f32_and_heads_must_fit_the_kernel() {
+        let (norm, weights, decay) = ([1.0; 8], [0.0; 64], [0.0; 4]);
+        let check = |half: bool, head_dim: usize| {
+            let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&weights));
+            // One key head for two value heads.
+            let [unit, values] = [0; 2].map(|_| g.scratch(4 * head_dim));
+            let [alpha, beta] = [0; 2].map(|_| g.scratch(2));
+            let output = g.scratch(2 * head_dim);
+            let decay = g.vector(&decay);
+            let state = g.state(2 * head_dim, head_dim, half);
+            g.ops.push(GpuOp::GatedDeltaNet(GpuGatedDeltaNet {
+                unit,
+                values,
+                alpha,
+                beta,
+                decay,
+                state,
+                output,
+                key_heads: 1,
+                value_heads: 2,
+                head_dim,
+                scale: 1.0,
+            }));
+            check_graph(&g, &wgpu::Limits::default())
+        };
+        assert_eq!(check(false, 128), Ok(()));
+        assert!(check(true, 128).unwrap_err().contains("mismatched sizes"));
+        for unsupported in [126, 260] {
+            assert!(check(false, unsupported).unwrap_err().contains("no kernel"));
+        }
+    }
+
+    #[test]
     fn graph_shaders_pass_naga_validation() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
         let others = [
             ("rope pairs", ROPE_PAIRS_SHADER),
             ("sigmoid gate", SIGMOID_GATE_SHADER),
+            ("slice", SLICE_SHADER),
+            ("causal conv", CAUSAL_CONV_SHADER),
+            ("causal conv save", CAUSAL_CONV_SAVE_SHADER),
+            ("gated delta net", GATED_DELTA_NET_SHADER),
             ("short conv", SHORT_CONV_SHADER),
             ("short conv save", SHORT_CONV_SAVE_SHADER),
         ];

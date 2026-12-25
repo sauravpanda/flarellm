@@ -4,8 +4,9 @@
 // from the CPU, so models with RoPE scaling factors need no separate shader.
 //
 // Bindings:
-//   binding 0: inv_freq — f32 [head_dim / 2]
-//   binding 1: data     — f32 [seq_len * num_heads * head_dim], modified in place
+//   binding 0: inv_freq — f32 [head_dim / 2], of the first head_dim of the
+//                         `stride` values of each head
+//   binding 1: data     — f32 [seq_len * num_heads * stride], modified in place
 //   binding 2: params   — uniform
 //
 // Dispatch: [ceil(num_heads * head_dim / 2 / 64), seq_len, 1].
@@ -18,6 +19,7 @@ struct Params {
     head_dim:  u32,
     seq_len:   u32,
     start_pos: u32,
+    stride:    u32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -34,7 +36,7 @@ fn prefill_rope(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = cos(angle);
     let s = sin(angle);
 
-    let lo = (gid.y * params.num_heads + head) * params.head_dim + i;
+    let lo = (gid.y * params.num_heads + head) * params.stride + i;
     let hi = lo + half;
     let a = data[lo];
     let b = data[hi];
