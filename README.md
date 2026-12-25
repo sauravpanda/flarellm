@@ -14,8 +14,7 @@ Both targets share the WGSL shaders, quantization kernels and inference pipeline
 
 > **Status.** The worker-based browser SDK described below needs
 > **`@sauravpanda/flare` 0.4.0 or later**. Versions up to 0.2.21 export only the
-> low-level WASM bindings. If npm does not list 0.4.0 yet, build the package
-> from source (see [Quick start](#quick-start)).
+> low-level WASM bindings.
 > See the [support matrix](#support-matrix) for what is tested, and
 > [`docs/release-status.md`](docs/release-status.md) for release tracking.
 
@@ -589,7 +588,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
-- [ ] Publish the SDK in an npm release ([#447](../../issues/447))
+- [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))
 
 ### Not implemented
 - [ ] LoRA hot-swapping (reversible adapter switching)

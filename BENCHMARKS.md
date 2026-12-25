@@ -1,5 +1,8 @@
 # Flare Benchmarks
 
+For a plain-language summary with confidence intervals, see
+[docs/experiments.md](docs/experiments.md).
+
 > **Start here:** the reproducible harness below (`flare-bench`, the llama.cpp
 > comparison and the browser bench) is the source of truth for performance
 > numbers. The historical tables further down were captured with older ad-hoc

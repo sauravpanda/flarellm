@@ -25,7 +25,7 @@ worker SDK that the README documents.
   tracker ([#532]) and the documentation pass ([#522]).
 - **Non-goals:** new models, faster kernels, publishing the Rust crates.
 - **Exit criteria:**
-  - [ ] `npm view @sauravpanda/flare version` is 0.3.0 or later.
+  - [x] `npm view @sauravpanda/flare version` is 0.3.0 or later (0.4.0).
   - [ ] The README quick start works in an empty directory from the npm package.
   - [ ] `benchmarks/baseline.json` has `_baseline_status: "clean"`, with hardware
         and versions recorded.
