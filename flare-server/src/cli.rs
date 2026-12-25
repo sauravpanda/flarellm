@@ -8,7 +8,7 @@ use flare_core::config::Architecture;
 use flare_core::generate::Generator;
 use flare_core::model::Model;
 use flare_core::sampling::SamplingParams;
-use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
+use flare_core::tokenizer::{BpeTokenizer, Tokenizer, Utf8Stream};
 use flare_loader::gguf::GgufFile;
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 use flare_loader::weights::{
@@ -358,16 +358,22 @@ fn encode_prompt(
     }
 }
 
-/// Decode a token ID to text using available tokenizer.
-fn decode_token(
+/// Bytes of one generated token, for a [`Utf8Stream`].
+fn token_bytes(
     token_id: u32,
     tokenizer: Option<&dyn Tokenizer>,
     vocab: Option<&GgufVocab>,
-) -> Option<String> {
-    if let Some(tok) = tokenizer {
-        return tok.decode(&[token_id]).ok();
+) -> Vec<u8> {
+    match (tokenizer, vocab) {
+        (Some(tok), _) => tok.decode_bytes(&[token_id]).unwrap_or_default(),
+        (None, Some(vocab)) => vocab.decode_bytes(&[token_id]),
+        (None, None) => Vec::new(),
     }
-    vocab.map(|v| v.decode(&[token_id]))
+}
+
+fn print_text(text: &str) {
+    print!("{text}");
+    io::stdout().flush().ok();
 }
 
 /// Get EOS token ID from available tokenizer.
@@ -387,38 +393,12 @@ fn generate_text(
     max_tokens: usize,
     rng: &mut dyn FnMut() -> f32,
 ) {
-    let prompt_tokens = encode_prompt(prompt, tokenizer, vocab);
-    eprintln!("Prompt: {} tokens", prompt_tokens.len());
-
-    let eos_token = get_eos(tokenizer, vocab);
-
-    let start = Instant::now();
-    let mut gen = Generator::new(model, params.clone());
-
-    let generated = gen.generate(
-        &prompt_tokens,
-        max_tokens,
-        eos_token,
-        rng,
-        |token_id, _step| {
-            if let Some(text) = decode_token(token_id, tokenizer, vocab) {
-                print!("{text}");
-                io::stdout().flush().ok();
-            }
-            true
-        },
-    );
-
-    let elapsed = start.elapsed().as_secs_f32();
-    eprintln!(
-        "\n[{} tokens in {:.1}s, {:.1} tok/s]",
-        generated.len(),
-        elapsed,
-        generated.len() as f32 / elapsed,
-    );
+    let prompt_tokens = encode_prompt(prompt, tokenizer, vocab).len();
+    eprintln!("Prompt: {prompt_tokens} tokens");
+    generate_and_collect(model, tokenizer, vocab, prompt, params, max_tokens, rng);
 }
 
-/// Like generate_text but collects the output string for chat history.
+/// Print the generated text and return it for chat history.
 fn generate_and_collect(
     model: &mut Model,
     tokenizer: Option<&dyn Tokenizer>,
@@ -431,6 +411,7 @@ fn generate_and_collect(
     let prompt_tokens = encode_prompt(prompt, tokenizer, vocab);
     let eos_token = get_eos(tokenizer, vocab);
     let mut collected = String::new();
+    let mut stream = Utf8Stream::default();
 
     let start = Instant::now();
     let mut gen = Generator::new(model, params.clone());
@@ -441,14 +422,17 @@ fn generate_and_collect(
         eos_token,
         rng,
         |token_id, _step| {
-            if let Some(text) = decode_token(token_id, tokenizer, vocab) {
-                print!("{text}");
-                io::stdout().flush().ok();
+            if let Some(text) = stream.push(&token_bytes(token_id, tokenizer, vocab)) {
+                print_text(&text);
                 collected.push_str(&text);
             }
             true
         },
     );
+    if let Some(text) = stream.finish() {
+        print_text(&text);
+        collected.push_str(&text);
+    }
 
     let elapsed = start.elapsed().as_secs_f32();
     eprintln!(

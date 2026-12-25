@@ -333,6 +333,25 @@ fn browser_estimate_keeps_vocabulary_tables_packed() {
     assert!(q8_tied.wasm_peak_bytes < f32_tied.wasm_peak_bytes);
 }
 
+/// A 6 GB file needs no 4 GiB of WASM memory natively.
+#[test]
+fn the_wasm_limit_applies_only_to_browsers() {
+    let (header, _) = llama(Q8_0).build();
+    let size = Some(6 << 30);
+    let report = |target| {
+        let options = InspectOptions {
+            target,
+            budget_bytes: Some(32 << 30),
+            ..Default::default()
+        };
+        complete(&header, size, &options)
+    };
+    let native = report(Target::Native);
+    assert!(native.memory.unwrap().fits && native.recommendation.is_none());
+    let limit = |target| report(target).memory.unwrap().wasm_limit_bytes;
+    assert_eq!(limit(Target::Browser), 4 << 30);
+}
+
 #[test]
 fn byte_level_bpe_requires_tokenizer_json() {
     let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
@@ -493,8 +512,6 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let native = InspectOptions {
         target: Target::Native,
         context_length: Some(4096),
-        // The estimate applies the WASM limit to native targets too.
-        wasm_limit_bytes: Some(u64::MAX),
         ..Default::default()
     };
     let (header, size) = nanbeige_3b(2).build();

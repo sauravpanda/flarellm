@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FlareEngine.load` also keeps these tables packed. New: `begin_load_with_context`.
 
 ### Fixed
+- `flare-cli` prints emoji and other characters that are split across tokens, instead of
+  replacement characters, and `GgufVocab::decode` joins SentencePiece byte tokens into
+  characters. New: `Utf8Stream`, `Tokenizer::decode_bytes`, `GgufVocab::decode_bytes`.
+- Preflight no longer applies the 4 GiB WebAssembly limit to native targets.
 - A GGUF tensor that claims to be larger than the file is an error before any memory is allocated for it.
 
 ## [@sauravpanda/flare 0.5.0]
