@@ -1499,6 +1499,7 @@ impl FlareEngine {
             ChatTemplate::Gemma => "Gemma".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
             ChatTemplate::Lfm3 => "LFM3 (non-thinking)".to_string(),
+            ChatTemplate::Nanbeige => "Nanbeige (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }
@@ -3863,6 +3864,7 @@ fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
         flare_core::config::Architecture::Qwen3
             | flare_core::config::Architecture::Granite
             | flare_core::config::Architecture::Lfm3
+            | flare_core::config::Architecture::Nanbeige
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

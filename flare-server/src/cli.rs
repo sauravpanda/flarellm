@@ -317,6 +317,9 @@ fn encode_prompt(
             Err(e) => eprintln!("BPE tokenization error: {e}"),
         }
     }
+    if let Some(nanbeige) = vocab.and_then(|v| v.nanbeige.as_ref()) {
+        return nanbeige.ids(text);
+    }
     // Byte-level fallback: look up each byte in GGUF vocab if available
     if let Some(v) = vocab {
         // Try encoding as byte tokens <0xHH>
