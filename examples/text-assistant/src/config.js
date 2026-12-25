@@ -33,7 +33,7 @@ export const MODELS = {
      * except the deliberate over-budget one fits.
      */
     contextTokens: 1024,
-    /** CPU only: Flare's WebGPU path does not run Qwen3 (QWEN3.md). */
+    /** CPU only: this app's evaluation predates Qwen3 on WebGPU (QWEN3.md). */
     backends: ['cpu'],
   },
   'smollm2-360m': {

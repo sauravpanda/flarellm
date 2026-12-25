@@ -23,6 +23,7 @@ python3 benchmarks/experiment_stats.py
 | 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
 | 9 | Did new browser code for 4-bit models help? | **Yes.** Reading is about 1.9× faster and writing about 2.5×, close to 8-bit speed | Strong |
 | 10 | Does forcing a valid format help on harder tool calls? | **Yes.** Every call was usable (220 of 220, against 203 of 220), but the details were no more often right | Good, one model |
+| 11 | Is Qwen3 faster on the GPU in the browser? | **Yes.** The first word comes **19×** sooner and it writes **2.1×** faster. The same change made SmolLM2 write 1.85× faster, but its first word comes later | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -345,6 +346,41 @@ should check the values, or ask the user to confirm them.
 **Limits.** One small model and 12 requests written by us. The percentages
 describe this set, not tool calling in general.
 
+## 11. Qwen3 on the GPU
+
+**Question.** Qwen3 used to run only on the CPU in browsers. Is the GPU faster?
+The same change ([#597](https://github.com/sauravpanda/flarellm/pull/597)) gave
+every model a new way to write on the GPU, so did it help SmolLM2 too?
+
+**Test.** Chromium on an Apple M1 Max, a 128-token prompt and a 32-token reply.
+Ten rounds, with the order reversed every other round. Each measurement loaded the
+model afresh and ran one warm-up reply first.
+
+| Qwen3-0.6B | CPU | GPU | GPU against CPU | 95% CI |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 3.7 s | 0.19 s | **19.3× sooner** | 19.1–19.6 |
+| Writing | 22.9 tokens/s | 47.0 tokens/s | **2.07× faster** | 2.04–2.10 |
+
+| SmolLM2-135M on the GPU | Before | After | After against before | 95% CI |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 59 ms | 84 ms | **0.69×, slower** | 0.63–0.76 |
+| Writing | 30.2 tokens/s | 55.3 tokens/s | **1.85× faster** | 1.75–1.96 |
+
+**What got worse.** SmolLM2's first word comes about 25 ms later, in all ten
+rounds. In a separate check with 2-token replies between prompts, two of three
+rounds showed no delay. That fits the GPU lowering its clock while it writes with
+less work, but we haven't confirmed it. For a 32-token reply the faster writing
+saves far more than the delay costs (about 480 ms).
+
+**What it means.** Use the GPU for Qwen3 where there is one. For very small models
+it is less clear: in two earlier runs, SmolLM2 wrote faster on the CPU (about 90
+tokens/s) than on the GPU. That comparison still needs its own rounds.
+
+**Limits.** One Mac with an Apple GPU, one prompt length and short replies, while
+other programs were running: trust the ratios more than the speeds. Before these
+rounds, one Qwen3 GPU run wrote at only 19 tokens/s. It didn't happen again in the
+ten rounds, and we don't know the cause.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -357,7 +393,7 @@ describe this set, not tool calling in general.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8 and 9 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -387,3 +423,4 @@ describe this set, not tool calling in general.
 | 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |
 | 9 | [`2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json), [`…-q4k-kernel.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4k-kernel.json) and [`…-q4km-after.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km-after.json), from the same script |
 | 10 | [`results-hard-qwen3-0.6b-q8_0.json`](../evaluations/tools/results-hard-qwen3-0.6b-q8_0.json), from [`qwen3_tool_sampling.rs`](../flare-server/tests/qwen3_tool_sampling.rs) |
+| 11 | [`2026-12-25-apple-m1-max-qwen3-webgpu.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-webgpu.json), from `flare-web/tests/browser/run.mjs --bench` |

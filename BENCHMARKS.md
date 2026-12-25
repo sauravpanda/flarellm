@@ -94,6 +94,19 @@ TTFT in the SDK rows includes tokenization, the chat template and the SDK's
 chunked prefill; engine and native rows start from token IDs. With
 `backend: 'webgpu'` the SDK prefills and decodes on the GPU.
 
+### Qwen3 on WebGPU, provisional
+
+2026-12-25, Apple M1 Max, Chromium 145, Metal WebGPU, SDK, 128-token prompt and 32
+generated tokens. Medians of ten interleaved rounds on a busy machine; ratios are
+geometric means with 95% intervals ([experiment 11](docs/experiments.md#11-qwen3-on-the-gpu)).
+
+| Model | Measure | Reference | GPU after #597 | Speed ratio |
+|---|---|---:|---:|---:|
+| Qwen3-0.6B Q8_0 | Time to first token | 3,696 ms (WASM CPU) | 193 ms | 19.3× (19.1–19.6) |
+| Qwen3-0.6B Q8_0 | Decode | 22.9 tok/s (WASM CPU) | 47.0 tok/s | 2.07× (2.04–2.10) |
+| SmolLM2-135M Q8_0 | Time to first token | 59 ms (GPU before) | 84 ms | 0.69× (0.63–0.76) |
+| SmolLM2-135M Q8_0 | Decode | 30.2 tok/s (GPU before) | 55.3 tok/s | 1.85× (1.75–1.96) |
+
 ### GPU prefill (#510), provisional
 
 Measured on 2026-12-24 on an M1 Max that was busy with other work (load average
@@ -436,7 +449,7 @@ Qwen3; `benchmarks/browser/2026-12-19-apple-m1-max*.json`):
 | SmolLM2-135M | WebGPU | 2048 | 139 s | 13.2 | 2.7 | 368 ms |
 | Qwen3-0.6B | CPU (WASM) | 128 | 86.8 s | 1.5 | 1.2 | 877 ms |
 | Qwen3-0.6B | CPU (WASM) | 512 | skipped: the SDK caps Qwen3 at 512 tokens of browser context | | | |
-| Qwen3-0.6B | WebGPU | — | unsupported (SDK refuses Qwen3 on WebGPU) | | | |
+| Qwen3-0.6B | WebGPU | — | unsupported at the time; see [Qwen3 on WebGPU](#qwen3-on-webgpu-provisional) | | | |
 
 Observations that hold despite the load, because they compare runs taken
 minutes apart in the same process:
