@@ -16,13 +16,14 @@
 // `is_multiple_of` needs Rust 1.87; the MSRV is 1.85.
 #![allow(unknown_lints, clippy::manual_is_multiple_of)]
 
+use super::gpu::{GpuAttention, GpuGraph, GpuMatrix, GpuOp};
 use super::ArchGraph;
 use crate::attention::{causal_attention, AttentionShape};
 use crate::chat::{ChatMessage, Role};
 use crate::error::ModelError;
 use crate::model::{
     matvec_q8_0_dequant, raw_weight_cpu_dispatchable, rmsnorm_into, silu_mul_into, ComputeBackend,
-    CpuBackend, RawWeight, WeightFormat,
+    CpuBackend, GpuOutputHead, RawWeight, WeightFormat,
 };
 
 /// Most (loop, layer) pairs accepted, llama.cpp's `LLAMA_MAX_LAYERS`.
@@ -165,6 +166,13 @@ impl Matrix {
         }
     }
 
+    fn for_gpu(&self, rows: usize, cols: usize) -> GpuMatrix<'_> {
+        match self {
+            Matrix::Packed(raw) => GpuMatrix::Packed(raw),
+            Matrix::Dense(data) => GpuMatrix::Dense { data, rows, cols },
+        }
+    }
+
     /// Copy one row as f32. The caller checks that `row` exists.
     fn row_into(&self, row: usize, out: &mut [f32]) {
         match self {
@@ -221,6 +229,8 @@ pub struct NanbeigeModel {
     /// `p % capacity`, so a full context replaces its oldest token.
     kv: Vec<KeyValues>,
     inv_freq: Vec<f64>,
+    /// `inv_freq` for the GPU.
+    inv_freq_f32: Vec<f32>,
     /// Positions the context can hold.
     capacity: usize,
     /// Tokens processed since the last reset: the next position.
@@ -272,7 +282,7 @@ impl NanbeigeModel {
             return Err(invalid(format!("norms must have {dim} values")));
         }
 
-        let inv_freq = (0..c.head_dim / 2)
+        let inv_freq: Vec<f64> = (0..c.head_dim / 2)
             .map(|i| f64::from(c.rope_theta).powf(-2.0 * i as f64 / c.head_dim as f64))
             .collect();
         let kv = (0..c.kv_layers()).map(|_| KeyValues::default()).collect();
@@ -280,6 +290,7 @@ impl NanbeigeModel {
             config,
             weights,
             kv,
+            inv_freq_f32: inv_freq.iter().map(|&f| f as f32).collect(),
             inv_freq,
             capacity: 0,
             position: 0,
@@ -335,10 +346,7 @@ impl NanbeigeModel {
             softcap: 0.0,
         };
 
-        let mut x = vec![0.0; n * dim];
-        for (row, &token) in x.chunks_exact_mut(dim).zip(tokens) {
-            self.weights.token_embedding.row_into(token as usize, row);
-        }
+        let mut x = self.embed(tokens);
         for loop_index in 0..c.num_loops {
             for (i, layer) in self.weights.layers.iter().enumerate() {
                 let normed = self.normalize(&x, &layer.attn_norm);
@@ -365,6 +373,16 @@ impl NanbeigeModel {
             if !c.skip_loop_final_norm {
                 x = self.normalize(&x, &self.weights.output_norm);
             }
+        }
+        x
+    }
+
+    /// One embedding row per token.
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let dim = self.config.hidden_dim;
+        let mut x = vec![0.0; tokens.len() * dim];
+        for (row, &token) in x.chunks_exact_mut(dim).zip(tokens) {
+            self.weights.token_embedding.row_into(token as usize, row);
         }
         x
     }
@@ -452,6 +470,118 @@ impl ArchGraph for NanbeigeModel {
             .map(|set| (set.keys.capacity() + set.values.capacity()) as u64)
             .sum::<u64>()
             * std::mem::size_of::<f32>() as u64
+    }
+
+    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
+        self.embed(tokens)
+    }
+
+    fn gpu_graph(&self) -> Option<GpuGraph<'_>> {
+        let (c, w) = (&self.config, &self.weights);
+        let (dim, ffn, eps) = (c.hidden_dim, c.intermediate_dim, c.rms_norm_eps);
+        let (q_dim, kv_dim) = (c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
+        let head = match w.output.as_ref().unwrap_or(&w.token_embedding) {
+            Matrix::Packed(raw) => GpuOutputHead::Packed(raw),
+            Matrix::Dense(data) => GpuOutputHead::F32(data),
+        };
+        let mut g = GpuGraph::new(dim, &w.output_norm, eps, head);
+        // Intermediate buffers, shared by all layers; `x` is the residual stream.
+        let mut x = g.hidden;
+        let mut normed = g.scratch(dim);
+        let y = g.scratch(dim);
+        let [q, attended] = [0; 2].map(|_| g.scratch(q_dim));
+        let [k, v] = [0; 2].map(|_| g.scratch(kv_dim));
+        let [gate, up, mixed] = [0; 3].map(|_| g.scratch(ffn));
+        let inv_freqs = g.vector(&self.inv_freq_f32);
+        let loop_norm = g.vector(&w.output_norm);
+        // Every weight is added once; all loops refer to it.
+        let layers: Vec<_> = w
+            .layers
+            .iter()
+            .map(|layer| {
+                let norms = [&layer.attn_norm, &layer.ffn_norm].map(|norm| g.vector(norm));
+                let matrices = [
+                    layer.wq.for_gpu(q_dim, dim),
+                    layer.wk.for_gpu(kv_dim, dim),
+                    layer.wv.for_gpu(kv_dim, dim),
+                    layer.wo.for_gpu(dim, q_dim),
+                    layer.w_gate.for_gpu(ffn, dim),
+                    layer.w_up.for_gpu(ffn, dim),
+                    layer.w_down.for_gpu(dim, ffn),
+                ]
+                .map(|matrix| g.matrix(matrix));
+                (norms, matrices)
+            })
+            .collect();
+
+        for loop_index in 0..c.num_loops {
+            if loop_index > 0 && !c.skip_loop_final_norm {
+                g.ops.push(GpuOp::RmsNorm {
+                    weight: loop_norm,
+                    input: x,
+                    output: normed,
+                    eps,
+                });
+                std::mem::swap(&mut x, &mut normed);
+            }
+            for &([attn_norm, ffn_norm], [wq, wk, wv, wo, w_gate, w_up, w_down]) in &layers {
+                // Keys and values belong to this loop and layer alone.
+                let [keys, values] = [0; 2].map(|_| g.state(self.capacity, kv_dim, true));
+                let norm = |weight| GpuOp::RmsNorm {
+                    weight,
+                    input: x,
+                    output: normed,
+                    eps,
+                };
+                let mat_mul = |matrix, input, output| GpuOp::MatMul {
+                    matrix,
+                    input,
+                    output,
+                };
+                g.ops.extend([
+                    norm(attn_norm),
+                    mat_mul(wq, normed, q),
+                    mat_mul(wk, normed, k),
+                    mat_mul(wv, normed, v),
+                    GpuOp::RopePairs { inv_freqs, data: q },
+                    GpuOp::RopePairs { inv_freqs, data: k },
+                    GpuOp::Append {
+                        input: k,
+                        state: keys,
+                    },
+                    GpuOp::Append {
+                        input: v,
+                        state: values,
+                    },
+                    GpuOp::Attention(GpuAttention {
+                        query: q,
+                        keys,
+                        values,
+                        output: attended,
+                        num_heads: c.num_heads,
+                        num_kv_heads: c.num_kv_heads,
+                        head_dim: c.head_dim,
+                        window: self.capacity,
+                        scale: 1.0 / (c.head_dim as f32).sqrt(),
+                    }),
+                    mat_mul(wo, attended, y),
+                    GpuOp::Add { input: y, data: x },
+                    norm(ffn_norm),
+                    mat_mul(w_gate, normed, gate),
+                    mat_mul(w_up, normed, up),
+                    GpuOp::SiluMul {
+                        gate,
+                        up,
+                        output: mixed,
+                    },
+                    mat_mul(w_down, mixed, y),
+                    GpuOp::Add { input: y, data: x },
+                ]);
+            }
+        }
+        // The output head starts with the norm of the last loop.
+        g.hidden = x;
+        Some(g)
     }
 }
 
@@ -681,6 +811,49 @@ mod tests {
         assert_eq!(single.keep_prefix(6), 6);
         assert_eq!(single.keep_prefix(5), 0);
         assert_close(&single.forward(&[1, 2], 0), &model(6).forward(&[1, 2], 0));
+    }
+
+    /// Loops add keys, values and operations, but no weights.
+    #[test]
+    fn gpu_loops_share_the_weights_and_keep_their_own_state() {
+        let describe = |num_loops: usize, skip_loop_final_norm: bool| {
+            let c = NanbeigeConfig {
+                num_loops,
+                skip_loop_final_norm,
+                ..config()
+            };
+            let mut model = NanbeigeModel::new(c.clone(), weights(&c)).unwrap();
+            model.allocate(12);
+            let graph = model.gpu_graph().unwrap();
+            graph.validate().unwrap();
+            let mut appended: Vec<_> = graph
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    GpuOp::Append { state, .. } => Some(state.0),
+                    _ => None,
+                })
+                .collect();
+            // Every buffer is written by exactly one operation.
+            appended.sort_unstable();
+            assert_eq!(appended, (0..graph.state.len()).collect::<Vec<_>>());
+            let norms = graph.ops.iter();
+            let norms = norms
+                .filter(|op| matches!(op, GpuOp::RmsNorm { .. }))
+                .count();
+            (
+                graph.matrices.len(),
+                graph.vectors.len(),
+                graph.state.len(),
+                norms,
+            )
+        };
+        // 2 layers of 7 matrices and 2 norms; frequencies and the output norm.
+        // The last loop's norm is part of the output head.
+        assert_eq!(describe(1, false), (14, 6, 4, 4));
+        assert_eq!(describe(2, false), (14, 6, 8, 8 + 1));
+        assert_eq!(describe(3, false), (14, 6, 12, 12 + 2));
+        assert_eq!(describe(3, true), (14, 6, 12, 12));
     }
 
     #[test]

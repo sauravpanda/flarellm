@@ -108,8 +108,13 @@ pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, G
 pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
     matches!(
         gguf.architecture(),
-        Some(lfm3::ARCHITECTURE | qwen35::ARCHITECTURE)
+        Some(lfm3::ARCHITECTURE | nanbeige::ARCHITECTURE | qwen35::ARCHITECTURE)
     )
+}
+
+/// Whether the file has this tensor but the graph does not run it.
+pub(crate) fn is_unused(gguf: &GgufFile, name: &str) -> bool {
+    gguf.architecture() == Some(qwen35::ARCHITECTURE) && qwen35::is_mtp(gguf, name)
 }
 
 /// Names of the tensors to keep packed, or `None` for the shared graph. Every

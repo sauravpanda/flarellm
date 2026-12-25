@@ -137,6 +137,7 @@ self.onmessage = async ({ data: { gpu } }) => {
           assert(JSON.stringify(again.tokenIds) === JSON.stringify(expected), `wrong tokens ${again.tokenIds}`);
         });
         assert(/^(no error|GENERATE cannot read model weights)/.test(outcome), `After deleting the file: ${outcome}`);
+        assert(!outcome.includes('JsValue'), `Unreadable message: ${outcome}`);
         result.afterDeletingTheFile = outcome;
       });
       result.sdk = 'passed';

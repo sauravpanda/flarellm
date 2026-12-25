@@ -194,6 +194,19 @@ fn block_tensor(name: &str) -> Option<(usize, &str)> {
     Some((block.parse().ok()?, rest))
 }
 
+/// Whether a tensor belongs to the multi-token prediction blocks at the end of
+/// the file, which are not run.
+pub(super) fn is_mtp(gguf: &GgufFile, name: &str) -> bool {
+    let sizes = (
+        size(gguf, "block_count"),
+        optional_size(gguf, "nextn_predict_layers"),
+    );
+    let (Ok(all), Ok(Some(mtp))) = sizes else {
+        return false;
+    };
+    block_tensor(name).is_some_and(|(block, _)| (all.saturating_sub(mtp)..all).contains(&block))
+}
+
 /// GGUF dimensions (columns first) a text-layer tensor must have.
 fn tensor_shape(config: &Qwen35Config, name: &str) -> Vec<usize> {
     let (dim, ffn) = (config.hidden_dim, config.intermediate_dim);

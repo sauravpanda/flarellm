@@ -69,5 +69,5 @@ fn describe(error: &JsValue) -> String {
         .iter()
         .filter_map(|&key| js_sys::Reflect::get(error, &key.into()).ok()?.as_string())
         .find(|text| !text.is_empty())
-        .unwrap_or_else(|| format!("{error:?}"))
+        .unwrap_or_else(|| "the stored file could not be read".into())
 }

@@ -1,5 +1,8 @@
 """Package llama.cpp output for the Nanbeige fixtures; expectations never come from Flare.
 
+Writes gqa.json and q4km.json for the two files, and *-decoded.json for the same
+weights decoded to F32.
+
 Usage: python3 export_reference.py /path/to/pinned/llama.cpp /path/to/reference-executable
 Real-model reference: add /path/to/Nanbeige4.3-3B-Q4_K_M.gguf (writes real-*.json;
 needs prompts.json, see export_tokenizer.py).
@@ -10,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import generate
 
 root = Path(__file__).parent
 commit = 'f3f1a8f2760f28325a5ec20c05b171e5b7c83a29'
@@ -67,10 +72,11 @@ def margin(step):
     return best - second
 
 
-def fixture(name, tolerance):
+def fixture(name, tolerance, decoded=False):
     path, results = root / f'{name}.gguf', []
+    model = generate.decoded(path.name) if decoded else path.read_bytes()
     for loops, skip, prompt, count in CASES[name]:
-        steps = reference_steps(path.read_bytes(), loops, skip, prompt, count)
+        steps = reference_steps(model, loops, skip, prompt, count)
         smallest = min(map(margin, steps))
         # Every decision, but all logits only for the first and last two.
         for step in steps[2:-1]:
@@ -79,8 +85,8 @@ def fixture(name, tolerance):
             if 'logits' in step:
                 step['logits'] = [round(value, 5) for value in step['logits']]
         results.append(dict(numLoops=loops, skipLoopFinalNorm=skip, promptIds=prompt, steps=steps))
-        print(name, loops, skip, len(prompt), [s['token'] for s in steps], f'smallest margin {smallest:.3f}')
-    (root / f'{name}.json').write_text(json.dumps(dict(
+        print(name, 'decoded' if decoded else '', loops, skip, len(prompt), [s['token'] for s in steps], f'smallest margin {smallest:.3f}')
+    (root / f'{name}{"-decoded" if decoded else ""}.json').write_text(json.dumps(dict(
         schema=1, referenceImplementation=implementation, modelSha256=digest(path),
         tolerance=tolerance, cases=results), separators=(',', ':')) + '\n')
 
@@ -88,6 +94,9 @@ def fixture(name, tolerance):
 if __name__ == '__main__':
     fixture('gqa', dict(absolute=.04, relative=.002))
     fixture('q4km', dict(absolute=.5, relative=0))
+    fixture('gqa', dict(absolute=.005, relative=0), decoded=True)
+    # Flare loads the Q5_K matrices of this one as Q8_0.
+    fixture('q4km', dict(absolute=.02, relative=0), decoded=True)
 
     if len(sys.argv) > 3:
         model = Path(sys.argv[3])
