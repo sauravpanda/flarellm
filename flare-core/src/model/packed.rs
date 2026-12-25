@@ -897,6 +897,7 @@ mod tests {
     }
 
     /// Random weight bytes with small positive scales, `cols` = 512.
+    #[cfg(not(target_arch = "wasm32"))]
     fn random_weight(format: WeightFormat, rows: usize, rng: &mut Lcg) -> RawWeight {
         let cols = 512;
         let row_bytes = packed_row_bytes(format, cols).unwrap();
@@ -923,6 +924,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     const FORMATS: [WeightFormat; 5] = [
         WeightFormat::Q8_0,
         WeightFormat::Q4_0,
@@ -931,6 +933,7 @@ mod tests {
         WeightFormat::Q6K,
     ];
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn bits(values: &[f32]) -> Vec<u32> {
         values.iter().map(|v| v.to_bits()).collect()
     }
