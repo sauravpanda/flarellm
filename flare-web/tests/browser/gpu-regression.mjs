@@ -35,17 +35,26 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       return pipeline.call(this, descriptor);
     };
     const dispatch = GPUComputePassEncoder.prototype.dispatchWorkgroups;
-    let injected = false;
+    // `dispatch` fails the first GPU prefill, `dispatch-decode` the first decode step.
+    let injected = false, dispatches = 0, decoding = false;
     GPUComputePassEncoder.prototype.dispatchWorkgroups = function (...args) {
-      if (mode === 'dispatch' && !injected) { args[0] = 65536; injected = true; }
+      dispatches++;
+      if (!injected && (mode === 'dispatch' || (mode === 'dispatch-decode' && decoding))) { args[0] = 65536; injected = true; }
       return dispatch.apply(this, args);
     };
     await init();
     if (mode === 'fixture' || mode === 'fixture-f32') {
       engine = FlareEngine.load(new Uint8Array(await (await fetch('/fixture.gguf')).arrayBuffer()));
-      const steps = async () => {
+      const steps = async chunk => {
         engine.reset();
-        await engine.begin_stream_with_params_async(new Uint32Array([2, 4, 7]), 5, 0, 1, 0, 1, 0);
+        const prompt = new Uint32Array([2, 4, 7]);
+        dispatches = 0;
+        if (chunk) {
+          engine.begin_stream_chunked(prompt, 5, 0, 1, 0, 1, 0);
+          while (!await engine.prefill_step_async(chunk)) { /* next chunk */ }
+        } else await engine.begin_stream_with_params_async(prompt, 5, 0, 1, 0, 1, 0);
+        const usesGpu = JSON.parse(engine.backend_info()).backend === 'webgpu';
+        assert(dispatches > 0 === usesGpu, `Prefill made ${dispatches} GPU dispatches, WebGPU active: ${usesGpu}`);
         const output = [];
         while (!engine.stream_done) {
           const token = await engine.next_token_async();
@@ -56,10 +65,9 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       };
       const cpu = await steps();
       assert(await engine.init_gpu(), 'Fixture GPU initialization failed');
-      const gpu = await steps();
-      assert(cpu.length === 5 && gpu.length === 5, 'Compare multiple decode steps');
-      result.steps = cpu.map((reference, index) => {
+      const compare = gpu => cpu.map((reference, index) => {
         const actual = gpu[index];
+        assert(cpu.length === 5 && gpu.length === 5, 'Compare multiple decode steps');
         assert(reference.logits.length === 128 && actual.logits.length === 128, 'Compare the entire vocabulary');
         assert(reference.token === actual.token, 'Fixture context diverged');
         assert(actual.logits.some(v => Math.abs(v) > 0.01), 'Fixture output must be nonzero');
@@ -73,6 +81,8 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
         }
         return { token: actual.token, maxAbsoluteError };
       });
+      result.steps = compare(await steps());
+      result.chunkedSteps = compare(await steps(2));
       assert(result.errors.length === 0, 'Fixture GPU errors escaped scopes');
       result.passed = true;
       return;
@@ -81,7 +91,9 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
     tokenizer = FlareTokenizer.from_json(await (await fetch('/tokenizer.json')).text());
     const generate = async () => {
       engine.reset();
+      decoding = false;
       await engine.begin_stream_with_params_async(tokenizer.encode(synthetic ? 'Hel' : 'Hello'), synthetic ? 5 : 8, 0, 1, 0, 1, 0);
+      decoding = true;
       const run = { ids: [], logits: [] };
       try {
         while (!engine.stream_done) {
@@ -111,8 +123,13 @@ self.onmessage = async ({ data: { mode = 'normal', synthetic = false } }) => {
       if (mode === 'normal') {
         assert(!result.gpu.error && result.gpu.ids.length === (synthetic ? 5 : 8), 'Multiple GPU decode steps must succeed');
         assert(result.gpu.logits.every(x => x.finite && x.nonzero > 0), 'Meaningful model logits must be finite and nonzero');
+      } else if (mode === 'dispatch') {
+        assert(injected, 'The fault must be injected');
+        assert(!result.gpu.error && JSON.stringify(result.gpu.ids) === JSON.stringify(result.cpu.ids),
+          'A failed GPU prefill must continue on the CPU');
+        assert(JSON.parse(engine.backend_info()).backend === 'cpu', 'Failed GPU context must be discarded');
       } else {
-        assert(result.gpu.ids.length === 1 && result.gpu.error, 'Failure must reject after the CPU prefill token, without emitting a GPU token');
+        assert(result.gpu.ids.length === 1 && result.gpu.error, 'Failure must reject after the prefill token, without emitting a failed token');
         assert(engine.stream_done && engine.stream_stop_reason === 'error', 'Failed stream must stop');
         assert(engine.last_logits.length === 0, 'Failed stream must clear stale logits');
         assert(JSON.parse(engine.backend_info()).backend === 'cpu', 'Failed GPU context must be discarded');

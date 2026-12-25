@@ -23,7 +23,7 @@ means not started or not delivered. The audit edits no issues.
 
 **Can #520 be closed?** Yes. Every box has an implementation and tests on
 `main`. Known model and format limits are tracked elsewhere: #529 (browser
-Q4_0), GPU prefill (#510) and publication (#447). One caveat: the real-answer
+Q4_0) and publication (#447). One caveat: the real-answer
 end-to-end check is manual, not CI. If the box requires CI with a real model,
 keep #520 open or move that requirement into #532 §3.
 

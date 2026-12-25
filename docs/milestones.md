@@ -110,7 +110,7 @@ reprocess the whole conversation.
   prefill body instead of two ([#507]).
 - **Non-goals:** Qwen3, Qwen2.5 or Granite on GPU; new decode kernels; WebNN.
 - **Exit criteria:**
-  - [ ] GPU prefill logits match CPU on the software adapters in CI.
+  - [x] GPU prefill logits match CPU on the software adapters in CI.
   - [ ] GPU beats the current CPU path at 128 tokens or more, by a margin that
         grows with length, on named hardware.
   - [ ] Decode stays within 5% of the baseline; no new `unsafe`.
@@ -151,8 +151,8 @@ llama.cpp comparison shows that a gap remains.
 | [#525] sessions | Done | Core #576, SDK and server #581. The native engine still resets on every request |
 | [#522] documentation | Mostly done | #546 added the matrix; it and the guides now cover 4-bit models and Qwen3-1.7B. Remaining: a quick start from the published package |
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
-| [#510] GPU prefill | Not started | The browser sends prefill to the CPU (`begin_stream_with_params_async`, `WebGpuBackend::batched_dequant_matmul`) |
-| [#507] duplicate prefill | Not started | `forward_prefill_at` and `forward_prefill_async` are separate bodies in `flare-core/src/model.rs`. Only tests call the async one |
+| [#510] GPU prefill | Implemented | The whole prompt runs on the GPU with one readback (`flare-gpu/src/backend/prefill.rs`), in browsers too. Remaining: the before/after comparison on an idle machine; the numbers so far are provisional |
+| [#507] duplicate prefill | Done | `forward_prefill_at` in `flare-core/src/model.rs` is the only CPU body; the async variants share it |
 | [#449] gallery | Live | Three models with size filter, cached mark and delete ([demo](https://sauravpanda.github.io/flarellm/)). Not done: download-time estimate, Qwen2.5 and Llama models |
 | [#447] npm package | Done | 0.4.0 is on npm, published by the workflow with OIDC (#564, #586). The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
@@ -180,19 +180,18 @@ No issue by the owner covers these.
 
 ## Next work items
 
-Re-ranked on 2026-12-25, when GPU prompt processing reached review ([#592]).
+Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Merge GPU prompt processing | [#510], [#507] | S | The largest gain in sight: 3.7 s to 0.22 s before the first word at 512 tokens (provisional) | [#592] is on `main` and CI is green |
-| 2 | Publish the next npm version | [#532] | S | 0.4.0 lacks the faster 4-bit kernels, the "model too large" error and item 1 | Owner approves; a clean install answers in a real browser |
-| 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine. Record it after item 1, or again |
-| 4 | Measure in a real browser page | [#510] | M | The 4-bit and context reuse results come from Node, not a page | GPU against CPU prompts, 4-bit against 8-bit, and reuse, ten rounds each |
+| 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks the faster 4-bit kernels, the "model too large" error and GPU prompt processing | Owner approves; a clean install answers in a real browser |
+| 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+| 3 | Measure in a real browser page | [#510] | M | The 4-bit and context reuse results come from Node, and GPU prompts have few samples | GPU against CPU prompts, 4-bit against 8-bit, and reuse, ten rounds each |
+| 4 | Qwen3 on the GPU | None | L | Our best small model, and the one that calls tools, runs only on the CPU in browsers | Approved 2026-12-25, see proposal 4. Tokens match the CPU; faster in paired rounds |
 | 5 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
-| 6 | Qwen3 on the GPU | None | L | Our best small model, and the one that calls tools, runs only on the CPU in browsers. Item 1 does not help it | Approved 2026-12-25, see proposal 4. Tokens match the CPU; faster in paired rounds |
-| 7 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 6 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
-Items 1 to 5 finish milestones 1 and 4. Item 6 is the next milestone.
+Items 1, 2, 3 and 5 finish milestones 1 and 4. Item 4 is the next milestone.
 
 ## Experiment queue
 
@@ -206,9 +205,9 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Q6_K in WASM | Does a SIMD kernel fix the 4-bit slowness? | Done: 1.9× faster |
 | Q4_K in WASM | Can a faster kernel close the rest of the gap? | Done: decode 1.36× faster, now 0.80× of Q8_0 |
 | Harder tool calls | Does forcing a valid format help with sampling and nested details? | Done: 220 of 220 calls usable, against 203 of 220; the details are no more often right |
-| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 1 |
-| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 4 |
-| 4-bit and reuse in a page | Do the Node results hold in Chromium? | With item 4 |
+| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
+| 4-bit and reuse in a page | Do the Node results hold in Chromium? | With item 3 |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441

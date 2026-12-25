@@ -96,37 +96,56 @@ impl ModelConfig {
     }
 
     /// Estimate total memory needed for model weights at a given quantization.
+    ///
+    /// Saturates at `usize::MAX`, which a large model reaches on wasm32.
     pub fn estimate_weight_memory(&self, bits_per_weight: f32) -> usize {
-        let total_params = self.estimate_param_count();
-        (total_params as f64 * bits_per_weight as f64 / 8.0) as usize
+        // Float-to-integer casts saturate.
+        (self.param_count_wide() as f64 * bits_per_weight as f64 / 8.0) as usize
     }
 
-    /// Estimate total parameter count.
+    /// Estimate total parameter count, saturating at `usize::MAX`.
     pub fn estimate_param_count(&self) -> usize {
-        let embed = self.vocab_size * self.hidden_dim;
+        usize::try_from(self.param_count_wide()).unwrap_or(usize::MAX)
+    }
+
+    /// Parameter count in 128 bits: models above 4 billion parameters overflow
+    /// a 32-bit `usize`.
+    fn param_count_wide(&self) -> u128 {
+        let [vocab, hidden, intermediate, layers, heads, kv_heads, head_dim, experts] = [
+            self.vocab_size,
+            self.hidden_dim,
+            self.intermediate_dim,
+            self.num_layers,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.num_experts,
+        ]
+        .map(|v| v as u128);
+        let embed = vocab * hidden;
         let per_layer = {
-            let attn_qkv =
-                self.hidden_dim * (self.num_heads + 2 * self.num_kv_heads) * self.head_dim;
-            let attn_out = self.num_heads * self.head_dim * self.hidden_dim;
-            let ffn_per_expert = 3 * self.hidden_dim * self.intermediate_dim; // gate + up + down
+            let attn_qkv = hidden * (heads + 2 * kv_heads) * head_dim;
+            let attn_out = heads * head_dim * hidden;
+            let ffn_per_expert = 3 * hidden * intermediate; // gate + up + down
             let ffn = if self.moe {
                 // MoE: router + num_experts * expert FFN
-                let router = self.hidden_dim * self.num_experts;
-                router + self.num_experts * ffn_per_expert
+                hidden * experts + experts * ffn_per_expert
             } else {
                 ffn_per_expert
             };
-            let norms = 2 * self.hidden_dim;
+            let norms = 2 * hidden;
             attn_qkv + attn_out + ffn + norms
         };
-        let output_head = self.vocab_size * self.hidden_dim;
-        embed + self.num_layers * per_layer + output_head
+        let output_head = vocab * hidden;
+        embed + layers * per_layer + output_head
     }
 
-    /// Estimate KV cache memory for a given sequence length and quantization bits.
+    /// Estimate KV cache memory for a given sequence length and quantization
+    /// bits, saturating at `usize::MAX`.
     pub fn estimate_kv_cache_memory(&self, seq_len: usize, bits_per_value: f32) -> usize {
-        let kv_per_layer = 2 * seq_len * self.num_kv_heads * self.head_dim;
-        let total_elements = self.num_layers * kv_per_layer;
+        let [seq_len, kv_heads, head_dim, layers] =
+            [seq_len, self.num_kv_heads, self.head_dim, self.num_layers].map(|v| v as u128);
+        let total_elements = layers * 2 * seq_len * kv_heads * head_dim;
         (total_elements as f64 * bits_per_value as f64 / 8.0) as usize
     }
 }

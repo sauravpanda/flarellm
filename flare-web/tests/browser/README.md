@@ -36,7 +36,7 @@ python3 flare-web/tests/browser/make_gpu_fixture.py /tmp/flare-consumer/fixture.
 In the consumer page's console, run these modes in separate module workers:
 
 ```js
-for (const mode of ['normal', 'fixture', 'fixture-f32', 'adapter16', 'device16', 'pipeline', 'dispatch']) {
+for (const mode of ['normal', 'fixture', 'fixture-f32', 'adapter16', 'device16', 'pipeline', 'dispatch', 'dispatch-decode']) {
   const result = await new Promise((resolve, reject) => {
     const worker = new Worker('./gpu-regression.mjs', { type: 'module' });
     worker.onmessage = ({ data }) => { worker.terminate(); resolve(data); };
@@ -49,9 +49,10 @@ for (const mode of ['normal', 'fixture', 'fixture-f32', 'adapter16', 'device16',
 ```
 
 The `normal` mode requires the local real model and tokenizer. It checks eight
-steps, including GPU decode after CPU prefill, and records tokens and logit
+steps of GPU prefill and decode, and records tokens and logit
 statistics. `fixture` and `fixture-f32` compare five CPU/GPU steps with absolute
-plus relative tolerance `0.002 + 0.002 * abs(cpu_logit)`. The generated two-layer
+plus relative tolerance `0.002 + 0.002 * abs(cpu_logit)`, with the prompt in one
+pass and in chunks, and check that prefill dispatches GPU work. The generated two-layer
 Q8_0 fixture has deterministic nonzero weights, 128-wide square tensors with Q/K exported in GGUF adjacent-pair order, two 64-element heads, and a 128-token vocabulary.
 The f32 mode omits the optional shader-f16 device feature to exercise f32 KV.
 
@@ -62,9 +63,11 @@ Fault modes override browser APIs only inside their dedicated worker:
 - `device16`: force a 16 KiB device despite a capable adapter. This recreates
   the original invalid attention pipeline.
 - `pipeline`: replace the attention entry point with a missing name.
-- `dispatch`: exceed the maximum workgroups per dimension.
+- `dispatch`: exceed the maximum workgroups per dimension in the prefill. The
+  prompt must continue on the CPU with the CPU sequence and no error.
+- `dispatch-decode`: the same fault in the first decode step.
 
-Execution failures must reject after the CPU-prefill token, emit no failed GPU
+Decode failures must reject after the prefill token, emit no failed GPU
 token, clear stale logits and the stream, switch to CPU, and generate the same
 CPU sequence after a fresh prefill. No validation errors may escape their scopes.
 Native error recovery tests require a real adapter:
@@ -188,10 +191,9 @@ separately by the independent fixtures described below.
 There were zero repository self-hosted runners when this was implemented. These
 jobs use hosted runners and software adapters for correctness only. Physical GPU
 coverage needs an available managed runner and remains outstanding. The browser
-compares all logits over CPU prefill + four GPU decode steps with
-`abs(gpu-cpu) <= 0.002 + 0.002 * abs(cpu)`. Prefill runs on CPU in both paths;
-this is **not GPU prefill parity**. Q4/mixed-quantized layer formats and GPU context
-boundaries remain outside this fixture. No tolerance is widened to hide failures.
+compares all logits over GPU prefill + four GPU decode steps with
+`abs(gpu-cpu) <= 0.002 + 0.002 * abs(cpu)`. The Q4_K_M reference covers mixed
+quantized layers; GPU context boundaries remain outside these fixtures. No tolerance is widened to hide failures.
 Known native SiLU tolerance and resident shader issues described in VALIDATION.md
 remain unresolved on the affected native platforms. The configured Ubuntu 22.04
 Mesa 23.2.1 / LLVM 15 stack passes all 44 ignored tests. Ubuntu 24.04's Mesa 25.2.8 /
@@ -212,7 +214,7 @@ physical GPU performance gates. Gather repeated baselines on a stable physical
 runner before adding thresholds. No speed threshold is enforced.
 
 Remaining #521 work: independent generation reference fixtures, additional tokenizer
-configurations, GPU prefill/more quantization/context coverage,
+configurations, more quantization/context coverage,
 other browser/platform configurations, physical adapters and stable performance
 baselines. This change deliberately references rather than closes #521.
 
@@ -255,7 +257,7 @@ call `await runCI({originalTokenizer: true})`.
 The same packed-consumer runner now checks a checksum-pinned GQA model against
 16 steps of external llama.cpp logits and tokens. It exercises bulk raw loading,
 chunked raw loading, progressive f32 loading and separate raw attachment. GPU
-runs cover default and forced-f32 KV; prefill still runs on CPU. Source, pinned
+runs cover GPU prefill and decode with default and forced-f32 KV. Source, pinned
 revision, regeneration, tolerances and limitations are documented in
 `flare-loader/tests/fixtures/rope/README.md`.
 

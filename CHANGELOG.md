@@ -8,9 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Prompts run on the GPU (#510). With WebGPU active, the SDK, `begin_stream_with_params_async` and the new `prefill_step_async` keep the whole prompt on the GPU and read back only the final logits; browsers used to process prompts on the CPU. This covers the models that decode on the GPU, in every weight format, with faster kernels for Q8_0, Q4_K and Q6_K. If the GPU fails during a prompt, the prompt is processed again on the CPU. Provisional times are in [BENCHMARKS.md](BENCHMARKS.md). `ComputeBackend` gains `forward_prefill_gpu` and `forward_prefill_gpu_async`, `Model` gains `forward_prefill_chunk_async`, and `ModelError` gains `GpuContextLost`.
 - The SDK refuses a model before downloading it when its estimated memory at the chosen `contextLength` exceeds the 4 GiB WASM limit (`MODEL_TOO_LARGE`), and names a context length that fits. Before, loading trapped after the whole download. `preflight: false` skips the check.
 
 ### Changed
+- `Model::forward_prefill` and `forward_prefill_async` share one implementation (#507).
 - Q4_K_M models are faster in WASM: about 1.9× in prefill and 2.5× in decode (Qwen3-0.6B), with new SIMD128 kernels for Q6_K and Q4_K tensors.
 
 ## [@sauravpanda/flare 0.4.0]
