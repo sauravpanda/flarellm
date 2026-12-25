@@ -10,8 +10,10 @@ an owned, serial C bridge. It does not run a server or embed a browser.
 - iOS 18+ deployment target, ARM64 device and simulator slices; ARM64 macOS 14+
   slice for development and automated tests. Intel Mac/simulator slices are not
   included by this build script.
-- Dense Qwen3 up to 0.6B, Q8_0/F32 GGUF plus the original `tokenizer.json`.
-  The public model manifest pins revisions, SHA-256 hashes, and exact lengths.
+- Dense Qwen3 up to 1.7B with Q8_0, Q4_0, Q4_K_M or F32 GGUF tensors, plus the
+  original `tokenizer.json`. Only 0.6B Q8_0 is in the built-in manifest and has been
+  run through FlareKit; pass your own `ModelAsset` for the others, which were
+  tested only in the Rust engine on a Mac. The public model manifest pins revisions, SHA-256 hashes, and exact lengths.
 - Greedy raw-prompt generation or the existing Qwen3 non-thinking text chat
   template. Context is 32–4096 total tokens, 512 by default; reserve output
   space. Overflow is an error, never silent truncation. `countTokens` says how

@@ -29,7 +29,7 @@ worker SDK that the README documents.
   - [ ] The README quick start works in an empty directory from the npm package.
   - [ ] `benchmarks/baseline.json` has `_baseline_status: "clean"`, with hardware
         and versions recorded.
-  - [ ] The README matrix, `QWEN3.md` and `docs/release-status.md` match `main`
+  - [x] The README matrix, `QWEN3.md` and `docs/release-status.md` match `main`
         (see the [audit](#issue-audit)).
 - **Depends on:** nothing in code.
 - **Risks:** npm rejects the first trusted publish; the 0.3.0 release tag
@@ -132,7 +132,7 @@ llama.cpp comparison shows that a gap remains.
 |---|---|---|
 | [#532] release tracker | Mostly done | See [release-status.md](release-status.md). Remaining: npm release, clean baseline, task-quality bar |
 | [#525] sessions | Done | Core #576, SDK and server #581. The native engine still resets on every request |
-| [#522] documentation | Mostly done | #546 added the matrix. Remaining: a quick start from the published package; the matrix and `QWEN3.md` still say Qwen3 is Q8_0/F32 only, but #568 added Q4_0 and Q4_K_M up to 1.7B on native |
+| [#522] documentation | Mostly done | #546 added the matrix; it and the guides now cover 4-bit models and Qwen3-1.7B. Remaining: a quick start from the published package |
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
 | [#510] GPU prefill | Not started | The browser sends prefill to the CPU (`begin_stream_with_params_async`, `WebGpuBackend::batched_dequant_matmul`) |
 | [#507] duplicate prefill | Not started | `forward_prefill_at` and `forward_prefill_async` are separate bodies in `flare-core/src/model.rs`. Only tests call the async one |
@@ -167,10 +167,9 @@ No issue by the owner covers these.
 | Rank | Item | Issue | Size | Touches |
 |---|---|---|---|---|
 | 1 | Publish a new npm version from `main` after the owner's setup | [#447] | S | `flare-web/package.json`, `CHANGELOG.md` |
-| 2 | Update the matrix and guides for 4-bit and Qwen3-1.7B | [#522] | S | `README.md`, `QWEN3.md`, `docs/release-status.md`, `apple/README.md` |
-| 3 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
-| 4 | GPU prefill with one readback, one prefill body | [#510], [#507] | L | `flare-gpu/src/backend.rs`, `flare-gpu/shaders/`, `flare-core/src/model.rs` |
-| 5 | Model gallery | [#449] | S | `flare-web/demo/` |
+| 2 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
+| 3 | GPU prefill with one readback, one prefill body | [#510], [#507] | L | `flare-gpu/src/backend.rs`, `flare-gpu/shaders/`, `flare-core/src/model.rs` |
+| 4 | Model gallery | [#449] | S | `flare-web/demo/` |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441

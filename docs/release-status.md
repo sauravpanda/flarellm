@@ -3,7 +3,8 @@
 Audit of the acceptance checkboxes in [#520](https://github.com/sauravpanda/flarellm/issues/520)
 and [#532](https://github.com/sauravpanda/flarellm/issues/532) against `main`
 at `8465bf9` (2026-12-16, after #547), updated for the SDK polish change that
-adds cooperative cancellation, the fully offline start, `countTokens` and timings. **Done** means code and tests on `main` satisfy the
+adds cooperative cancellation, the fully offline start, `countTokens` and timings.
+Rows about #522, #529 and 4-bit models were updated on 2026-12-24. **Done** means code and tests on `main` satisfy the
 box. **Partial** means some of it is delivered and the rest is named. **Open**
 means not started or not delivered. The audit edits no issues.
 
@@ -18,7 +19,7 @@ means not started or not delivered. The audit edits no issues.
 | Capability detection and cache access inside workers | Done | #535. OPFS/capability helpers use `js_sys::global()` (`flare-web/src/lib.rs`). The SDK cache uses OPFS (`ModelManager`, #547), falling back to Cache Storage |
 | Compile/typecheck wrapper, remove handwritten declarations, derive binding types | Done | #535. `npm run build:sdk` (strict `tsc` against generated `pkg/`). `tests/browser/consumer-typecheck.mts` |
 | npm tarball in a browser consumer: load → real streamed answer → cancel → dispose | Done | CI uses a synthetic model (#537, `CI / WASM build`). The real-model check is manual and opt-in (#539, #540; VALIDATION.md) |
-| Quick start and demo use the supported SDK, UI responsive | Done | #535 `demo/index.html` imports `Flare`. This branch corrects the README quick start (#522), which must be built from source until a release |
+| Quick start and demo use the supported SDK, UI responsive | Done | #535 `demo/index.html` imports `Flare`. The README quick start (#522) must be built from source until a release |
 
 **Can #520 be closed?** Yes. Every box has an implementation and tests on
 `main`. Known model and format limits are tracked elsewhere: #529 (browser
@@ -43,7 +44,7 @@ keep #520 open or move that requirement into #532 §3.
 | #520 | Done | See the table above (#520 is still open) |
 | Route WebGPU decoding through the async API | Done | `worker.ts` uses `begin_stream_with_params_async` / `next_token_async`. `demo/advanced.html` keeps the old low-level path |
 | Cancellation during load, prefill and decode | Done | Cooperative between prefill chunks and decode steps; termination only as a timeout fallback and for loads. CI covers decode cancellation without reload and download abort. Long-prefill cancellation on a real model is a manual check (`tests/browser/consumer.mjs`) |
-| Demo and quick start use the same SDK | Done | #535 demo. README quick start corrected on this branch (#522) |
+| Demo and quick start use the same SDK | Done | #535 demo. README quick start corrected (#546, #522) |
 
 ### 3. Make browser correctness and performance observable
 
@@ -68,8 +69,8 @@ keep #520 open or move that requirement into #532 §3.
 |---|---|---|
 | #523 compatibility inspection, memory preflight, resilient loading, cache integrity | Done | #547: `Flare.inspectModel`, the `preflight`/`contextLength`/`manifest`/`evict` options, and `ModelManager` (resumable, SHA-256 verified, atomic OPFS cache) |
 | Fetch/cache in workers; document actual loading and the incremental API | Partial | Worker access done (#535, `FlareProgressiveLoader` uses `js_sys::global`). Docs now state that the full GGUF is buffered before parsing (flare-web/README.md, README). **No API supports incremental loading into the engine** |
-| #522 tested model/quant/backend/browser matrix and executable setup | Done on this branch, pending merge | README support matrix and build-from-source quick start. The quick start uses `npm pack`, because the published 0.2.21 package lacks the SDK (#447) |
-| Account for #529 before advertising browser Q4_0 | Done | Preflight refuses browser Q4_0 before downloading (#547), and the README matrix marks it **Unsupported**. The underlying fix is still open in #529 (external author) |
+| #522 tested model/quant/backend/browser matrix and executable setup | Partial | README support matrix and build-from-source quick start are on `main` (#546), and cover 4-bit and Qwen3-1.7B. Remaining: a quick start from the published package. The quick start uses `npm pack`, because the published 0.2.21 package lacks the SDK (#447) |
+| Account for #529 before advertising browser Q4_0 | Done | Preflight refuses browser Q4_0 before downloading (#547), and the README matrix marks it **Unsupported**. #529 (external author) is still open; a Q4_0 SmolLM2-135M has since loaded and generated in the WASM build under Node, but no browser test exists |
 
 ### Release acceptance (summary)
 
@@ -96,5 +97,8 @@ A survey of small open-weight models released in 2026 is in
 references ([GRANITE.md](../GRANITE.md)). It is native-only: preflight
 estimates a browser peak above the WASM limit. Qwen2.5 is now verified on native
 and WASM CPU (#448). Its GPU path is refused because the GPU kernels do not
-apply Q/K/V biases. Phi-3 remains unverified. Qwen3.5 (Gated DeltaNet) is the recommended next
+apply Q/K/V biases. Phi-3 remains unverified.
+Q4_K_M is checked against llama.cpp on a fixture in native, browser and software-GPU
+CI, and on Llama-3.2-1B natively (#577). Qwen3 up to 1.7B runs with Q4_0 and Q4_K_M
+on native CPU (#568); 4-bit Qwen3 is untested in the browser. Qwen3.5 (Gated DeltaNet) is the recommended next
 browser-sized architecture, and it needs new operators.
