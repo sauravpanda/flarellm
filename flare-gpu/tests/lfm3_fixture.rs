@@ -3,6 +3,7 @@
 
 use flare_core::arch::gpu::{GpuGraph, GpuOp};
 use flare_core::arch::ArchGraph;
+use flare_core::error::ModelError;
 use flare_core::model::{ComputeBackend, Model, ModelWeights};
 use flare_gpu::WebGpuBackend;
 use flare_loader::gguf::{GgufFile, MetadataValue};
@@ -217,6 +218,19 @@ fn long_prompts_and_a_full_context_match_the_cpu() {
     }
     assert_on_gpu(&model);
 
+    // Full batches up to the last position, then one more that evicts the first.
+    let run = |on_gpu: bool| {
+        let mut model = load(F32, 1100, on_gpu);
+        let full = feed(&mut model, &prompt, 512);
+        let evicted = model.forward(5, 1100).data().to_vec();
+        assert_eq!(model.backend().name() == "webgpu", on_gpu);
+        [full, evicted]
+    };
+    for (actual, expected) in run(true).iter().zip(&run(false)) {
+        let error = max_error(actual, expected);
+        assert!(error <= BOUND, "at capacity: {error}");
+    }
+
     let tokens = ids(60);
     let run = |on_gpu: bool, context: usize, first: usize| {
         let mut model = load(F32, context, on_gpu);
@@ -269,4 +283,45 @@ fn a_context_continues_only_where_its_state_is() {
     let logits = model.forward_prefill(&prompt).data().to_vec();
     assert!(max_error(&logits, &expected) <= BOUND);
     assert_on_gpu(&model);
+}
+
+/// The CPU graph has no state while the context is on the GPU, so it must never
+/// continue one.
+#[test]
+#[ignore = "requires a real GPU adapter"]
+fn device_loss_discards_the_context_instead_of_continuing_on_the_cpu() {
+    let prompt = ids(40);
+    let expected = load(F32, 256, false)
+        .forward_prefill(&prompt)
+        .data()
+        .to_vec();
+    for step in ["new prompt", "next chunk", "decode"] {
+        let backend = gpu();
+        let device = backend.device().clone();
+        let mut model = load(F32, 256, false);
+        model.set_backend(backend);
+        assert_on_gpu(&model);
+        if step != "new prompt" {
+            feed(&mut model, &prompt[..30], 30);
+        }
+        device.destroy();
+        match step {
+            // Nothing is lost: the CPU runs the whole prompt.
+            "new prompt" => assert_eq!(feed(&mut model, &prompt, 40), expected),
+            "next chunk" => {
+                let error = model.forward_prefill_chunk(&prompt[30..]).unwrap_err();
+                assert!(matches!(error, ModelError::GpuContextLost(_)), "{error}");
+            }
+            _ => {
+                let decoded = pollster::block_on(model.try_forward_async(prompt[30], 30));
+                assert!(decoded.is_err());
+            }
+        }
+        assert_eq!(model.backend().name(), "cpu", "{step}");
+        if step != "new prompt" {
+            assert!(model.kv_cache().is_empty(), "{step}");
+        }
+        model.reset();
+        assert_eq!(feed(&mut model, &prompt, 40), expected, "{step}");
+    }
 }

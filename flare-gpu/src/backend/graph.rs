@@ -469,6 +469,59 @@ impl WebGpuBackend {
 mod tests {
     use super::*;
 
+    /// Checked before anything is allocated, so a refusal leaves nothing behind.
+    #[test]
+    fn graphs_beyond_the_device_limits_are_refused() {
+        let (norm, weights) = ([1.0; 8], [0.0; 64]);
+        let graph = |rows: usize| {
+            let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&weights));
+            let out = g.scratch(8);
+            let dense = GpuMatrix::Dense {
+                data: &weights,
+                rows: 8,
+                cols: 8,
+            };
+            g.mat_mul(dense, g.input, out);
+            let state = g.state(rows, 8, true);
+            g.ops.push(GpuOp::Append { input: out, state });
+            g
+        };
+        // A batch takes 512 * 8 * 4 bytes, as do 512 rows of state.
+        let limits = |binding: u64, buffer: u64| wgpu::Limits {
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: buffer,
+            ..Default::default()
+        };
+        const SIZE: u64 = 512 * 8 * 4;
+        assert_eq!(check_graph(&graph(512), &limits(SIZE, SIZE)), Ok(()));
+        let context = check_graph(&graph(513), &limits(SIZE, 1 << 30)).unwrap_err();
+        assert!(context.contains("the context needs"), "{context}");
+        assert!(check_graph(&graph(513), &limits(1 << 30, SIZE)).is_err());
+        assert!(check_graph(&graph(usize::MAX), &limits(1 << 30, 1 << 30)).is_err());
+        let weight = check_graph(&graph(1), &limits(255, 1 << 30)).unwrap_err();
+        assert!(weight.contains("a weight matrix needs"), "{weight}");
+    }
+
+    #[test]
+    fn recurrent_convolution_rows_must_stay_f32() {
+        let (norm, weights, kernel) = ([1.0; 8], [0.0; 64], [0.0; 24]);
+        let graph = |half: bool| {
+            let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&weights));
+            let (input, output) = (g.scratch(24), g.scratch(8));
+            let kernel = g.vector(&kernel);
+            let state = g.state(2, 8, half);
+            g.ops.push(GpuOp::ShortConv {
+                input,
+                kernel,
+                state,
+                output,
+            });
+            g.validate()
+        };
+        assert_eq!(graph(false), Ok(()));
+        assert!(graph(true).is_err());
+    }
+
     #[test]
     fn graph_shaders_pass_naga_validation() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};

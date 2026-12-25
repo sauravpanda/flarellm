@@ -48,7 +48,8 @@ impl GpuMatrix<'_> {
 pub struct GpuStateBuffer {
     pub rows: usize,
     pub width: usize,
-    /// Store f16 where the device can, as the shared K/V cache does.
+    /// Store f16 where the device can, as the shared K/V cache does. Only for
+    /// rows that are written once: in recurrent state the rounding would add up.
     pub half: bool,
 }
 
