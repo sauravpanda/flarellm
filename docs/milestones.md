@@ -183,7 +183,7 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | A 3B model in the browser | None | M | Granite 4.2 3B now fits the memory limit; it needs the GPU to be quick | The real 4-bit model answers in Chromium on the GPU, with memory and speed recorded |
+| 1 | A 3B model in the browser | None | M | Granite 4.2 3B now fits the memory limit and runs on the GPU; so far only a stand-in with filler weights has been run | The real 4-bit model answers in Chromium on the GPU, with memory and speed recorded |
 | 2 | New small models: Qwen3.5, LFM3, Gemma 4 E2B, Nanbeige 4.3 | None | L | The recent small models do not run yet | Each matches llama.cpp on a fixture and on the real model. Qwen3.5 and LFM3 also run in the browser |
 | 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
 

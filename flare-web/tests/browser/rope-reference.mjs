@@ -3,8 +3,8 @@ import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
 self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false } }) => {
-  // These models refuse WebGPU (Granite attention scale, Qwen2 biases).
-  const refused = granite || qwen2;
+  // Qwen2 refuses WebGPU for its biases.
+  const refused = qwen2;
   const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, q4km, paths: [], devices: [], errors: [] };
   let engine;
   try {
@@ -32,8 +32,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       tokenizer.free();
     }
     // Each GPU engine compiles its shaders again, which takes many seconds on a
-    // software adapter. The CPU jobs cover the other Q4_K_M load paths.
-    const paths = gpu && q4km ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : ['bulk', 'chunked', 'f32', 'attached'];
+    // software adapter. The CPU jobs cover the other load paths of these two.
+    const paths = gpu && (q4km || granite) ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : ['bulk', 'chunked', 'f32', 'attached'];
     for (const path of paths) {
       const loadStart = performance.now();
       if (path === 'bulk') engine = FlareEngine.load(bytes);
@@ -54,7 +54,7 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       const onGpu = gpu && path !== 'f32';
       if (onGpu) {
         const enabled = await engine.init_gpu();
-        assert(refused ? !enabled : enabled, refused ? 'Granite and Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
+        assert(refused ? !enabled : enabled, refused ? 'Qwen2 must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
       // Q4_K_M: the dequantized path has its own, tighter llama.cpp F32 run.
       const exact = q4km && path === 'f32';
@@ -89,13 +89,12 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       engine.free(); engine = undefined;
     }
     if (refused) {
-      const name = qwen ? 'Qwen3' : granite ? 'Granite' : 'Qwen2';
       const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false });
       let rejected = false;
       try { await requestedGpu.loadModel(`${fixture}/gqa.gguf`); }
-      catch (error) { rejected = error.code === 'LOAD' && error.message.includes(`${name} WebGPU execution is unsupported`); }
+      catch (error) { rejected = error.code === 'LOAD' && error.message.includes(`Qwen2 WebGPU execution is unsupported`); }
       finally { requestedGpu.dispose(); }
-      assert(rejected, `Explicit SDK ${name} GPU request must reject with a CPU diagnostic`);
+      assert(rejected, `Explicit SDK Qwen2 GPU request must reject with a CPU diagnostic`);
       result.sdkGpuRejection = 'passed';
     }
     if (q4km && !gpu) {

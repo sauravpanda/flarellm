@@ -40,7 +40,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Experimental: Q8_0 ⁶ | Tested ⁵ | Experimental: Q8_0 ⁶ |
 | Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
-| Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
+| Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested, fixture only ¹⁵ | Experimental: fixture only ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Unsupported: CPU fallback ¹⁸ | Tested, fixture only ¹⁸ | Unsupported: rejected ¹⁸ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
@@ -130,12 +130,11 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
     (attention scale 1/head_dim) against 16 steps of pinned llama.cpp logits
     on every load path in CI. The same fixture runs in the packaged browser
-    runner on WASM CPU. In the browser `init_gpu()` returns false and the SDK
-    rejects `backend: 'webgpu'` for Granite. The official
+    runner on WASM CPU and WebGPU, and in `flare-gpu/tests/granite_fixture.rs` on a
+    real adapter (opt-in, run on Metal). The official
     Granite 4.2 3B Q8_0 is an opt-in native test (`GRANITE_GGUF`): 19 greedy
     decisions match llama.cpp. The real 3B model has not been run in a
-    browser; its Q4_K_M should need about 2.6 GB there. Its attention scale disables resident GPU decode; native
-    GPU keeps the untested per-op path. See [GRANITE.md](GRANITE.md).
+    browser; its Q4_K_M should need about 2.6 GB of WASM memory there. See [GRANITE.md](GRANITE.md).
 16. `flare-loader/tests/qwen2.rs` checks a Qwen2-convention fixture (Q/K/V
     biases, tied output, split-half RoPE) against 16 steps of pinned llama.cpp
     logits on every load path, natively and in the packaged browser runner on

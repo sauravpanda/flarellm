@@ -371,7 +371,8 @@ fn lfm3_async_generation_matches_independent_fixture_and_refuses_webgpu() {
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
     let mut config = gguf.to_model_config().unwrap();
     limit_browser_context(&mut config);
-    let (weights, _) = load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    let (weights, _) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
     let mut model = Model::new(config, weights);
     assert!(browser_gpu_refusal(&model).is_some());
     let reference: serde_json::Value = serde_json::from_str(include_str!(

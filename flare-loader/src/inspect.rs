@@ -722,8 +722,8 @@ fn build_report(
         }
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
-                SupportLevel::Unsupported,
-                "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
+                SupportLevel::Experimental,
+                "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
             );
         }
         if config.moe {

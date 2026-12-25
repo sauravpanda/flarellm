@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Liquid LFM3 text models (`lfm3` GGUF) on native and WASM CPU, experimental: `Architecture::Lfm3`, `ChatTemplate::Lfm3` and its tokenizer. Output matches llama.cpp on small random models; the official weights were not run. WebGPU is refused. The weights have a revenue-limited license: see [LFM3.md](LFM3.md).
+- Granite 4.2 runs on WebGPU (experimental), prompts and generation. A stand-in file the
+  size of the 3B Q4_K_M model writes about 33 tokens per second in Chromium on an M1 Max,
+  against 3.3 on the CPU ([GRANITE.md](GRANITE.md)).
 
 ### Changed
 - Loading a model in the browser takes less than half the WASM memory: Qwen3-0.6B Q8_0
