@@ -19,6 +19,7 @@ pub(crate) mod packed;
 pub(crate) use packed::dot_q6k_q8_0_scalar;
 use packed::matvec_packed_q8_stacked_into;
 pub(crate) use packed::Q6K_BLOCK_BYTES;
+pub(crate) use packed::{dequant_packed_row_into, packed_row_bytes};
 pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
 
 /// A failed GPU step must not be sampled or advance the conversation.
@@ -571,6 +572,15 @@ pub trait ComputeBackend: Send + Sync {
     /// not use the resident path for this model.
     fn set_rope_factors(&self, _factors: &[f32]) -> bool {
         false
+    }
+
+    /// Set the attention scale of the GPU-resident forward pass
+    /// ([`ModelConfig::attention_scale`]); `None` is `1 / sqrt(head_dim)`.
+    ///
+    /// Returns `false` when the backend cannot apply it; the caller must then
+    /// not use the resident path for this model.
+    fn set_attention_scale(&self, scale: Option<f32>) -> bool {
+        scale.is_none()
     }
 
     /// Upload all model weights to persistent GPU buffers.
@@ -2009,7 +2019,7 @@ impl Model {
     ///
     /// Each lookup dequantizes one row, producing exactly the values of the
     /// f32 table, so `weights.token_embedding` may then be an empty
-    /// placeholder. CPU only: GPU-resident upload is skipped while set.
+    /// placeholder. GPU-resident decoding looks rows up the same way.
     pub fn set_quantized_token_embedding(&mut self, rw: RawWeight) -> Result<(), ModelError> {
         self.check_vocab_matrix(&rw, "token embedding")?;
         self.quantized_embedding = Some(rw);
@@ -2020,7 +2030,8 @@ impl Model {
     /// f32 activations, bit-identical to the dequantized f32 path, so
     /// `weights.output_weight` may then be an empty placeholder. For tied
     /// models, pass a clone of the embedding weight: clones share bytes.
-    /// CPU only: GPU-resident upload is skipped while set.
+    /// GPU-resident upload also needs [`Self::set_raw_output_weight`] or
+    /// [`Self::ensure_quantized_output_weight`].
     pub fn set_quantized_output_weight(&mut self, rw: RawWeight) -> Result<(), ModelError> {
         self.check_vocab_matrix(&rw, "output projection")?;
         self.quantized_output = Some(rw);
@@ -2087,11 +2098,12 @@ impl Model {
         if !self.backend.supports_gpu_forward() {
             return;
         }
-        if self.config.attention_scale.is_some() {
-            // The resident single-submit decode computes Q on the GPU and
-            // applies the default 1/sqrt(head_dim) scale. Keep the per-op
-            // path, where queries pass through `scale_queries`.
-            log::warn!("GPU upload skipped: custom attention scale uses per-op dispatch");
+        if !self
+            .backend
+            .set_attention_scale(self.config.attention_scale)
+        {
+            // The per-op path scales the queries instead.
+            log::warn!("GPU upload skipped: backend does not support this attention scale");
             return;
         }
         if let Some(factors) = &self.weights.rope_factors {
@@ -2102,8 +2114,9 @@ impl Model {
                 return;
             }
         }
-        if self.has_quantized_vocab_weights() {
-            log::warn!("GPU upload skipped: packed embedding/output weights are CPU-only");
+        // Embeddings are looked up on the CPU, so theirs may be packed.
+        if self.quantized_output.is_some() && self.raw_output_weight.is_none() {
+            log::warn!("GPU upload skipped: the packed output projection has no logits kernel");
             return;
         }
         let raw = match &self.raw_weights {
@@ -9807,7 +9820,7 @@ fn output_matvec_into(
 }
 
 /// Allocating form of [`output_matvec_into`], matching [`matvec`].
-fn output_matvec(
+pub(crate) fn output_matvec(
     quantized: Option<&RawWeight>,
     mat: &[f32],
     vec: &[f32],

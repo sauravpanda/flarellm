@@ -682,11 +682,13 @@ impl GgufFile {
     /// `read_tensor_data_with_raw_opt`.
     pub fn decode_tensor_from_bytes(
         tensor_info: &TensorInfo,
-        raw_bytes: &[u8],
+        raw_bytes: impl Into<Vec<u8>> + AsRef<[u8]>,
         keep_raw: bool,
         skip_f32: bool,
     ) -> Result<(Tensor, Option<RawWeight>), GgufError> {
         tensor_info.check_supported()?;
+        let owned = raw_bytes;
+        let raw_bytes = owned.as_ref();
         let byte_size = tensor_info.byte_size() as usize;
         if raw_bytes.len() != byte_size {
             return Err(GgufError::InvalidFormat(format!(
@@ -702,7 +704,8 @@ impl GgufFile {
         let numel = tensor_info.numel() as usize;
 
         if skip_f32 && keep_raw && can_pack_for_cpu(tensor_info) {
-            let packed = pack_for_cpu(tensor_info, raw_bytes.to_vec())?;
+            // An owned buffer is kept as it is, not copied.
+            let packed = pack_for_cpu(tensor_info, owned.into())?;
             return Ok((placeholder(&shape), Some(packed)));
         }
         let f32_data = dequantize_tensor(raw_bytes, tensor_info.dtype, numel)?;
@@ -953,6 +956,12 @@ pub(crate) fn can_pack_for_cpu(info: &TensorInfo) -> bool {
             info.dtype,
             QuantFormat::F32 | QuantFormat::F16 | QuantFormat::BF16 | QuantFormat::Unknown(_)
         )
+}
+
+/// Whether the token embedding or output projection can stay in the file's own
+/// format. Unlike layer matrices it is never converted, so lookups are exact.
+pub(crate) fn can_keep_vocab_packed(info: &TensorInfo) -> bool {
+    has_cpu_kernel(info.dtype) && can_pack_for_cpu(info)
 }
 
 /// Pack a matrix accepted by [`can_pack_for_cpu`]: the file's bytes when a CPU
@@ -1789,7 +1798,7 @@ mod tests {
                 file.read_tensor_data_with_raw_opt(&mut cursor, info, true, true)
                     .err()
                     .unwrap(),
-                GgufFile::decode_tensor_from_bytes(info, &[0; 54], true, true)
+                GgufFile::decode_tensor_from_bytes(info, [0; 54], true, true)
                     .err()
                     .unwrap(),
             ];

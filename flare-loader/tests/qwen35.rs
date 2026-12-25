@@ -5,8 +5,12 @@ use flare_loader::{
     gguf::{GgufError, GgufFile, MetadataValue},
     load_model_weights, load_model_weights_zero_copy,
     quantize::QuantFormat,
-    weights::{load_model_weights_with_raw, load_model_weights_with_raw_opt},
+    weights::{
+        assemble_packed_weights, load_model_weights_with_raw, load_model_weights_with_raw_opt,
+        packed_tensor_set,
+    },
 };
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -319,11 +323,25 @@ fn every_loading_path_builds_the_same_model() {
     let logits = process(&mut Model::new(config.clone(), mapped.weights), &PROMPT);
     assert_eq!(logits, expected);
 
-    // Everything as f32: only activation rounding differs.
     let weights = load_model_weights(&gguf, &mut reader).unwrap();
-    let logits = process(&mut Model::new(config, weights), &PROMPT);
-    let dense = process(&mut dense_model(), &PROMPT);
-    assert_eq!(logits, dense);
+    let logits = process(&mut Model::new(config.clone(), weights), &PROMPT);
+    assert_eq!(logits, expected);
+
+    // One tensor at a time, as the browser does.
+    let packed = packed_tensor_set(&gguf).unwrap();
+    assert!(packed.contains("token_embd.weight"));
+    let (mut tensors, mut raw) = (HashMap::new(), HashMap::new());
+    for info in &gguf.tensors {
+        let start = (gguf.tensor_data_offset + info.offset) as usize;
+        let bytes = MODEL[start..start + info.byte_size() as usize].to_vec();
+        let pack = packed.contains(&info.name);
+        let (tensor, weight) = GgufFile::decode_tensor_from_bytes(info, bytes, pack, pack).unwrap();
+        tensors.insert(info.name.clone(), tensor);
+        raw.extend(weight.map(|w| (info.name.clone(), w)));
+    }
+    let weights = assemble_packed_weights(&gguf, tensors, raw).unwrap();
+    let mut model = weights.into_model(&gguf, config).unwrap();
+    assert_eq!(process(&mut model, &PROMPT), expected);
 }
 
 #[test]

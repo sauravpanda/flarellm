@@ -467,8 +467,10 @@ impl BpeTokenizer {
             // Base and instruct models share this file, which does not say which
             // one it belongs to; take the instruct end-of-turn token. GGUF
             // metadata and config.json EOS lists remain authoritative.
-            bos_id = special_tokens.get("<|begin_of_text|>").copied();
-            eos_id = special_tokens.get("<|eot_id|>").copied();
+            // LFM3 has the same pipeline with its own control tokens.
+            let first = |names: [&str; 2]| names.iter().find_map(|n| special_tokens.get(*n));
+            bos_id = first(["<|begin_of_text|>", "<|startoftext|>"]).copied();
+            eos_id = first(["<|eot_id|>", "<|im_end|>"]).copied();
         } else if matches!(pre_tokenizer, PreTokenizer::ByteLevel { .. }) {
             // Granite's chat end-of-turn token; `</s>` is not its EOS.
             if let Some(&id) = special_tokens.get("<|im_end|>") {
@@ -494,8 +496,8 @@ impl BpeTokenizer {
     ///
     /// Supported `tokenizer.ggml.pre` values are those with reference-tested
     /// pipelines: `"smollm"` (SmolLM/SmolLM2), `"qwen2"` (Qwen2/2.5/3, with
-    /// NFC normalization as in their HF tokenizers), `"qwen35"` (Qwen3.5, likewise)
-    /// and `"llama-bpe"` (Llama 3.x). Anything else is a load
+    /// NFC normalization as in their HF tokenizers), `"qwen35"` (Qwen3.5, likewise),
+    /// `"llama-bpe"` (Llama 3.x) and `"lfm2"` (LFM3, the same pipeline). Anything else is a load
     /// error rather than silently mis-tokenizing. Tokens typed control (3) or
     /// user-defined (4) are matched whole and never split by BPE.
     pub fn from_gguf_vocab(vocab: GgufBpeVocab<'_>) -> Result<Self, TokenizerError> {
@@ -503,10 +505,11 @@ impl BpeTokenizer {
             "smollm" => (PreTokenizer::digits_byte_level()?, false),
             "qwen2" => (PreTokenizer::qwen3()?, true),
             "qwen35" => (PreTokenizer::qwen35()?, true),
-            "llama-bpe" => (PreTokenizer::llama3()?, false),
+            // Liquid's files say "lfm2" for LFM3 too; llama.cpp maps it to Llama 3.
+            "llama-bpe" | "lfm2" => (PreTokenizer::llama3()?, false),
             other => {
                 return Err(TokenizerError::LoadError(format!(
-                    "unsupported GGUF byte-level BPE pre-tokenizer {other:?} (supported: \"smollm\", \"qwen2\", \"qwen35\", \"llama-bpe\"); pass a tokenizer.json instead"
+                    "unsupported GGUF byte-level BPE pre-tokenizer {other:?} (supported: \"smollm\", \"qwen2\", \"qwen35\", \"llama-bpe\", \"lfm2\"); pass a tokenizer.json instead"
                 )))
             }
         };

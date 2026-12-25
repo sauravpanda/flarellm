@@ -163,10 +163,18 @@ impl Qwen35Config {
         self.value_heads * self.state_dim
     }
 
-    /// Bytes of recurrent state, which do not depend on the context length.
-    pub fn recurrent_bytes(&self) -> u64 {
-        self.checked_recurrent_bytes()
-            .map_or(u64::MAX, |bytes| bytes as u64)
+    /// Bytes of state for a context of `tokens` tokens: keys and values of the
+    /// full-attention layers, plus recurrent state of a fixed size.
+    pub fn state_bytes(&self, tokens: u64) -> u64 {
+        let full = self.layers.iter().filter(|&&k| k == LayerKind::Full);
+        [2, self.num_kv_heads, self.head_dim, size_of::<f32>()]
+            .iter()
+            .fold(tokens, |bytes, &n| bytes.saturating_mul(n as u64))
+            .saturating_mul(full.count() as u64)
+            .saturating_add(
+                self.checked_recurrent_bytes()
+                    .map_or(u64::MAX, |bytes| bytes as u64),
+            )
     }
 }
 

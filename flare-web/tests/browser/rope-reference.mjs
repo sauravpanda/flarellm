@@ -3,9 +3,8 @@ import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 const assert = (v, message) => { if (!v) throw new Error(message); };
 self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, qwen = false, granite = false, qwen2 = false, q4km = false, qwen35 = false } }) => {
-  // These models refuse WebGPU (Granite attention scale, Qwen2 biases,
-  // Qwen3.5 layers without GPU kernels).
-  const refused = granite || qwen2 || qwen35;
+  // These refuse WebGPU: Qwen2 for its biases, Qwen3.5 for its layers.
+  const refused = qwen2 || qwen35;
   const result = { passed: false, gpu, real, forceF32, qwen, granite, qwen2, q4km, qwen35, paths: [], devices: [], errors: [] };
   let engine;
   try {
@@ -23,8 +22,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
     const wasm = await init();
     const fixture = qwen ? '/qwen3-reference' : granite ? '/granite-reference' : qwen2 ? '/qwen2-reference' : q4km ? '/q4km-reference' : qwen35 ? '/qwen35-reference' : '/rope-reference';
     const reference = await (await fetch(real ? '/real-reference.json' : `${fixture}/reference.json`)).json();
-    // Qwen3.5 has separate runs for its Q8_0 weights and the same values as F32.
-    if (qwen35) Object.assign(reference, reference.q8_0, { f32Steps: reference.f32.steps, f32Tolerance: reference.f32.tolerance });
+    // Every load path keeps the Q8_0 weights of Qwen3.5 packed.
+    if (qwen35) Object.assign(reference, reference.q8_0);
     const model = qwen35 ? `${fixture}/hybrid.gguf` : `${fixture}/gqa.gguf`;
     const url = real ? '/real.gguf' : model;
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -36,8 +35,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       tokenizer.free();
     }
     // Each GPU engine compiles its shaders again, which takes many seconds on a
-    // software adapter. The CPU jobs cover the other Q4_K_M load paths.
-    const paths = gpu && q4km ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : qwen35 ? ['bulk', 'chunked', 'f32'] : ['bulk', 'chunked', 'f32', 'attached'];
+    // software adapter. The CPU jobs cover the other load paths of these two.
+    const paths = gpu && (q4km || granite) ? ['bulk'] : real ? (qwen ? ['bulk', 'chunked'] : ['bulk']) : qwen35 ? ['bulk', 'chunked', 'f32'] : ['bulk', 'chunked', 'f32', 'attached'];
     for (const path of paths) {
       const loadStart = performance.now();
       if (path === 'bulk') engine = FlareEngine.load(bytes);
@@ -60,8 +59,8 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
         const enabled = await engine.init_gpu();
         assert(refused ? !enabled : enabled, refused ? 'This model must explicitly refuse incomplete GPU math' : 'Required WebGPU adapter unavailable');
       }
-      // The dequantized path has its own, tighter llama.cpp F32 run.
-      const exact = (q4km || qwen35) && path === 'f32';
+      // Q4_K_M: the dequantized path has its own, tighter llama.cpp F32 run.
+      const exact = q4km && path === 'f32';
       const expectedSteps = exact ? reference.f32Steps : reference.steps;
       const tolerance = exact ? reference.f32Tolerance : reference.tolerance;
       if (qwen || qwen35) assert(engine.max_seq_len <= 512, 'Qwen browser context cap');
@@ -93,14 +92,36 @@ self.onmessage = async ({ data: { gpu = false, real = false, forceF32 = false, q
       engine.free(); engine = undefined;
     }
     if (refused) {
-      const name = qwen ? 'Qwen3' : granite ? 'Granite' : qwen35 ? 'Qwen3.5' : 'Qwen2';
-      const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false });
-      let rejected = false;
-      try { await requestedGpu.loadModel(model); }
-      catch (error) { rejected = error.code === 'LOAD' && error.message.includes(`${name} WebGPU execution is unsupported`); }
-      finally { requestedGpu.dispose(); }
-      assert(rejected, `Explicit SDK ${name} GPU request must reject with a CPU diagnostic`);
+      // By preflight before the download and, without it, by the worker.
+      for (const preflight of qwen35 ? [true, false] : [true]) {
+        const requestedGpu = await Flare.init({ backend: 'webgpu', cache: false, preflight });
+        let message = 'loaded';
+        try { await requestedGpu.loadModel(model); }
+        catch (error) { message = `${error.code}: ${error.message}`; }
+        finally { requestedGpu.dispose(); }
+        assert((qwen35 ? /^LOAD.*Qwen3\.?5 WebGPU execution is unsupported/ : /^LOAD.*Qwen2 WebGPU execution is unsupported/).test(message),
+          `Explicit SDK GPU request, preflight ${preflight}, must reject with a CPU diagnostic: ${message}`);
+      }
       result.sdkGpuRejection = 'passed';
+    }
+    if (qwen35 && !gpu) {
+      // The SDK loads tensor by tensor in its worker; same tokens as the engine.
+      const tokenizer = FlareTokenizer.from_json(await (await fetch('/tokenizer.json')).text());
+      const promptIds = tokenizer.encode('Hel');
+      tokenizer.free();
+      engine = FlareEngine.load(bytes);
+      engine.begin_stream_with_params(promptIds, 6, 0, 1, 0, 1, 0);
+      const expected = Array.from({ length: 6 }, () => engine.next_token());
+      engine.free(); engine = undefined;
+      const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
+      try {
+        const { compatibility } = await flare.inspectModel(model);
+        assert(compatibility.cpu.status === 'experimental' && compatibility.webgpu.status === 'unsupported', `Preflight ${JSON.stringify(compatibility)}`);
+        await flare.loadModel(model);
+        const { tokenIds } = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
+        assert(tokenIds.length && JSON.stringify(tokenIds) === JSON.stringify(expected), `SDK Qwen3.5 tokens ${tokenIds} != ${expected}`);
+        result.sdkGeneration = tokenIds;
+      } finally { flare.dispose(); }
     }
     if (q4km && !gpu) {
       // The public worker-backed SDK: preflight, load and generation. The

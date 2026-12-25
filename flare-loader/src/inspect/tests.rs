@@ -301,6 +301,35 @@ fn browser_estimates_f16_layers_as_f32_and_refuses_undecodable_formats() {
 }
 
 #[test]
+fn browser_estimate_keeps_vocabulary_tables_packed() {
+    let report = |embedding, output: Option<u32>| {
+        let mut b = llama(Q8_0);
+        b.tensors[0].2 = embedding; // token_embd.weight
+        if let Some(kind) = output {
+            b = b.tensor("output.weight", &[64, 32], kind);
+        }
+        let (header, size) = b.build();
+        complete(&header, Some(size), &InspectOptions::default())
+            .memory
+            .unwrap()
+    };
+    let elements = 64 * 32u64;
+    let (f32_tied, q8_tied) = (report(F32, None), report(Q8_0, None));
+    // A tied Q8_0 table is stored once; an f32 one twice.
+    assert_eq!(
+        f32_tied.weights_bytes - q8_tied.weights_bytes,
+        elements * 8 - elements / 32 * 34
+    );
+    let q8_untied = report(Q8_0, Some(Q8_0));
+    assert_eq!(
+        q8_untied.weights_bytes - q8_tied.weights_bytes,
+        elements / 32 * 34
+    );
+    // The file never sits in WASM memory whole.
+    assert!(q8_tied.wasm_peak_bytes < f32_tied.wasm_peak_bytes);
+}
+
+#[test]
 fn byte_level_bpe_requires_tokenizer_json() {
     let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
     let r = complete(&header, Some(size), &InspectOptions::default());
@@ -552,15 +581,30 @@ fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
     };
     let r = complete(fixture, size, &options);
     assert_eq!(r.architecture.as_deref(), Some("qwen35"));
-    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
     assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
-    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen3.5 WebGPU"));
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen35 WebGPU"));
     assert_eq!(r.quantization.dominant, "Q8_0");
     // The fixture has no vocabulary. No matrix is reported as f32 or converted.
     assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);
     // Only one of the four layers stores keys and values: 2 heads of 32 floats.
+    // The other three keep 3 convolution rows and 4 heads of 32 x 32. The
+    // estimate rounds the sum up to whole K/V layers.
     let memory = r.memory.unwrap();
-    assert_eq!(memory.kv_cache_bytes, 2 * 2 * 32 * 4 * 100);
+    let kv_layer = 2 * 2 * 32 * 4 * 100u64;
+    let state = kv_layer + 3 * (3 * 256 + 4 * 32 * 32) * 4;
+    assert_eq!(memory.kv_cache_bytes, state.div_ceil(kv_layer) * kv_layer);
+    // The tied embedding counts once, packed; only small tensors are f32.
+    let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    let (packed, dense): (Vec<_>, Vec<_>) = gguf
+        .tensors
+        .iter()
+        .partition(|t| crate::gguf::can_pack_for_cpu(t));
+    assert!(packed.iter().any(|t| t.name == "token_embd.weight"));
+    assert!(gguf.find_tensor("output.weight").is_none());
+    let packed: u64 = packed.iter().map(|t| t.byte_size()).sum();
+    let dense: u64 = dense.iter().map(|t| t.numel() * 4).sum();
+    assert_eq!(memory.weights_bytes, packed + dense);
 
     let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
     gguf.metadata.insert(

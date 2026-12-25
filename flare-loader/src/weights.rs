@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
 use flare_core::config::{Architecture, ModelConfig};
+use flare_core::error::ModelError;
 use flare_core::model::{
-    ByteSource, ExpertWeights, LayerWeights, Model, ModelWeights, MoeLayerWeights, RawLayerWeights,
-    RawWeight, WeightBytes, WeightFormat,
+    quantize_matrix_q8_0, ByteSource, ExpertWeights, LayerWeights, Model, ModelWeights,
+    MoeLayerWeights, RawLayerWeights, RawWeight, WeightBytes, WeightFormat,
 };
 use flare_core::tensor::Tensor;
 
@@ -36,10 +37,10 @@ where
     R: Read + Seek,
     F: Fn(usize, usize),
 {
-    let mut tensors = gguf.load_all_tensors(reader)?;
-    if let Some(weights) = crate::arch::assemble(gguf, &mut tensors, &mut HashMap::new())? {
+    if let Some(weights) = crate::arch::load(gguf, reader)? {
         return Ok(weights);
     }
+    let mut tensors = gguf.load_all_tensors(reader)?;
     crate::rope_layout::normalize_maps(gguf, &mut tensors, &mut HashMap::new())?;
     let config = gguf.to_model_config()?;
 
@@ -173,9 +174,10 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     reader: &mut R,
     skip_f32_for_matmul: bool,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
-    // A model with its own graph never uses both forms of a matrix.
-    let own_graph = crate::arch::packed_tensors(gguf)?.is_some();
-    let (tensors, raw_map) = if skip_f32_for_matmul || own_graph {
+    if let Some(weights) = crate::arch::load(gguf, reader)? {
+        return Ok((weights, None));
+    }
+    let (tensors, raw_map) = if skip_f32_for_matmul {
         let skip = matmul_skip_set(gguf)?;
         if skip.is_empty() {
             return Ok((load_model_weights(gguf, reader)?, None));
@@ -288,16 +290,22 @@ pub fn load_model_weights_zero_copy(
             tensors.insert(info.name.clone(), tensor);
         }
     }
+    assemble_packed_weights(gguf, tensors, raw_map)
+}
+
+/// Assemble a model whose vocabulary tables may be packed too, from tensors
+/// loaded one at a time: `raw_map` holds the packed ones (see
+/// [`packed_tensor_set`]), with placeholders of the same names in `tensors`.
+pub fn assemble_packed_weights(
+    gguf: &GgufFile,
+    tensors: HashMap<String, Tensor>,
+    mut raw_map: HashMap<String, RawWeight>,
+) -> Result<ZeroCopyWeights, GgufError> {
     let (weights, raw_layers) = assemble_weights(gguf, tensors, &mut raw_map)?;
     let token_embedding = raw_map.remove(TOKEN_EMBEDDING);
     let output = match raw_map.remove(OUTPUT) {
         Some(output) => Some(output),
-        None if gguf.find_tensor(OUTPUT).is_none() => token_embedding.as_ref().map(|e| RawWeight {
-            data: e.data.clone(),
-            format: e.format,
-            num_rows: e.num_rows,
-            blocks_per_row: e.blocks_per_row,
-        }),
+        None if gguf.find_tensor(OUTPUT).is_none() => token_embedding.as_ref().map(share_weight),
         None => None,
     };
     Ok(ZeroCopyWeights {
@@ -305,6 +313,94 @@ pub fn load_model_weights_zero_copy(
         raw_layers,
         token_embedding,
         output,
+    })
+}
+
+/// A second handle to the same packed bytes.
+fn share_weight(weight: &RawWeight) -> RawWeight {
+    RawWeight {
+        data: weight.data.clone(),
+        format: weight.format,
+        num_rows: weight.num_rows,
+        blocks_per_row: weight.blocks_per_row,
+    }
+}
+
+/// Names of the tensors a memory-constrained loader keeps packed: the layer
+/// matrices ([`matmul_skip_set`]) and, where the CPU reads their format, the
+/// token embedding and output projection.
+pub fn packed_tensor_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    if let Some(packed) = crate::arch::packed_tensors(gguf)? {
+        return Ok(packed);
+    }
+    let mut packed = matmul_skip_set(gguf)?;
+    packed.extend(
+        [TOKEN_EMBEDDING, OUTPUT]
+            .into_iter()
+            .filter(|name| {
+                gguf.find_tensor(name)
+                    .is_some_and(crate::gguf::can_keep_vocab_packed)
+            })
+            .map(str::to_string),
+    );
+    Ok(packed)
+}
+
+impl ZeroCopyWeights {
+    /// Build the model with its packed parts attached.
+    ///
+    /// The output projection runs in Q8_0 or Q4_K, the formats with the fastest
+    /// kernels; any other packed format is converted to Q8_0 a row at a time,
+    /// never holding the whole matrix as f32.
+    pub fn into_model(self, gguf: &GgufFile, config: ModelConfig) -> Result<Model, GgufError> {
+        let invalid = |e: ModelError| GgufError::InvalidFormat(e.to_string());
+        let mut model = Model::new(config, self.weights);
+        if model.has_own_graph() {
+            return Ok(model);
+        }
+        if let Some(embedding) = self.token_embedding {
+            model
+                .set_quantized_token_embedding(embedding)
+                .map_err(invalid)?;
+        }
+        match self.output {
+            Some(output) => {
+                let head = match output.format {
+                    WeightFormat::Q8_0 | WeightFormat::Q4K => output,
+                    _ => head_as_q8_0(gguf, &output)?,
+                };
+                model.set_raw_output_weight(share_weight(&head));
+                model.set_quantized_output_weight(head).map_err(invalid)?;
+            }
+            None if output_head_is_quantized(gguf) => {
+                model.ensure_quantized_output_weight();
+            }
+            None => {}
+        }
+        if let Some(layers) = self.raw_layers {
+            model.set_raw_weights(layers);
+        }
+        Ok(model)
+    }
+}
+
+fn head_as_q8_0(gguf: &GgufFile, head: &RawWeight) -> Result<RawWeight, GgufError> {
+    let info = gguf
+        .find_tensor(OUTPUT)
+        .or_else(|| gguf.find_tensor(TOKEN_EMBEDDING))
+        .ok_or_else(|| GgufError::TensorNotFound(OUTPUT.into()))?;
+    let cols = head.blocks_per_row * head.format.weights_per_block();
+    let row_bytes = head.data.len() / head.num_rows.max(1);
+    let mut data = Vec::with_capacity(head.num_rows * cols / 32 * 34);
+    for row in head.data.chunks_exact(row_bytes.max(1)) {
+        let values = crate::gguf::dequantize_tensor(row, info.dtype, cols)?;
+        data.extend_from_slice(&quantize_matrix_q8_0(&values, 1, cols).data);
+    }
+    Ok(RawWeight {
+        data: data.into(),
+        format: WeightFormat::Q8_0,
+        num_rows: head.num_rows,
+        blocks_per_row: cols / 32,
     })
 }
 

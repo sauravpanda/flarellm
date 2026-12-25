@@ -17,7 +17,6 @@ use flare_core::config::{Architecture, ModelConfig};
 use flare_core::model::{ModelWeights, RawWeight};
 use flare_core::tensor::Tensor;
 
-use super::StateSize;
 use crate::gguf::{
     can_pack_for_cpu, dequantize_tensor, GgufError, GgufFile, MetadataValue, TensorInfo,
 };
@@ -278,13 +277,8 @@ pub(super) fn packed_tensors(gguf: &GgufFile) -> HashSet<String> {
     packable.map(|t| t.name.clone()).collect()
 }
 
-pub(super) fn state_size(gguf: &GgufFile) -> Result<StateSize, GgufError> {
-    let config = read_config(gguf)?;
-    let full = config.layers.iter().filter(|&&k| k == LayerKind::Full);
-    Ok(StateSize {
-        kv_layers: full.count() as u64,
-        fixed_bytes: config.recurrent_bytes(),
-    })
+pub(super) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<u64, GgufError> {
+    Ok(read_config(gguf)?.state_bytes(tokens))
 }
 
 /// Read the model's dimensions and check the whole header: every tensor the

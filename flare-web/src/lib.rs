@@ -39,9 +39,7 @@ use flare_gpu::WebGpuBackend;
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::GgufVocab;
 use flare_loader::weights::{
-    assemble_model_weights_from_maps, attach_quantized_output_weight,
-    load_model_weights_with_progress, load_model_weights_with_raw_opt, matmul_skip_set,
-    output_head_is_quantized,
+    assemble_packed_weights, load_model_weights_with_progress, matmul_skip_set, packed_tensor_set,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -390,17 +388,12 @@ fn prefill_chunk_len(remaining: usize, max: usize, on_cpu: bool) -> usize {
 /// Models whose browser WebGPU path is not implemented: `init_gpu` returns
 /// false and inference stays on WASM CPU.
 fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
-    use flare_core::config::Architecture;
     if model.has_attention_biases() {
         return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
     }
-    match model.config().architecture {
-        Architecture::Granite => {
-            Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
-        }
-        Architecture::Qwen35 => Some("Qwen3.5 uses WASM CPU: it has no WebGPU implementation yet"),
-        _ => None,
-    }
+    model
+        .has_own_graph()
+        .then_some("this architecture uses WASM CPU: its graph has no WebGPU version")
 }
 
 #[wasm_bindgen]
@@ -594,7 +587,7 @@ impl FlareLoader {
     /// exactly `tensor_byte_length(i)` bytes and positioned at
     /// `tensor_byte_offset(i)` within the original GGUF.
     #[wasm_bindgen]
-    pub fn load_tensor(&mut self, i: u32, tensor_bytes: &[u8]) -> Result<(), JsError> {
+    pub fn load_tensor(&mut self, i: u32, tensor_bytes: Vec<u8>) -> Result<(), JsError> {
         let idx = i as usize;
         if idx >= self.gguf.tensors.len() {
             return Err(JsError::new(&format!(
@@ -606,7 +599,7 @@ impl FlareLoader {
         let expected = info.byte_size() as usize;
         if tensor_bytes.len() != expected {
             return Err(JsError::new(&format!(
-                "tensor {} byte length mismatch: got {}, expected {}",
+                "Weight load error: tensor {} byte length mismatch: got {}, expected {}",
                 info.name,
                 tensor_bytes.len(),
                 expected
@@ -615,7 +608,7 @@ impl FlareLoader {
         let skip = self.skip_names.contains(&info.name);
         let (tensor, maybe_raw) =
             GgufFile::decode_tensor_from_bytes(info, tensor_bytes, skip, skip)
-                .map_err(|e| JsError::new(&format!("Tensor decode error ({}): {e}", info.name)))?;
+                .map_err(|e| JsError::new(&format!("Weight load error: {}: {e}", info.name)))?;
         if let Some(raw) = maybe_raw {
             self.raw_map.insert(info.name.clone(), raw);
         }
@@ -648,21 +641,19 @@ impl FlareLoader {
             config,
         } = self;
 
-        let (weights, raw_layers) = assemble_model_weights_from_maps(&gguf, tensor_map, raw_map)
-            .map_err(|e| JsError::new(&format!("Weight assembly error: {e}")))?;
-
-        let mut model = Model::new(config.clone(), weights);
-        // Quantized logits head (tied embeddings included); F32/F16 heads stay.
-        if output_head_is_quantized(&gguf) {
-            model.ensure_quantized_output_weight();
-        }
-        if let Some(rl) = raw_layers {
-            model.set_raw_weights(rl);
-        } else {
+        let weights = assemble_packed_weights(&gguf, tensor_map, raw_map)
+            .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
+        if weights.raw_layers.is_none() && weights.weights.graph.is_none() {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
             );
         }
+        let mut model = weights
+            .into_model(&gguf, config)
+            .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
+        // Runs the decode kernels once, so the first real tokens are not slowed
+        // down by cold code (without this, SmolLM2's first replies ran at about
+        // half speed).
         model.warmup();
 
         let gguf_vocab = GgufVocab::from_gguf(&gguf).ok();
@@ -724,6 +715,26 @@ impl FlareEngine {
     /// as "not responding" on memory-pressured tabs.
     #[wasm_bindgen]
     pub fn begin_load(gguf_bytes: &[u8]) -> Result<FlareLoader, JsError> {
+        Self::begin_load_inner(gguf_bytes, None)
+    }
+
+    /// Like [`FlareEngine::begin_load`], with the context limit of
+    /// [`FlareEngine::load_with_context`].
+    #[wasm_bindgen]
+    pub fn begin_load_with_context(
+        gguf_bytes: &[u8],
+        max_context: u32,
+    ) -> Result<FlareLoader, JsError> {
+        if max_context == 0 {
+            return Err(JsError::new("max_context must be at least 1"));
+        }
+        Self::begin_load_inner(gguf_bytes, Some(max_context as usize))
+    }
+
+    fn begin_load_inner(
+        gguf_bytes: &[u8],
+        max_context: Option<usize>,
+    ) -> Result<FlareLoader, JsError> {
         let mut reader = Cursor::new(gguf_bytes);
         let gguf = GgufFile::parse_header(&mut reader)
             .map_err(|e| JsError::new(&format!("GGUF parse error: {e}")))?;
@@ -757,9 +768,14 @@ impl FlareEngine {
         let mut config = gguf
             .to_model_config()
             .map_err(|e| JsError::new(&format!("Model config error: {e}")))?;
-        limit_browser_context(&mut config);
+        // An explicit context length replaces the browser default cap (it may
+        // be larger than 512 for Qwen3, at the caller's memory cost).
+        match max_context {
+            Some(limit) => config.max_seq_len = config.max_seq_len.min(limit),
+            None => limit_browser_context(&mut config),
+        }
         let skip_names =
-            matmul_skip_set(&gguf).map_err(|e| JsError::new(&format!("Skip set error: {e}")))?;
+            packed_tensor_set(&gguf).map_err(|e| JsError::new(&format!("Skip set error: {e}")))?;
 
         Ok(FlareLoader {
             gguf,
@@ -798,131 +814,25 @@ impl FlareEngine {
     }
 
     fn load_inner(gguf_bytes: &[u8], max_context: Option<usize>) -> Result<FlareEngine, JsError> {
-        let mut reader = Cursor::new(gguf_bytes);
-        let gguf = GgufFile::parse_header(&mut reader)
-            .map_err(|e| JsError::new(&format!("GGUF parse error: {e}")))?;
-        let chat_template = detect_chat_template(&gguf);
-        let eos_token_id = gguf
-            .metadata
-            .get("tokenizer.ggml.eos_token_id")
-            .and_then(|v| v.as_u32());
-        let bos_token_id = gguf
-            .metadata
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.as_u32());
-        let add_bos_token = gguf
-            .metadata
-            .get("tokenizer.ggml.add_bos_token")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_chat_template = gguf
-            .metadata
-            .get("tokenizer.chat_template")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let architecture = gguf.architecture().unwrap_or("unknown").to_string();
-        let model_name = gguf
-            .metadata
-            .get("general.name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let gguf_vocab = GgufVocab::from_gguf(&gguf).ok();
-        let metadata_json = build_metadata_json(&gguf);
-        let mut config = gguf
-            .to_model_config()
-            .map_err(|e| JsError::new(&format!("Model config error: {e}")))?;
-        // An explicit context length replaces the browser default cap (it may
-        // be larger than 512 for Qwen3, at the caller's memory cost).
-        match max_context {
-            Some(limit) => config.max_seq_len = config.max_seq_len.min(limit),
-            None => limit_browser_context(&mut config),
+        let mut loader = Self::begin_load_inner(gguf_bytes, max_context)?;
+        for i in 0..loader.gguf.tensors.len() {
+            let info = &loader.gguf.tensors[i];
+            let bytes = loader
+                .gguf
+                .tensor_data_offset
+                .checked_add(info.offset)
+                .and_then(|start| Some((start, start.checked_add(info.byte_size())?)))
+                .filter(|&(_, end)| end <= gguf_bytes.len() as u64)
+                .map(|(start, end)| gguf_bytes[start as usize..end as usize].to_vec())
+                .ok_or_else(|| {
+                    JsError::new(&format!(
+                        "Weight load error: tensor {} lies outside the file",
+                        info.name
+                    ))
+                })?;
+            loader.load_tensor(i as u32, bytes)?;
         }
-        // Single-pass load with deferred f32 matmul dequant.
-        //
-        // For per-layer matmul weights (wq/wk/wv/wo/w_gate/w_up/w_down) we keep
-        // only the raw quantized bytes and leave an empty-data Tensor in their
-        // place.  The forward paths already prefer `raw_weights` whenever the
-        // backend reports `supports_dequant_matmul` (CPU Q8_0/Q4_K SIMD kernels
-        // and WebGPU fused dequant matvec), so the f32 copies were dead weight
-        // — ~270 MB of them for a 138 MB Q8_0 model.  That reclaimed headroom
-        // lets memory-constrained Chrome renderer tabs finish load instead of
-        // hitting per-renderer memory limits mid-parse.
-        //
-        // Quantized formats without a CPU kernel are converted to Q8_0. With
-        // F32, F16 or BF16 layer matrices the loader returns f32 weights and
-        // no raw layers.
-        let (weights, raw_layers) = load_model_weights_with_raw_opt(&gguf, &mut reader, true)
-            .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
-
-        let mut model = Model::new(config.clone(), weights);
-        // Packed `output.weight` when dispatchable, else a Q8_0 copy of a
-        // quantized (possibly tied) head; F32/F16 heads stay f32.
-        attach_quantized_output_weight(&gguf, &mut Cursor::new(gguf_bytes), &mut model)
-            .map_err(|e| JsError::new(&format!("Output weight load error: {e}")))?;
-
-        if let Some(raw_layers) = raw_layers {
-            model.set_raw_weights(raw_layers);
-        } else {
-            web_sys::console::log_1(
-                &"flare: raw quantized weights not available, using f32 path".into(),
-            );
-        }
-
-        // Warm-up: run a throwaway forward(0, 0) + KV reset so the decode
-        // path's hot kernels are fully tier-up'd and weight pages are resident
-        // before the first real inference.
-        //
-        // I initially removed this in 0.2.6 thinking batched prefill would
-        // cover it — it doesn't.  Dropping warmup regressed SmolLM2-135M
-        // decode from a stable 72 tok/s (0.2.5) to 40 tok/s averaged with a
-        // 20-73 range (0.2.6): the first few decode calls run cold and drag
-        // the average down.  Load-time cost is ~500 ms; paid once per
-        // session, saves ~30 tok/s on every decoded token — clear net win.
-        model.warmup();
-
-        Ok(FlareEngine {
-            gpu_features: None,
-            model,
-            chat_template,
-            gguf_vocab,
-            eos_token_id,
-            bos_token_id,
-            add_bos_token,
-            raw_chat_template,
-            architecture,
-            model_name,
-            kv_pos: 0,
-            stream_params: SamplingParams {
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream_rng_state: 0x12345678,
-            stream_last_token: 0,
-            stream_pending_logits: None,
-            stream_recent_tokens: Vec::new(),
-            repeat_last_n: 64,
-            stream_pos: 0,
-            stream_remaining: 0,
-            stream_done: true,
-            stream_stop_reason: String::new(),
-            last_prefill_ms: 0.0,
-            last_decode_ms: 0.0,
-            last_tokens_generated: 0,
-            stream_decode_start_ms: 0.0,
-            stop_sequences: Vec::new(),
-            stream_text_accum: String::new(),
-            stream_prefill: None,
-            rng_seed: 0x12345678,
-            metadata_json,
-            last_logits: Vec::new(),
-            top_logprobs_n: 0,
-            top_logprobs_data: Vec::new(),
-            utf8_byte_buf: Vec::new(),
-            json_constraint: None,
-            json_error: None,
-            json_vocab: None,
-        })
+        loader.finalize()
     }
 
     /// Try to initialise the WebGPU compute backend.
@@ -1589,6 +1499,7 @@ impl FlareEngine {
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
+            ChatTemplate::Lfm3 => "LFM3 (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }
@@ -3950,6 +3861,7 @@ fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
         flare_core::config::Architecture::Qwen3
             | flare_core::config::Architecture::Qwen35
             | flare_core::config::Architecture::Granite
+            | flare_core::config::Architecture::Lfm3
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

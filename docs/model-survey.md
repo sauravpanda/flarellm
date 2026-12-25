@@ -35,7 +35,7 @@ code but no reference tests.
 | Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | **New ops: text on CPU done, see below** |
 | Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also a tensor type 30 that Flare cannot dequantize) | New ops |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
-| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | New ops, restrictive license |
+| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | Fixture verified on CPU; official weights not run; restrictive license |
 | Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop |
 | Microsoft Aion 1.0 Instruct (no official GGUF) | 2026-11 | 2.3B | MIT | (custom `aion_instruct`) | Mixed sliding (2048) and full attention, YaRN on global layers only, 200k vocabulary | Not inspected (no GGUF) | New ops (sliding window, YaRN) |
 | AllenAI olmicro (base only) | 2026-11 | 2.7B | Apache-2.0 | (custom `olmicro`) | Linear-attention layers 4:1, embedding norm | Not inspected (no GGUF) | New ops |
@@ -57,8 +57,9 @@ available to evaluate.
    one scalar (the attention multiplier), a tokenizer variant and a chat
    template. Strict validation rejects the Granite variants Flare cannot run
    (non-unit multipliers as in Granite 3.x, MoE, biases, NoPE, RoPE scaling).
-   Its 3B size means it is a **native** model. Preflight estimates a 7.9 GB
-   browser peak even at Q4_K_M, beyond the 4 GiB WASM limit. See
+   Its 3B size means it is a **native** model. At the time of
+   the survey its Q4_K_M needed more than the 4 GiB WASM limit; since then the
+   browser loader needs about 2.6 GB for it. See
    [GRANITE.md](../GRANITE.md).
 2. **Qwen2.5 0.5B/1.5B (#448): verified on CPU.** It is older but
    browser-sized and Apache-2.0. Reference tests now cover the fixture and
@@ -71,9 +72,14 @@ available to evaluate.
    is implemented** for text; see [what was verified](#qwen35-what-was-verified).
    WebGPU is refused until its kernels exist.
 4. **Defer:** Gemma 4 E2B/E4B (per-layer embeddings and KV sharing; E2B's Q8_0
-   is 5 GB), LFM3 (convolution layers and a revenue-limited license),
+   is 5 GB),
    Nanbeige 4.3 (layer looping is feasible, but 3B with a 166k vocabulary is
    native-only), Aion and olmicro (no GGUF yet).
+5. **LFM3 1.7B: architecture implemented on CPU, official weights not run.**
+   Random F32 and Q8_0 fixtures match llama.cpp natively and in WASM, and the
+   official file headers and tokenizer were checked. WebGPU is refused. The
+   weights are under the LFM Open License v1.0, whose commercial use is limited
+   by revenue, so the demo does not offer the model. See [LFM3.md](../LFM3.md).
 
 ## Findings while implementing Granite
 
@@ -97,10 +103,10 @@ Formulas and tensor names follow llama.cpp
 
 | Checked | How | Result |
 |---|---|---|
-| Logits and greedy tokens, Q8_0 and F32 | Synthetic 4-layer model against pinned llama.cpp, 16 steps, native CPU and WASM CPU | Within the documented bounds, same tokens ([fixture](../flare-loader/tests/fixtures/qwen35/README.md)) |
+| Logits and greedy tokens, Q8_0 and F32 | Synthetic 4-layer model against pinned llama.cpp, 16 steps. Both on native CPU, Q8_0 also on WASM CPU | Within the documented bounds, same tokens ([fixture](../flare-loader/tests/fixtures/qwen35/README.md)) |
 | Prompt splitting and context reuse | Whole prompt, chunks and single tokens; exact prefix extended, anything else starts over | Same result up to rounding |
 | Tokenizer and chat template | 99 texts and 6 conversations against Hugging Face tokenizers and Jinja2 | Identical IDs ([fixture](../flare-core/tests/fixtures/qwen35/README.md)) |
-| Preflight and embedded tokenizer | Headers of `unsloth/Qwen3.5-0.8B-GGUF` Q8_0 and Q4_K_M, without weights | Accepted; Q4_K_M is experimental in the browser because it contains Q5_K |
+| Preflight and embedded tokenizer | Headers of `unsloth/Qwen3.5-0.8B-GGUF` Q8_0 and Q4_K_M, without weights | Accepted as experimental |
 | Malformed files | Wrong metadata, shapes, formats, truncation and random header damage | Errors, no panics |
 
 **Not verified:** any trained Qwen3.5 model, so neither its answers nor its real
