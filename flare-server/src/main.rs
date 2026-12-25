@@ -197,6 +197,7 @@ fn load_model_from_path(
             model.set_raw_weights(raw);
             eprintln!("Quantized layer weights attached");
         }
+        None if model.has_own_graph() => {}
         None => eprintln!("Layer weights stay f32 (no uniformly packed format)"),
     }
     match attach_quantized_output_weight(&gguf, &mut reader, &mut model) {

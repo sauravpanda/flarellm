@@ -51,6 +51,26 @@ const checkpoint = async () => {
   if (active?.cancelled) throw new FlareError('ABORTED', 'Operation cancelled');
 };
 
+/** Load a GGUF one tensor at a time, so that WASM memory (which never shrinks)
+ * holds the weights once and never the whole file. */
+async function loadEngine(file: Blob | Uint8Array<ArrayBuffer>, contextLength?: number): Promise<FlareEngine> {
+  const size = file instanceof Uint8Array ? file.length : file.size;
+  const read = async (start: number, end: number) => file instanceof Uint8Array
+    ? file.subarray(start, end) : new Uint8Array(await file.slice(start, end).arrayBuffer());
+  // Only the header's length is needed; the loader reports what is wrong with a bad one.
+  const headerBytes = await inspectGguf(file instanceof Uint8Array ? new Blob([file.subarray(0, 64 << 20)]) : file, inspect_gguf_header)
+    .then(report => report.bytesRead, () => Math.min(size, 64 << 20));
+  const header = await read(0, headerBytes);
+  const loader = contextLength ? FlareEngine.begin_load_with_context(header, contextLength) : FlareEngine.begin_load(header);
+  try {
+    for (let i = 0; i < loader.total_tensors; i++) {
+      const start = loader.tensor_byte_offset(i);
+      loader.load_tensor(i, await read(start, start + loader.tensor_byte_length(i)));
+    }
+  } catch (error) { loader.free(); throw error; }
+  return loader.finalize();
+}
+
 /** Bytes of a small asset (WASM binary, tokenizer JSON). With `cache`, the
  * copy in OPFS is used first and re-hashed on every read; a corrupt copy is
  * dropped and fetched again (unless offline). Without OPFS, or when the browser
@@ -200,22 +220,23 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         // Set when the browser has no room for a file: it is then used from memory.
         let cacheError: string | undefined;
         const notStored = (error: unknown) => { cacheError ??= error instanceof Error ? error.message : String(error); };
-        let bytes: Uint8Array<ArrayBuffer> | undefined;
+        // A cached model stays on disk and is read tensor by tensor.
+        let file: Blob | undefined;
         if (manager) {
           try {
             const result = await manager.download(args.modelUrl, { ...args.manifest, evict: args.evict, onProgress: progress });
             source = result.fromCache ? 'cache' : 'network';
-            bytes = new Uint8Array(await result.blob.arrayBuffer());
+            file = result.blob;
           } catch (error) {
             if (!isQuotaError(error)) throw error;
             notStored(error);
             await manager.delete(args.modelUrl).catch(() => {});
           }
         }
-        bytes ??= await readModel(args.modelUrl, response ?? await fetcher(args.modelUrl).catch(error => { throw networkError(error, args.modelUrl); }),
+        const bytes = file ? undefined : await readModel(args.modelUrl, response ?? await fetcher(args.modelUrl).catch(error => { throw networkError(error, args.modelUrl); }),
           source === 'network' ? args.manifest : undefined, (loaded, total) => progress(loaded, total, { source }));
         try {
-          engine = args.contextLength ? FlareEngine.load_with_context(bytes, args.contextLength) : FlareEngine.load(bytes);
+          engine = await loadEngine(file ?? bytes!, args.contextLength);
         } catch (error) {
           // A cached file that no longer parses is corrupt: drop it so the next load re-downloads.
           if (manager && /GGUF parse error|Weight load error|Model config error/.test(String(error instanceof Error ? error.message : error))) {
@@ -232,14 +253,16 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         }
         if (args.backend === 'webgpu' && !await engine.init_gpu()) {
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
-          throw new Error(architecture === 'granite'
-            ? 'Granite WebGPU execution is unsupported; select backend: cpu for its attention scale'
-            : architecture === 'qwen2'
-              ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
-              : 'WebGPU initialization failed');
+          throw new Error(architecture === 'qwen2'
+            ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
+            : architecture === 'lfm3'
+              ? 'LFM3 WebGPU execution is unsupported; select backend: cpu'
+              : architecture === 'nanbeige'
+                ? 'Nanbeige WebGPU execution is unsupported; select backend: cpu'
+                : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Failures other than lack of room surface to callers.
-        if (cache && source === 'network') {
+        if (cache && bytes && source === 'network') {
           await cache.put(args.modelUrl, new Response(bytes)).catch(error => { if (!isQuotaError(error)) throw error; notStored(error); });
         }
         value = { contextLength: engine.max_seq_len, loadMs: now() - started, source, ...(cacheError !== undefined && { cacheError }) };

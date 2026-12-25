@@ -17,6 +17,8 @@ others have 3. They must match exactly. All 128 logits of the first two and the
 last step must match within a bound. The bound is `0.04 + 0.002 * |reference|`
 for `gqa`, as for the other architectures, and `0.5` for `q4km`, as for the
 Llama K-quant fixture: llama.cpp and Flare round K-quant inputs differently.
+`flare-web/tests/browser/nanbeige-reference.mjs` repeats the two-loop cases with
+the same bounds in the packaged SDK on WASM CPU.
 
 The seeds in `generate.py` come from `select_seeds.py`, which looks only at
 llama.cpp's output. It takes the first seed for which every greedy token leads

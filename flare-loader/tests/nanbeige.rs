@@ -8,7 +8,7 @@ use flare_core::model::{Model, ModelWeights};
 use flare_core::tokenizer::Tokenizer;
 use flare_core::weight_bytes::ByteSource;
 use flare_loader::gguf::{GgufError, GgufFile, MetadataValue, TensorInfo};
-use flare_loader::inspect::kv_layers;
+use flare_loader::inspect::own_state_bytes;
 use flare_loader::quantize::QuantFormat;
 use flare_loader::tokenizer::{GgufTokenizer, GgufVocab, NanbeigeTokenizer};
 use flare_loader::weights::{
@@ -251,8 +251,7 @@ fn every_loader_gives_the_same_model() {
         assert!(raw_layers.is_none());
         assert_eq!(run(&mut start(&gguf, weights, 64), &prompt), expected);
         let weights = load_model_weights(&gguf, &mut file).unwrap();
-        let plain = run(&mut start(&gguf, weights, 64), &prompt);
-        assert_eq!(plain, run(&mut dense(bytes), &prompt));
+        assert_eq!(run(&mut start(&gguf, weights, 64), &prompt), expected);
     }
 }
 
@@ -274,7 +273,9 @@ fn malformed_files_are_errors() {
     use MetadataValue::*;
     let good = header(GQA);
     let config = good.to_model_config().unwrap();
-    assert_eq!((config.num_layers, kv_layers(&good)), (2, Some(4)));
+    assert_eq!(config.num_layers, 2);
+    // 2 layers x 2 loops x (keys + values) x 2 heads x 32 x f32.
+    assert_eq!(own_state_bytes(&good, 3).unwrap(), Some(3 * 2048));
     assert_eq!(config.architecture, Architecture::Nanbeige);
     assert_eq!((config.hidden_dim, config.num_heads), (64, 4));
     assert_eq!((config.head_dim, config.rope_theta), (32, 1.2e8));
@@ -506,7 +507,8 @@ fn real_header_and_vocabulary() {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
     let config = gguf.to_model_config().unwrap();
-    assert_eq!((config.num_layers, kv_layers(&gguf)), (22, Some(44)));
+    assert_eq!(config.num_layers, 22);
+    assert_eq!(own_state_bytes(&gguf, 1).unwrap(), Some(352 * 1024));
     assert_eq!((config.hidden_dim, config.intermediate_dim), (3072, 10752));
     assert_eq!((config.num_heads, config.num_kv_heads), (48, 8));
     assert_eq!((config.head_dim, config.vocab_size), (128, 166144));

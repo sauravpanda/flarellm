@@ -305,6 +305,35 @@ fn browser_estimates_f16_layers_as_f32_and_refuses_undecodable_formats() {
 }
 
 #[test]
+fn browser_estimate_keeps_vocabulary_tables_packed() {
+    let report = |embedding, output: Option<u32>| {
+        let mut b = llama(Q8_0);
+        b.tensors[0].2 = embedding; // token_embd.weight
+        if let Some(kind) = output {
+            b = b.tensor("output.weight", &[64, 32], kind);
+        }
+        let (header, size) = b.build();
+        complete(&header, Some(size), &InspectOptions::default())
+            .memory
+            .unwrap()
+    };
+    let elements = 64 * 32u64;
+    let (f32_tied, q8_tied) = (report(F32, None), report(Q8_0, None));
+    // A tied Q8_0 table is stored once; an f32 one twice.
+    assert_eq!(
+        f32_tied.weights_bytes - q8_tied.weights_bytes,
+        elements * 8 - elements / 32 * 34
+    );
+    let q8_untied = report(Q8_0, Some(Q8_0));
+    assert_eq!(
+        q8_untied.weights_bytes - q8_tied.weights_bytes,
+        elements / 32 * 34
+    );
+    // The file never sits in WASM memory whole.
+    assert!(q8_tied.wasm_peak_bytes < f32_tied.wasm_peak_bytes);
+}
+
+#[test]
 fn byte_level_bpe_requires_tokenizer_json() {
     let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
     let r = complete(&header, Some(size), &InspectOptions::default());
@@ -424,7 +453,7 @@ fn nanbeige_3b(loops: u32) -> Builder {
 }
 
 #[test]
-fn nanbeige_counts_every_loop_and_does_not_fit_in_a_browser() {
+fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let (header, size) = nanbeige_3b(2).build();
     let options = InspectOptions::default();
     let r = complete(&header, Some(size), &options);
@@ -437,16 +466,24 @@ fn nanbeige_counts_every_loop_and_does_not_fit_in_a_browser() {
     assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
     // Every tensor is held as stored, once: no f32 embedding or output layer.
     assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
-    assert!(!memory.fits && memory.wasm_peak_bytes > memory.wasm_limit_bytes);
+    // Loaded a tensor at a time, so the file is never in WASM memory as a whole.
+    let output = 3072 * 166_144 / 256 * 210;
+    let load = memory.wasm_peak_bytes
+        - memory.weights_bytes
+        - memory.kv_cache_bytes
+        - memory.activation_bytes;
+    assert_eq!(load, output + r.header_bytes);
+    assert!(memory.wasm_peak_bytes < memory.wasm_limit_bytes);
 
-    // Not even the smallest context fits, so the SDK can suggest none.
-    let smallest = InspectOptions {
-        context_length: Some(1),
+    // A long context does not fit: the second loop's keys and values decide.
+    let long = InspectOptions {
+        context_length: Some(4096),
         ..options.clone()
     };
-    let r = complete(&header, Some(size), &smallest);
+    let r = complete(&header, Some(size), &long);
     let memory = r.memory.expect("memory");
     assert!(memory.wasm_peak_bytes > memory.wasm_limit_bytes);
+    assert!(memory.wasm_peak_bytes - memory.kv_cache_bytes / 2 < memory.wasm_limit_bytes);
 
     let (header, size) = nanbeige_3b(1).build();
     let once = complete(&header, Some(size), &options);
@@ -462,7 +499,7 @@ fn nanbeige_counts_every_loop_and_does_not_fit_in_a_browser() {
     };
     let (header, size) = nanbeige_3b(2).build();
     let r = complete(&header, Some(size), &native);
-    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
     assert!(r.memory.expect("memory").fits);
 
     // Loops outside the supported range are refused, not estimated.

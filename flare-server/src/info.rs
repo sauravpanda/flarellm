@@ -1,9 +1,8 @@
 use std::fs::File;
 use std::io::BufReader;
 
-use flare_core::config::ModelConfig;
 use flare_loader::gguf::GgufFile;
-use flare_loader::inspect::kv_layers;
+use flare_loader::inspect::own_state_bytes;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -60,18 +59,14 @@ fn main() {
             "Weights (F16):  ~{:.0}MB",
             config.estimate_weight_memory(16.0) as f64 / 1e6
         );
-        let kv = ModelConfig {
-            num_layers: kv_layers(&gguf).map_or(config.num_layers, |n| n as usize),
-            ..config
-        };
-        println!(
-            "KV cache (2K):  ~{:.0}MB",
-            kv.estimate_kv_cache_memory(2048, 16.0) as f64 / 1e6
-        );
-        println!(
-            "KV cache (4K):  ~{:.0}MB",
-            kv.estimate_kv_cache_memory(4096, 16.0) as f64 / 1e6
-        );
+        for (label, tokens) in [("2K", 2048), ("4K", 4096)] {
+            // Exact for a model with its own graph, else assuming 16-bit values.
+            let bytes = match own_state_bytes(&gguf, tokens) {
+                Ok(Some(bytes)) => bytes as f64,
+                _ => config.estimate_kv_cache_memory(tokens as usize, 16.0) as f64,
+            };
+            println!("KV cache ({label}):  ~{:.0}MB", bytes / 1e6);
+        }
     }
 
     println!("\n--- Tensors ---");

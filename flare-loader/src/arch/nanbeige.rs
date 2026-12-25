@@ -240,8 +240,8 @@ fn check_shape(
     Ok(())
 }
 
-/// Configuration for the shared code. `num_layers` counts stored layers; see
-/// [`kv_layers`] for the key/value sets.
+/// Configuration for the shared code. `num_layers` counts stored layers; every
+/// loop adds its own keys and values, see [`state_bytes`].
 pub(crate) fn config(gguf: &GgufFile) -> Result<ModelConfig, GgufError> {
     let c = config_from_gguf(gguf)?;
     Ok(ModelConfig {
@@ -260,9 +260,13 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<ModelConfig, GgufError> {
     })
 }
 
-/// Key/value sets the model keeps: one per layer and loop.
-pub(crate) fn kv_layers(gguf: &GgufFile) -> Result<usize, GgufError> {
-    Ok(config_from_gguf(gguf)?.kv_layers())
+/// Bytes of f32 keys and values for `tokens` tokens, over all loops.
+pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<u64, GgufError> {
+    let c = config_from_gguf(gguf)?;
+    let per_token = [2, c.num_kv_heads, c.head_dim, std::mem::size_of::<f32>()]
+        .iter()
+        .fold(c.kv_layers() as u64, |n, &x| n.saturating_mul(x as u64));
+    Ok(per_token.saturating_mul(tokens))
 }
 
 /// Every quantized matrix, the embedding and output layer included.

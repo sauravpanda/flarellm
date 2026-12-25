@@ -526,7 +526,7 @@ impl WebGpuBackend {
             input.num_heads as u32,
             input.num_kv_heads as u32,
             input.head_dim as u32,
-            (1.0 / (input.head_dim as f32).sqrt()).to_bits(),
+            self.resident_attention_scale(input.head_dim).to_bits(),
         ];
         self.dispatch_kernel(
             pass,

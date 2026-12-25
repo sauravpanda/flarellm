@@ -9,6 +9,7 @@
 //! These models run on the CPU: [`crate::model::Model::set_backend`] keeps the
 //! CPU backend, layer skipping is unavailable and LoRA adapters are refused.
 
+pub mod lfm3;
 pub mod nanbeige;
 
 /// A complete model graph: embedding to logits, plus its state.

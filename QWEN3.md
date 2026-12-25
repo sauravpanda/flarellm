@@ -54,9 +54,9 @@ Use Q8_0 there.
 - Head-shared Q/K RMSNorm precedes full split-half RoPE. Epsilon is 1e-6;
   RoPE base is 1,000,000 with no scaling. No attention biases. SiLU is computed
   without the existing native ARM approximation. Embedding/output storage is
-  shared with copy-on-write mutation semantics. The logits projection reads a
-  packed Q8_0 copy of the tied head (~165 MB), re-quantized losslessly from the
-  file's Q8_0 embedding, instead of streaming the 622 MB f32 matrix per token.
+  shared with copy-on-write mutation semantics. In the browser and the native
+  engine the logits projection reads the file's packed Q8_0 embedding (~165 MB)
+  instead of a 622 MB f32 matrix.
 - The browser caps total context at **512 tokens** by default, including prompt
   and output. Reserve output space and use short histories. An explicit SDK
   `contextLength` (or `FlareEngine.load_with_context`) replaces this default,
@@ -66,11 +66,10 @@ Use Q8_0 there.
   Native callers should also override `max_seq_len` before constructing a model;
   validation uses 256. A 512-position f32 KV cache alone is 112 MiB.
 - The model download is **639,446,688 bytes** (639 MB / 610 MiB), plus the
-  tokenizer. Expect several GB of free memory: parsing, JS download bytes,
-  dequantized embeddings and WASM allocations exceed the file size. Measured
-  WASM linear-memory capacity reached 2,352,087,040 bytes (2.19 GiB) in the
-  reference worker, including the Q8_0 output head; that excludes
-  JS buffers and browser overhead and is not a peak process-memory measurement.
+  tokenizer. Measured WASM linear memory after loading is 1,084,948,480 bytes
+  (1.01 GiB); it was 2.19 GiB up to 0.5.0. That excludes JS buffers and browser
+  overhead and is not a peak process-memory measurement. Without `cache: true`
+  the SDK also holds the downloaded file in memory while loading.
   Cache Storage is optional and needs additional disk space. Mobile devices
   and low-memory tabs have not been validated.
 - WebGPU execution is **experimental**; ask for it with `backend: 'webgpu'`. The

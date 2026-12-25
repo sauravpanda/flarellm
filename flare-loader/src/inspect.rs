@@ -15,8 +15,8 @@ use std::io::{Cursor, ErrorKind};
 
 use flare_core::config::Architecture;
 use flare_core::memory::{
-    estimate_peak_memory, format_bytes_u64, max_fitting_context, GpuPlanInput, KvDtype, ModelShape,
-    PeakMemoryEstimate, PeakMemoryInput,
+    estimate_peak_memory, format_bytes_u64, kv_cache_bytes, max_fitting_context, GpuPlanInput,
+    KvDtype, ModelShape, PeakMemoryEstimate, PeakMemoryInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -440,16 +440,10 @@ fn tensor_elements(t: &TensorInfo) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Key/value sets the engine keeps, or `None` when the file has no usable
-/// configuration. One per layer, times the loops of a model such as Nanbeige
-/// that runs its layers more than once.
-pub fn kv_layers(gguf: &GgufFile) -> Option<u64> {
-    let config = gguf.to_model_config().ok()?;
-    let layers = match config.architecture {
-        Architecture::Nanbeige => crate::arch::nanbeige::kv_layers(gguf).ok()?,
-        _ => config.num_layers,
-    };
-    Some(layers as u64)
+/// Bytes of state a model with its own graph keeps after `tokens` tokens. `None`
+/// for other models, whose K/V size follows from their configuration.
+pub fn own_state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, GgufError> {
+    crate::arch::state_bytes(gguf, tokens)
 }
 
 fn build_report(
@@ -460,6 +454,12 @@ fn build_report(
     let mut warnings = Vec::new();
     let browser = options.target == Target::Browser;
 
+    // Set when the model runs on its own graph, which names its packed tensors.
+    let own_packed = crate::arch::packed_tensors(gguf).ok().flatten();
+    let is_matmul = |name: &str| match &own_packed {
+        Some(packed) => packed.contains(name),
+        None => is_matmul(name),
+    };
     // Tensor table: validate bounds and tally formats.
     let mut names = HashSet::with_capacity(gguf.tensors.len());
     let mut by_format: BTreeMap<String, FormatUsage> = BTreeMap::new();
@@ -470,6 +470,7 @@ fn build_report(
     let mut raw_bytes = 0u64;
     let mut f32_bytes = 0u64;
     let mut largest_raw = 0u64;
+    let mut largest_tensor = 0u64;
     let mut embedding_f32 = 0u64;
     let mut has_output = false;
     let mut cpu = BackendSupport::new();
@@ -492,6 +493,7 @@ fn build_report(
                 GgufError::InvalidFormat(format!("tensor {} offset overflows", t.name))
             })?;
         data_end = data_end.max(end);
+        largest_tensor = largest_tensor.max(bytes);
         let elements = tensor_elements(t);
         parameters = parameters.saturating_add(elements);
         let label = format_name(t.dtype);
@@ -535,7 +537,7 @@ fn build_report(
             }
         }
     }
-    if !has_output {
+    if !has_output && own_packed.is_none() {
         // Tied head: the loader clones the embedding.
         f32_bytes = f32_bytes.saturating_add(embedding_f32);
     }
@@ -642,20 +644,35 @@ fn build_report(
         }
     }
 
-    // A model with its own graph also keeps its embedding and output layer
-    // packed, on every target, and copies nothing for a tied output.
-    if let Ok(Some(packed)) = crate::arch::packed_tensors(gguf) {
-        (resident_raw_bytes, f32_bytes) = (0, 0);
-        for t in &gguf.tensors {
-            let (total, bytes) = if !packed.contains(&t.name) {
-                (&mut f32_bytes, tensor_elements(t).saturating_mul(4))
-            } else if crate::gguf::has_cpu_kernel(t.dtype) {
-                (&mut resident_raw_bytes, tensor_bytes(t).unwrap_or(0))
+    // A graph's own packed tensors, its embedding included, are counted above.
+    if browser && own_packed.is_none() {
+        // `ZeroCopyWeights::into_model`: packed tables, and a Q8_0 or Q4_K head
+        // that shares the bytes of a tied embedding when the format allows.
+        let packed = |name: &str| {
+            gguf.find_tensor(name)
+                .filter(|t| crate::gguf::can_keep_vocab_packed(t))
+        };
+        let fast_head = |t: &TensorInfo| matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::Q4K);
+        let as_q8_0 = |t: &TensorInfo| (tensor_elements(t) / 32).saturating_mul(34);
+        let as_f32 = |t: &TensorInfo| tensor_elements(t).saturating_mul(4);
+        if let Some(embedding) = packed("token_embd.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+            resident_raw_bytes =
+                resident_raw_bytes.saturating_add(tensor_bytes(embedding).unwrap_or(0));
+            if !has_output {
+                f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+                if !fast_head(embedding) {
+                    resident_raw_bytes = resident_raw_bytes.saturating_add(as_q8_0(embedding));
+                }
+            }
+        }
+        if let Some(output) = packed("output.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(output));
+            resident_raw_bytes = resident_raw_bytes.saturating_add(if fast_head(output) {
+                tensor_bytes(output).unwrap_or(0)
             } else {
-                let q8_0 = (tensor_elements(t) / 32).saturating_mul(34);
-                (&mut resident_raw_bytes, q8_0)
-            };
-            *total = total.saturating_add(bytes);
+                as_q8_0(output)
+            });
         }
     }
 
@@ -682,6 +699,27 @@ fn build_report(
     };
     let architecture_supported = config.is_some();
     if let Some(config) = &config {
+        if own_packed.is_some() {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                format!(
+                    "{:?} WebGPU execution is unsupported; select backend: cpu",
+                    config.architecture
+                ),
+            );
+        }
+        if config.architecture == Architecture::Lfm3 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "LFM3 was checked with a small reference model, not with the official weights",
+            );
+        }
+        if config.architecture == Architecture::Nanbeige {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "Nanbeige was checked with small reference models, not with the official weights",
+            );
+        }
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -696,21 +734,9 @@ fn build_report(
         }
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
-                SupportLevel::Unsupported,
-                "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
+                SupportLevel::Experimental,
+                "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
             );
-        }
-        if config.architecture == Architecture::Nanbeige {
-            webgpu.downgrade(
-                SupportLevel::Unsupported,
-                "Nanbeige WebGPU execution is unsupported; select backend: cpu",
-            );
-            if browser {
-                cpu.downgrade(
-                    SupportLevel::Experimental,
-                    "Nanbeige is not covered by browser tests",
-                );
-            }
         }
         if config.moe {
             cpu.downgrade(
@@ -762,7 +788,10 @@ fn build_report(
             if browser
                 && matches!(
                     c.architecture,
-                    Architecture::Qwen3 | Architecture::Granite | Architecture::Nanbeige
+                    Architecture::Qwen3
+                        | Architecture::Granite
+                        | Architecture::Lfm3
+                        | Architecture::Nanbeige
                 )
             {
                 ctx.min(512)
@@ -810,21 +839,34 @@ fn build_report(
                 .unwrap_or(WEBGPU_DEFAULT_MAX_BUFFER),
             budget_bytes: options.gpu_budget_bytes,
         });
+        let mut shape = ModelShape {
+            num_layers: dims.layers,
+            num_heads: dims.heads,
+            num_kv_heads: dims.kv_heads,
+            head_dim: dims.head_dim,
+            hidden_dim: dims.hidden,
+            intermediate_dim: dims.feed_forward,
+            vocab_size: dims.vocab,
+        };
+        let mut kv_dtype = options.kv_dtype.unwrap_or(KvDtype::F32);
+        if let Some(state) = crate::arch::state_bytes(gguf, estimated)? {
+            // The estimator counts full K/V layers: use as many as hold the state.
+            kv_dtype = KvDtype::F32;
+            shape.num_layers = 1;
+            shape.num_layers = state.div_ceil(kv_cache_bytes(&shape, estimated, kv_dtype).max(1));
+        }
         let input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
-            shape: ModelShape {
-                num_layers: kv_layers(gguf).unwrap_or(dims.layers),
-                num_heads: dims.heads,
-                num_kv_heads: dims.kv_heads,
-                head_dim: dims.head_dim,
-                hidden_dim: dims.hidden,
-                intermediate_dim: dims.feed_forward,
-                vocab_size: dims.vocab,
+            load_bytes: if browser {
+                largest_tensor.saturating_add(gguf.tensor_data_offset)
+            } else {
+                file_bytes
             },
+            shape,
             context_len: estimated,
-            kv_dtype: options.kv_dtype.unwrap_or(KvDtype::F32),
+            kv_dtype,
             staging_copies: options.staging_copies.unwrap_or(1),
             budget_bytes: options.budget_bytes.unwrap_or(default_budget),
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),

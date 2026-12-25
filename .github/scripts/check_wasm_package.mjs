@@ -30,6 +30,10 @@ try {
   await cp(join(source, '../flare-core/tests/fixtures/tokenizer'), join(consumer, 'tokenizer-parity'), { recursive: true });
   await cp(join(source, 'tests/browser/rope-reference.mjs'), join(consumer, 'rope-reference.mjs'));
   await cp(join(source, 'tests/browser/layer-formats.mjs'), join(consumer, 'layer-formats.mjs'));
+  await cp(join(source, 'tests/browser/lfm3-reference.mjs'), join(consumer, 'lfm3-reference.mjs'));
+  await cp(join(source, '../flare-loader/tests/fixtures/lfm3'), join(consumer, 'lfm3-reference'), { recursive: true });
+  await cp(join(source, 'tests/browser/nanbeige-reference.mjs'), join(consumer, 'nanbeige-reference.mjs'));
+  await cp(join(source, '../flare-loader/tests/fixtures/nanbeige'), join(consumer, 'nanbeige-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/rope'), join(consumer, 'rope-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/qwen3'), join(consumer, 'qwen3-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/granite'), join(consumer, 'granite-reference'), { recursive: true });

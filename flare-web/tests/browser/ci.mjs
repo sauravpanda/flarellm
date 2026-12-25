@@ -33,6 +33,14 @@ const layerFormats = () => new Promise((resolve, reject) => {
   worker.onerror = event => { finish(); reject(new Error(event.message)); };
   worker.postMessage({});
 });
+const cpuOnlyReference = (name, gpu) => new Promise((resolve, reject) => {
+  const worker = new Worker(`./${name}-reference.mjs`, { type: 'module' });
+  const timer = setTimeout(() => { worker.terminate(); reject(new Error(`${name} reference timed out`)); }, 120000);
+  const finish = () => { clearTimeout(timer); worker.terminate(); };
+  worker.onmessage = ({ data }) => { finish(); data.passed ? resolve(data) : reject(new Error(JSON.stringify(data))); };
+  worker.onerror = event => { finish(); reject(new Error(event.message)); };
+  worker.postMessage({ gpu });
+});
 const opfsProbe = () => new Promise(resolve => {
   const worker = new Worker('./opfs-probe.mjs', { type: 'module' });
   const timer = setTimeout(() => { worker.terminate(); resolve({ usable: false, reason: 'OPFS probe timed out' }); }, 30000);
@@ -96,6 +104,8 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Granite logits, attention scale and load paths', await ropeRun(gpu, false, false, true));
     record('independent Qwen2 logits, Q/K/V biases, tied output and load paths', await ropeRun(gpu, false, false, false, true));
     record('independent Q4_K_M (Q4_K + Q6_K) logits, RoPE factors, load paths and SDK generation', await ropeRun(gpu, false, false, false, false, true));
+    record('independent LFM3 logits, sliding window, prompt chunks and load paths', await cpuOnlyReference('lfm3', gpu));
+    record('independent Nanbeige logits, looped layers, prompt chunks and load paths', await cpuOnlyReference('nanbeige', gpu));
     if (!gpu) record('F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats());
     record('CPU logits do not depend on the prompt chunk size', {
       longestPrompts: [await chunkSizes('/decision-fixture.gguf'), await chunkSizes('/rope-reference/gqa.gguf'), await chunkSizes('/q4km-reference/gqa.gguf')] });

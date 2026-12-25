@@ -76,6 +76,9 @@ pub enum Architecture {
     /// attention scale. Embedding/residual/logit multipliers other than 1 are
     /// rejected at load time.
     Granite,
+    /// Liquid LFM3 text models: short convolutions plus full and sliding-window
+    /// attention, on their own graph ([`crate::arch::lfm3`]).
+    Lfm3,
     /// Nanbeige 4.x, whose layers run more than once
     /// ([`crate::arch::nanbeige`]).
     Nanbeige,

@@ -231,8 +231,12 @@ pub struct PeakMemoryInput {
     pub file_bytes: u64,
     /// Quantized weights retained as raw bytes after load.
     pub resident_raw_bytes: u64,
-    /// Tensors dequantized to f32 at load (embeddings, norms, output head).
+    /// Tensors dequantized to f32 at load (norms, and vocabulary tables that
+    /// cannot stay packed).
     pub resident_f32_bytes: u64,
+    /// Most bytes of the file held in WASM memory at once while loading: the
+    /// largest tensor plus the header when tensors are loaded one at a time.
+    pub load_bytes: u64,
     pub shape: ModelShape,
     pub context_len: u64,
     pub kv_dtype: KvDtype,
@@ -313,10 +317,9 @@ pub fn estimate_peak_memory(input: &PeakMemoryInput) -> PeakMemoryEstimate {
         .saturating_add(input.resident_f32_bytes);
     let kv = kv_cache_bytes(&input.shape, input.context_len, input.kv_dtype);
     let activations = activation_bytes(&input.shape, input.context_len);
-    // The engine receives a copy of the file in linear memory and keeps it
-    // until load returns, after the model (and its KV cache) is constructed.
+    // Counted on top of the finished model, which is on the safe side.
     let wasm_peak = input
-        .file_bytes
+        .load_bytes
         .saturating_add(weights_bytes)
         .saturating_add(kv)
         .saturating_add(activations);
@@ -331,10 +334,11 @@ pub fn estimate_peak_memory(input: &PeakMemoryInput) -> PeakMemoryEstimate {
             "KV cache is {:?} for {} tokens, preallocated at load",
             input.kv_dtype, input.context_len
         ),
-        "Layer matrices stay quantized; embeddings, norms and the output head are dequantized to f32 (tied heads are copied)".into(),
+        "Layer matrices and vocabulary tables stay quantized where a CPU kernel reads them; norms are f32".into(),
         format!(
-            "The file is held {} time(s) outside WASM during load and copied once into WASM memory",
-            input.staging_copies
+            "The file is held {} time(s) outside WASM during load; at most {} of it is in WASM memory at once",
+            input.staging_copies,
+            format_bytes_u64(input.load_bytes)
         ),
         "WASM linear memory never shrinks, so the load peak is also its steady-state size".into(),
         "Allocator fragmentation, the JS engine and browser overhead are not included".into(),
@@ -623,6 +627,7 @@ mod tests {
             file_bytes: 100 << 20,
             resident_raw_bytes: 80 << 20,
             resident_f32_bytes: 40 << 20,
+            load_bytes: 100 << 20,
             shape: ModelShape {
                 num_layers: 30,
                 num_heads: 9,
