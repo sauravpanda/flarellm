@@ -3,7 +3,7 @@
 Flare runs the official **ibm-granite/granite-4.2-3b Q8_0 GGUF on native CPU**,
 using its original `tokenizer.json`. Greedy output matches a pinned llama.cpp
 reference. WASM and WebGPU run the same architecture code, verified on a small
-fixture. The 3B model itself does not fit in browser memory (see below).
+fixture. The 3B model itself has not been run in a browser (see below).
 
 ```rust
 use flare_core::{chat::{ChatMessage, ChatTemplate, Role}, model::Model, tokenizer::{BpeTokenizer, Tokenizer}};
@@ -70,10 +70,12 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
   not finish the fixture within the CI timeout on software WebGPU). Native
   GPU keeps the per-op path, which no test covers.
 - **Browser:** the browser context is capped at 512 tokens, as for Qwen3.
-  Preflight estimates a peak of 12.4 GB for Q8_0 and 7.9 GB for Q4_K_M,
-  above the 4 GiB WASM ceiling, and reports that neither fits (`memory.fits`
-  is false, and the recommendation is to choose a smaller model). No smaller Granite 4.2 dense
-  model exists today. WASM correctness is covered by the fixture in browser CI.
+  Q4_K_M needs about 2.6 GB of WASM memory, below the 4 GiB ceiling, so the SDK
+  accepts it. This was measured in Chromium with a stand-in file that has the
+  real header and tensor sizes but filler weights; **the real 3B model has not
+  been run in a browser yet**. The stand-in wrote about 4 tokens per second on a
+  busy M1 Max (CPU). `memory.fits` stays false, because it compares with a
+  cautious 2 GiB budget. WASM correctness is covered by the fixture in browser CI.
 
 ## Reference results
 

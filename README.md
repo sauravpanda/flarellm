@@ -132,8 +132,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     runner on WASM CPU. In the browser `init_gpu()` returns false and the SDK
     rejects `backend: 'webgpu'` for Granite. The official
     Granite 4.2 3B Q8_0 is an opt-in native test (`GRANITE_GGUF`): 19 greedy
-    decisions match llama.cpp. At 3B it does not fit browser memory, and
-    preflight says so. Its attention scale disables resident GPU decode; native
+    decisions match llama.cpp. The real 3B model has not been run in a
+    browser; its Q4_K_M should need about 2.6 GB there. Its attention scale disables resident GPU decode; native
     GPU keeps the untested per-op path. See [GRANITE.md](GRANITE.md).
 16. `flare-loader/tests/qwen2.rs` checks a Qwen2-convention fixture (Q/K/V
     biases, tied output, split-half RoPE) against 16 steps of pinned llama.cpp
@@ -546,9 +546,10 @@ and imported as `flare_core` and so on.
 
 ### Memory requirements (estimates)
 
-Approximate weight sizes, not measurements. Browser loading needs extra memory
-for download buffers and dequantized embeddings. The measured Qwen3-0.6B WASM
-heap reached 2.19 GiB for a 639 MB file ([QWEN3.md](QWEN3.md)).
+Approximate weight sizes, not measurements. In the browser the measured WASM
+heap after loading Qwen3-0.6B is 1.08 GB for the 639 MB Q8_0 file and 0.70 GB for
+Q4_K_M ([QWEN3.md](QWEN3.md)). Without the model cache, the SDK also holds the
+downloaded file in memory while loading.
 
 | Model | Q8_0 | Q4_K | KV cache (2K) |
 |---|---|---|---|

@@ -458,6 +458,7 @@ fn build_report(
     let mut raw_bytes = 0u64;
     let mut f32_bytes = 0u64;
     let mut largest_raw = 0u64;
+    let mut largest_tensor = 0u64;
     let mut embedding_f32 = 0u64;
     let mut has_output = false;
     let mut cpu = BackendSupport::new();
@@ -480,6 +481,7 @@ fn build_report(
                 GgufError::InvalidFormat(format!("tensor {} offset overflows", t.name))
             })?;
         data_end = data_end.max(end);
+        largest_tensor = largest_tensor.max(bytes);
         let elements = tensor_elements(t);
         parameters = parameters.saturating_add(elements);
         let label = format_name(t.dtype);
@@ -630,6 +632,37 @@ fn build_report(
         }
     }
 
+    if browser {
+        // `ZeroCopyWeights::into_model`: packed tables, and a Q8_0 or Q4_K head
+        // that shares the bytes of a tied embedding when the format allows.
+        let packed = |name: &str| {
+            gguf.find_tensor(name)
+                .filter(|t| crate::gguf::can_keep_vocab_packed(t))
+        };
+        let fast_head = |t: &TensorInfo| matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::Q4K);
+        let as_q8_0 = |t: &TensorInfo| (tensor_elements(t) / 32).saturating_mul(34);
+        let as_f32 = |t: &TensorInfo| tensor_elements(t).saturating_mul(4);
+        if let Some(embedding) = packed("token_embd.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+            resident_raw_bytes =
+                resident_raw_bytes.saturating_add(tensor_bytes(embedding).unwrap_or(0));
+            if !has_output {
+                f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+                if !fast_head(embedding) {
+                    resident_raw_bytes = resident_raw_bytes.saturating_add(as_q8_0(embedding));
+                }
+            }
+        }
+        if let Some(output) = packed("output.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(output));
+            resident_raw_bytes = resident_raw_bytes.saturating_add(if fast_head(output) {
+                tensor_bytes(output).unwrap_or(0)
+            } else {
+                as_q8_0(output)
+            });
+        }
+    }
+
     // Architecture and engine config.
     let architecture = gguf.architecture().map(str::to_string);
     let prefix = architecture.as_deref().unwrap_or("").to_lowercase();
@@ -768,6 +801,11 @@ fn build_report(
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
+            load_bytes: if browser {
+                largest_tensor.saturating_add(gguf.tensor_data_offset)
+            } else {
+                file_bytes
+            },
             shape: ModelShape {
                 num_layers: dims.layers,
                 num_heads: dims.heads,

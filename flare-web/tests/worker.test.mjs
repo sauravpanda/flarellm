@@ -35,8 +35,16 @@ function worker(overrides = {}, { header = report(), loads = [] } = {}) {
     self, TextDecoder, Uint8Array, Uint32Array, Response, JSON, MessageChannel, setTimeout, performance, URL,
     wasmManifest: { size: 2, sha256: sha256Hex(new Uint8Array([1, 2])) }, sha256Hex, OpfsModelStore: models.OpfsModelStore,
     init: async () => {}, device_info: () => '{"webgpu":true}',
-    FlareEngine: { load: bytes => { loads.push(['load', bytes]); return engine; },
-      load_with_context: (bytes, context) => { loads.push(['load_with_context', bytes, context]); return engine; } },
+    Blob,
+    // One tensor that covers the whole two-byte file.
+    FlareEngine: {
+      begin_load: header => context.FlareEngine.begin_load_with_context(header),
+      begin_load_with_context: (header, contextLength) => {
+        const parts = [];
+        return { total_tensors: header.length, tensor_byte_offset: i => i, tensor_byte_length: () => 1,
+          load_tensor: (i, bytes) => parts.push(...bytes), free() {},
+          finalize: () => { loads.push([contextLength ? 'load_with_context' : 'load', parts, contextLength]); return engine; } };
+      } },
     FlareError, ModelManager: models.ModelManager, assertLoadable: models.assertLoadable,
     inspectGguf: models.inspectGguf, opfsAvailable: () => false,
     isQuotaError: models.isQuotaError, networkError: models.networkError, readModel: models.readModel,
@@ -195,7 +203,11 @@ test('a model the browser will not store still loads, verified, and reports why'
   for (const estimate of [roomy, none]) {
     const { w, stores } = fullStorage({ model: true }, { estimate, files });
     const loads = [];
-    w.context.FlareEngine.load = bytes => { loads.push([...bytes]); return w.engine; };
+    const begin = w.context.FlareEngine.begin_load_with_context;
+    w.context.FlareEngine.begin_load_with_context = header => {
+      const loader = begin(header), parts = [];
+      return { ...loader, load_tensor: (i, bytes) => parts.push(...bytes), finalize: () => { loads.push(parts); return w.engine; } };
+    };
     await w.send('init');
     await w.send('load', { modelUrl: 'https://x.test/m.gguf', manifest, cache: true, preflight: false });
     const last = w.messages.at(-1);

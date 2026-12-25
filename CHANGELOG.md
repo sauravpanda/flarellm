@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Loading a model in the browser takes less than half the WASM memory: Qwen3-0.6B Q8_0
+  goes from 2,353 to 1,085 MB, its Q4_K_M from 1,596 to 696 MB and SmolLM2-135M from
+  506 to 248 MB. The SDK reads one tensor at a time instead of copying the whole file
+  into WASM, and the token embedding and output layer stay packed. Replies are the same.
+  A tied Q4_K embedding is now used as the output layer directly instead of being
+  rounded to Q8_0. The preflight estimate follows, so larger models pass.
+- `FlareEngine.load` also keeps these tables packed. New: `begin_load_with_context`.
+
 ## [@sauravpanda/flare 0.5.0]
 
 Prompts and Qwen3 now run on the GPU, 4-bit models are faster in WASM, and
