@@ -472,10 +472,10 @@ fn rotate(data: &mut [f32], row_len: usize, head_dim: usize, rotations: &[(f32, 
         .zip(rotations.chunks_exact(pairs))
     {
         for head in row.chunks_exact_mut(head_dim) {
-            for (pair, &(cos, sin)) in head.chunks_exact_mut(2).zip(rotation) {
-                let (a, b) = (pair[0], pair[1]);
-                pair[0] = a * cos - b * sin;
-                pair[1] = a * sin + b * cos;
+            for (i, &(cos, sin)) in rotation.iter().enumerate() {
+                let (a, b) = (head[2 * i], head[2 * i + 1]);
+                head[2 * i] = a * cos - b * sin;
+                head[2 * i + 1] = a * sin + b * cos;
             }
         }
     }
