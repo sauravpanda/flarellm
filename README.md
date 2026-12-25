@@ -12,10 +12,10 @@ Both targets share the WGSL shaders, quantization kernels and inference pipeline
 
 **[→ Try the live browser demo](https://sauravpanda.github.io/flarellm/)** · **[npm: @sauravpanda/flare](https://www.npmjs.com/package/@sauravpanda/flare)**
 
-> **Status.** The worker-based browser SDK described below is on `main` but is
-> **not yet in a published npm release**. `@sauravpanda/flare@0.2.21` on npm
-> exports only the low-level WASM bindings. Build the package from source (see
-> [Quick start](#quick-start)) until the next release ([#447](../../issues/447)).
+> **Status.** The worker-based browser SDK described below needs
+> **`@sauravpanda/flare` 0.4.0 or later**. Versions up to 0.2.21 export only the
+> low-level WASM bindings. If npm does not list 0.4.0 yet, build the package
+> from source (see [Quick start](#quick-start)).
 > See the [support matrix](#support-matrix) for what is tested, and
 > [`docs/release-status.md`](docs/release-status.md) for release tracking.
 
@@ -299,7 +299,13 @@ Each item states its level of verification. See the [support matrix](#support-ma
 
 ## Quick start
 
-### Browser SDK (build from source)
+### Browser SDK
+
+```bash
+npm install @sauravpanda/flare   # 0.4.0 or later
+```
+
+Or build it from source and try the demo:
 
 ```bash
 git clone https://github.com/sauravpanda/flarellm
@@ -311,8 +317,8 @@ python3 -m http.server 8000
 ```
 
 Requires Rust with the `wasm32-unknown-unknown` target, `wasm-pack` and Node 18+.
-To use the SDK from your own app, run `npm pack` in `flare-web` and install the
-tarball. Serve `dist/` and `pkg/` with their relative paths intact.
+To use a source build in your own app, run `npm pack` in `flare-web` and install
+the tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 
 ```js
 import { Flare } from '@sauravpanda/flare';
