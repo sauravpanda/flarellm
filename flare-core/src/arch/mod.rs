@@ -6,10 +6,13 @@
 //! and routes every full forward pass to the graph, so generation, context
 //! reuse and the browser SDK work without knowing the architecture.
 //!
-//! These models run on the CPU: [`crate::model::Model::set_backend`] keeps the
-//! CPU backend, layer skipping is unavailable and LoRA adapters are refused.
+//! These models run on the CPU, and on a GPU when the graph describes itself
+//! with [`ArchGraph::gpu_graph`]; otherwise [`crate::model::Model::set_backend`]
+//! keeps the CPU backend. Layer skipping is unavailable and LoRA adapters are
+//! refused.
 
 pub mod gemma4;
+pub mod gpu;
 pub mod lfm3;
 pub mod nanbeige;
 pub mod qwen35;
@@ -44,6 +47,18 @@ pub trait ArchGraph: Send + Sync {
 
     /// Bytes of state currently allocated.
     fn state_bytes(&self) -> u64;
+
+    /// The same graph for a GPU backend, which then keeps the state; `None`
+    /// when the model runs on the CPU only. Called after `allocate`.
+    fn gpu_graph(&self) -> Option<gpu::GpuGraph<'_>> {
+        None
+    }
+
+    /// Input rows of the GPU graph, usually the token embeddings. Required with
+    /// [`Self::gpu_graph`].
+    fn gpu_input(&self, _tokens: &[u32]) -> Vec<f32> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

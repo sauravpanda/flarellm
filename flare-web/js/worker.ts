@@ -255,13 +255,11 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
           throw new Error(architecture === 'qwen2'
             ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
-            : architecture === 'lfm3'
-              ? 'LFM3 WebGPU execution is unsupported; select backend: cpu'
-              : architecture === 'nanbeige'
-                ? 'Nanbeige WebGPU execution is unsupported; select backend: cpu'
-                : architecture === 'qwen35'
-                  ? 'Qwen3.5 WebGPU execution is unsupported; select backend: cpu'
-                  : 'WebGPU initialization failed');
+            : architecture === 'nanbeige'
+              ? 'Nanbeige WebGPU execution is unsupported; select backend: cpu'
+              : architecture === 'qwen35'
+                ? 'Qwen3.5 WebGPU execution is unsupported; select backend: cpu'
+                : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Failures other than lack of room surface to callers.
         if (cache && bytes && source === 'network') {

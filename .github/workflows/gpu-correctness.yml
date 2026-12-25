@@ -6,16 +6,19 @@ on:
     paths:
       - '.github/workflows/gpu-correctness.yml'
       - '.github/scripts/run_gpu_tests.py'
+      - 'flare-core/src/arch/**'
       - 'flare-core/src/model.rs'
       - 'flare-gpu/**'
       - 'flare-loader/src/quantize.rs'
       - 'flare-loader/src/rope_layout.rs'
       - 'flare-loader/tests/fixtures/granite/**'
+      - 'flare-loader/tests/fixtures/lfm3/**'
       - 'flare-loader/tests/fixtures/q4km/**'
       - 'flare-loader/tests/fixtures/qwen3/**'
       - 'flare-loader/tests/fixtures/rope/**'
       - 'flare-web/src/lib.rs'
       - 'flare-web/tests/browser/gpu-regression.mjs'
+      - 'flare-web/tests/browser/lfm3-reference.mjs'
       - 'flare-web/tests/browser/rope-reference.mjs'
   workflow_dispatch:
   schedule:

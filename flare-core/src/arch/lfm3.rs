@@ -1,4 +1,4 @@
-//! Liquid LFM3 (text only) on the CPU.
+//! Liquid LFM3 (text only): the CPU graph, and its description for a GPU.
 //!
 //! Written from the graph in llama.cpp `b8cf501a3b19f7c474770e1af8dc87d58af4f9de`
 //! (`src/models/lfm3.cpp`, `src/models/lfm-base.cpp`) and checked against its
@@ -18,12 +18,13 @@
 //! The convolution and window states only move forward, so a context can be
 //! continued or restarted, but not cut back.
 
+use super::gpu::{GpuAttention, GpuGraph, GpuMatrix, GpuOp};
 use super::ArchGraph;
 use crate::attention::{causal_attention, AttentionShape};
 use crate::error::ModelError;
 use crate::model::{
     apply_rope_with_table, dequant_packed_row_into, matvec_into, output_matvec, packed_row_bytes,
-    rmsnorm_into, silu_mul_into, ComputeBackend, CpuBackend, RawWeight, RopeTable,
+    rmsnorm_into, silu_mul_into, ComputeBackend, CpuBackend, GpuOutputHead, RawWeight, RopeTable,
 };
 
 /// Most tokens run through the layers at once; bounds temporary memory.
@@ -122,6 +123,15 @@ impl Lfm3Config {
         self.num_kv_heads * self.head_dim
     }
 
+    /// Tokens an attention query sees, itself included.
+    fn window(&self, sliding: bool) -> usize {
+        if sliding {
+            self.sliding_window.min(self.max_seq_len)
+        } else {
+            self.max_seq_len
+        }
+    }
+
     /// Most bytes of convolution and attention state `tokens` tokens can take,
     /// including the room kept for the next ones.
     pub fn state_bytes(&self, tokens: usize) -> u64 {
@@ -208,6 +218,17 @@ impl Lfm3Matrix {
                 let bytes = raw.data.len() / raw.num_rows;
                 dequant_packed_row_into(raw.format, &raw.data[row * bytes..][..bytes], out);
             }
+        }
+    }
+
+    fn for_gpu(&self) -> GpuMatrix<'_> {
+        match self {
+            Self::Packed(raw) => GpuMatrix::Packed(raw),
+            Self::Dense { data, rows, cols } => GpuMatrix::Dense {
+                data,
+                rows: *rows,
+                cols: *cols,
+            },
         }
     }
 
@@ -314,13 +335,19 @@ impl Lfm3Model {
         &self.config
     }
 
-    /// Run tokens through every layer; returns their hidden states.
-    fn run(&mut self, tokens: &[u32]) -> Vec<f32> {
-        let (c, n) = (&self.config, tokens.len());
-        let mut x = vec![0.0; n * c.hidden_dim];
-        for (&token, row) in tokens.iter().zip(x.chunks_exact_mut(c.hidden_dim)) {
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let dim = self.config.hidden_dim;
+        let mut x = vec![0.0; tokens.len() * dim];
+        for (&token, row) in tokens.iter().zip(x.chunks_exact_mut(dim)) {
             self.weights.token_embedding.row_into(token as usize, row);
         }
+        x
+    }
+
+    /// Run tokens through every layer; returns their hidden states.
+    fn run(&mut self, tokens: &[u32]) -> Vec<f32> {
+        let mut x = self.embed(tokens);
+        let (c, n) = (&self.config, tokens.len());
         for ((layer, state), kind) in self
             .weights
             .layers
@@ -433,6 +460,129 @@ impl ArchGraph for Lfm3Model {
         };
         let floats = self.state.iter().map(floats).sum::<usize>();
         floats as u64 * std::mem::size_of::<f32>() as u64
+    }
+
+    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
+        self.embed(tokens)
+    }
+
+    fn gpu_graph(&self) -> Option<GpuGraph<'_>> {
+        let (c, w) = (&self.config, &self.weights);
+        let eps = c.norm_eps;
+        let head = match w.output.as_ref().unwrap_or(&w.token_embedding) {
+            Lfm3Matrix::Packed(raw) => GpuOutputHead::Packed(raw),
+            Lfm3Matrix::Dense { data, .. } => GpuOutputHead::F32(data),
+        };
+        let mut g = GpuGraph::new(c.hidden_dim, &w.output_norm, eps, head);
+        // Intermediate buffers, shared by all layers; `x` is the residual stream.
+        let x = g.hidden;
+        let normed = g.scratch(c.hidden_dim);
+        let y = g.scratch(c.hidden_dim);
+        let projected = g.scratch(3 * c.hidden_dim);
+        let [q, q_normed] = [0; 2].map(|_| g.scratch(c.q_dim()));
+        let [k, k_normed, v] = [0; 3].map(|_| g.scratch(c.kv_dim()));
+        let head_gates = g.scratch(c.num_heads);
+        let [gate, up, mixed] = [0; 3].map(|_| g.scratch(c.intermediate_dim));
+        let freqs_full = g.vector(self.rope_full.inv_freqs());
+        let freqs_sliding = g.vector(self.rope_sliding.inv_freqs());
+        // `x += y`, normalized first in a file with post norms.
+        let residual = |g: &mut GpuGraph<'_>, post_norm| {
+            let input = match post_norm {
+                Some(weight) => {
+                    g.ops.push(GpuOp::RmsNorm {
+                        weight,
+                        input: y,
+                        output: normed,
+                        eps,
+                    });
+                    normed
+                }
+                None => y,
+            };
+            g.ops.push(GpuOp::Add { input, data: x });
+        };
+
+        for (layer, &kind) in w.layers.iter().zip(&c.layers) {
+            g.rms_norm(&layer.operator_norm, x, normed, eps);
+            match &layer.operator {
+                Lfm3Operator::ShortConv {
+                    in_proj,
+                    out_proj,
+                    conv,
+                } => {
+                    g.mat_mul(in_proj.for_gpu(), normed, projected);
+                    let kernel = g.vector(conv);
+                    let state = g.state(c.conv_kernel - 1, c.hidden_dim, false);
+                    g.ops.push(GpuOp::ShortConv {
+                        input: projected,
+                        kernel,
+                        state,
+                        output: normed,
+                    });
+                    g.mat_mul(out_proj.for_gpu(), normed, y);
+                }
+                Lfm3Operator::Attention {
+                    q: wq,
+                    k: wk,
+                    v: wv,
+                    out,
+                    gate: head_gate,
+                    q_norm,
+                    k_norm,
+                } => {
+                    let sliding = kind == Lfm3LayerKind::SlidingAttention;
+                    let inv_freqs = if sliding { freqs_sliding } else { freqs_full };
+                    g.mat_mul(wq.for_gpu(), normed, q);
+                    g.mat_mul(wk.for_gpu(), normed, k);
+                    g.mat_mul(wv.for_gpu(), normed, v);
+                    g.mat_mul(head_gate.for_gpu(), normed, head_gates);
+                    for (norm, input, output) in [(q_norm, q, q_normed), (k_norm, k, k_normed)] {
+                        g.rms_norm(norm, input, output, eps);
+                        let data = output;
+                        g.ops.push(GpuOp::Rope { inv_freqs, data });
+                    }
+                    let window = c.window(sliding);
+                    let rows = GpuGraph::window_rows(window, c.max_seq_len);
+                    let [keys, values] = [k_normed, v].map(|input| {
+                        let state = g.state(rows, c.kv_dim(), true);
+                        g.ops.push(GpuOp::Append { input, state });
+                        state
+                    });
+                    g.ops.push(GpuOp::Attention(GpuAttention {
+                        query: q_normed,
+                        keys,
+                        values,
+                        // Free again, and as wide as the result.
+                        output: q,
+                        num_heads: c.num_heads,
+                        num_kv_heads: c.num_kv_heads,
+                        head_dim: c.head_dim,
+                        window,
+                        scale: 1.0 / (c.head_dim as f32).sqrt(),
+                    }));
+                    g.ops.push(GpuOp::SigmoidGate {
+                        gate: head_gates,
+                        data: q,
+                    });
+                    g.mat_mul(out.for_gpu(), q, y);
+                }
+            }
+            let post = layer.post_norms.as_ref();
+            let post = post.map(|(operator, ffn)| (g.vector(operator), g.vector(ffn)));
+            residual(&mut g, post.map(|p| p.0));
+
+            g.rms_norm(&layer.ffn_norm, x, normed, eps);
+            g.mat_mul(layer.ffn_gate.for_gpu(), normed, gate);
+            g.mat_mul(layer.ffn_up.for_gpu(), normed, up);
+            g.ops.push(GpuOp::SiluMul {
+                gate,
+                up,
+                output: mixed,
+            });
+            g.mat_mul(layer.ffn_down.for_gpu(), mixed, y);
+            residual(&mut g, post.map(|p| p.1));
+        }
+        Some(g)
     }
 }
 
@@ -550,11 +700,7 @@ fn attention(
         head_dim,
         softcap: 0.0,
     };
-    let window = if sliding {
-        c.sliding_window.min(c.max_seq_len)
-    } else {
-        c.max_seq_len
-    };
+    let window = c.window(sliding);
     let mut y = vec![0.0; n * q_dim];
     if shape.n_kv <= window {
         causal_attention(&q, ks, vs, shape, &mut y);

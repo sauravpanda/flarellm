@@ -42,7 +42,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested, fixture only ¹⁵ | Experimental: fixture only ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
-| Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Unsupported: CPU fallback ¹⁸ | Tested, fixture only ¹⁸ | Unsupported: rejected ¹⁸ |
+| Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ |
 | Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Unsupported: CPU fallback ¹⁹ | Tested, fixture only ¹⁹ | Unsupported: rejected ¹⁹ |
 | Qwen3.5 text, 0.8B and 2B layout (Q8_0/F32) | Tested, fixture only ²⁰ | Unsupported: CPU fallback ²⁰ | Tested, Q8_0 fixture only ²⁰ | Unsupported: rejected ²⁰ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
@@ -161,11 +161,11 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     and Q8_0 (short convolutions, full and sliding attention, partial RoPE)
     against 16 steps of pinned llama.cpp logits, with prompts beyond the sliding
     window and split in several ways. The packaged browser runner repeats this on
-    WASM CPU. The official 1.7B weights were not run, only their file headers and
-    tokenizer were checked, so preflight says experimental. Models with their own
-    graph stay on the CPU: `init_gpu()` returns false and the SDK rejects
-    `backend: 'webgpu'`. The weights have a revenue-limited license. See
-    [LFM3.md](LFM3.md).
+    WASM CPU. `flare-gpu/tests/lfm3_fixture.rs` and the same browser runner check
+    prompts and decoding on WebGPU, on an Apple GPU and software adapters. The
+    official 1.7B weights were not run, only their file headers and tokenizer
+    were checked, so preflight says experimental. The weights have a
+    revenue-limited license. See [LFM3.md](LFM3.md).
 19. `flare-loader/tests/nanbeige.rs` checks two untrained Nanbeige-convention
     fixtures, one with Q8_0 layers and one with the official Q4_K_M type mix,
     against pinned llama.cpp logits and greedy tokens on native CPU in CI. The
@@ -620,7 +620,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Llama-family Q4_K_M on native CPU, matching llama.cpp, with prefill at 80–90% of the Q8_0 speed on an M1 Max ([#441](../../issues/441), #577, #582)
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
-- [x] Liquid LFM3 text architecture on native and WASM CPU, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
+- [x] Liquid LFM3 text architecture on CPU and WebGPU, native and browser, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
 - [x] Nanbeige 4.3 architecture on native and WASM CPU, tested on fixtures; the official 3B weights were not run ([survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API

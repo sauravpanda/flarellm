@@ -1,11 +1,12 @@
-// LFM3 on WASM CPU against llama.cpp, in a disposable worker. The fixture has
-// its own reference layout: see flare-loader/tests/fixtures/lfm3/README.md.
+// LFM3 on WASM CPU or WebGPU against llama.cpp, in a disposable worker. The fixture
+// has its own reference layout: see flare-loader/tests/fixtures/lfm3/README.md.
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 
 const assert = (value, message) => { if (!value) throw new Error(message); };
-// As in flare-loader/tests/lfm3.rs.
-const bounds = { 'f32.gguf': 5e-5, 'q8_0.gguf': 0.3 };
+// Reference and bound as in flare-loader/tests/lfm3.rs and flare-gpu/tests/lfm3_fixture.rs.
+const cpuModels = { 'f32.gguf': ['reference.json', 5e-5], 'q8_0.gguf': ['reference.json', 0.3] };
+const gpuModels = { 'f32.gguf': ['reference.json', 5e-3], 'q8_0.gguf': ['reference-decoded.json', 5e-3] };
 
 async function load(path, url, bytes) {
   if (path === 'bulk') return FlareEngine.load(bytes);
@@ -22,77 +23,95 @@ async function load(path, url, bytes) {
 }
 
 /** Largest logit error of a greedy run whose prompt is fed in pieces of `chunk`. */
-function run(engine, { prompt, steps }, chunk, label) {
+async function run(engine, { prompt, steps }, chunk, label) {
   let worst = 0;
   engine.reset();
   engine.begin_stream_chunked(new Uint32Array(prompt), steps.length, 0, 1, 0, 1, 0);
-  while (!engine.prefill_step(chunk)) { /* next chunk */ }
-  steps.forEach((expected, step) => {
-    const token = engine.next_token(), logits = engine.last_logits;
+  while (!await engine.prefill_step_async(chunk)) { /* next chunk */ }
+  for (const [step, expected] of steps.entries()) {
+    const token = await engine.next_token_async(), logits = engine.last_logits;
     assert(token === expected.token, `${label} step ${step}: token ${token} != ${expected.token}`);
     assert(logits.length === expected.logits.length, `${label}: vocabulary size`);
     expected.logits.forEach((value, i) => { worst = Math.max(worst, Math.abs(logits[i] - value)); });
-  });
+  }
   return worst;
 }
 
 self.onmessage = async ({ data: { gpu } }) => {
-  const result = { passed: false, paths: [] };
+  const result = { passed: false, paths: [], errors: [] };
+  let halfFloats = true, dispatches = 0;
+  if (gpu) {
+    const requestDevice = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (descriptor) {
+      if (!halfFloats) descriptor.requiredFeatures = descriptor.requiredFeatures.filter(f => f !== 'shader-f16');
+      const device = await requestDevice.call(this, descriptor);
+      device.addEventListener('uncapturederror', ({ error }) => result.errors.push(error.message));
+      return device;
+    };
+    const dispatch = GPUComputePassEncoder.prototype.dispatchWorkgroups;
+    GPUComputePassEncoder.prototype.dispatchWorkgroups = function (...args) { dispatches++; return dispatch.apply(this, args); };
+  }
   try {
     await init();
-    const { cases } = await (await fetch('/lfm3-reference/reference.json')).json();
-    for (const [model, bound] of Object.entries(bounds)) {
+    const onBackend = async engine => {
+      if (gpu) assert(await engine.init_gpu(), 'LFM3 must run on WebGPU');
+      return engine;
+    };
+    for (const [model, [reference, bound]] of Object.entries(gpu ? gpuModels : cpuModels)) {
+      const { cases } = await (await fetch(`/lfm3-reference/${reference}`)).json();
       const url = `/lfm3-reference/${model}`;
       const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
       const own = cases.filter(c => c.model === model);
       assert(own.length === 4, `${model}: reference cases`);
-      for (const path of ['bulk', 'chunked', 'progressive']) {
-        const engine = await load(path, url, bytes);
+      // The GPU gets the same weights from every load path; vary its K/V format instead.
+      for (const path of gpu ? ['bulk', 'bulk, f32 state'] : ['bulk', 'chunked', 'progressive']) {
+        halfFloats = path !== 'bulk, f32 state';
+        // Without f16 support the first run already had f32 state.
+        if (!halfFloats && !result.paths.at(-1).shaderF16) continue;
+        const engine = await onBackend(await load(gpu ? 'bulk' : path, url, bytes));
         try {
-          if (gpu) assert(!await engine.init_gpu(), 'LFM3 must refuse WebGPU');
+          const features = JSON.parse(engine.backend_info()).gpu_features;
           let maxAbsoluteError = 0;
           for (const reference of own) {
             for (const chunk of [512, 7, 1]) {
               const label = `${model}, ${path}, prompt ${reference.prompt.length}, chunk ${chunk}`;
-              const error = run(engine, reference, chunk, label);
+              dispatches = 0;
+              const error = await run(engine, reference, chunk, label);
               assert(error <= bound, `${label}: logit error ${error} (bound ${bound})`);
+              // The first token's logits come from the prompt.
+              const passes = Math.ceil(reference.prompt.length / chunk) + reference.steps.length - 1;
+              assert(!gpu || dispatches >= 8 * passes, `${label}: only ${dispatches} GPU dispatches`);
               maxAbsoluteError = Math.max(maxAbsoluteError, error);
             }
           }
-          result.paths.push({ model, path, maxAbsoluteError });
+          const { backend } = JSON.parse(engine.backend_info());
+          assert(backend === (gpu ? 'webgpu' : 'cpu'), `${model}, ${path}: finished on ${backend}`);
+          result.paths.push({ model, path, backend, shaderF16: features?.shader_f16 ?? null, maxAbsoluteError });
         } finally { engine.free(); }
       }
     }
-    // The public SDK: preflight, a CPU load tensor by tensor in its worker with
-    // the same tokens as above, and a clear refusal of WebGPU.
+    halfFloats = true;
+    // The public SDK: preflight, then a load tensor by tensor in its worker, with
+    // the same tokens as above.
     const tokenizer = FlareTokenizer.from_json(await (await fetch('/tokenizer.json')).text());
     const promptIds = tokenizer.encode('Hel');
     tokenizer.free();
-    const engine = FlareEngine.load(new Uint8Array(await (await fetch('/lfm3-reference/q8_0.gguf')).arrayBuffer()));
-    engine.begin_stream_with_params(promptIds, 6, 0, 1, 0, 1, 0);
-    const expected = Array.from({ length: 6 }, () => engine.next_token());
+    const engine = await onBackend(FlareEngine.load(new Uint8Array(await (await fetch('/lfm3-reference/q8_0.gguf')).arrayBuffer())));
+    await engine.begin_stream_with_params_async(promptIds, 6, 0, 1, 0, 1, 0);
+    const expected = [];
+    while (expected.length < 6) expected.push(await engine.next_token_async());
     engine.free();
-    const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
+    const flare = await Flare.init({ backend: gpu ? 'webgpu' : 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
     try {
       const { compatibility } = await flare.inspectModel('/lfm3-reference/q8_0.gguf');
-      assert(compatibility.cpu.status === 'experimental' && compatibility.webgpu.status === 'unsupported',
+      assert(compatibility.cpu.status === 'experimental' && (!gpu || compatibility.webgpu.status === 'experimental'),
         `Preflight ${JSON.stringify(compatibility)}`);
       const { contextLength } = await flare.loadModel('/lfm3-reference/q8_0.gguf');
       assert(contextLength === 256, `Context ${contextLength}`);
       const { tokenIds } = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
       assert(tokenIds.length && JSON.stringify(tokenIds) === JSON.stringify(expected), `SDK tokens ${tokenIds} != ${expected}`);
     } finally { flare.dispose(); }
-    if (gpu) {
-      // Refused by preflight before the download, and by the worker without it.
-      for (const preflight of [true, false]) {
-        const wanted = await Flare.init({ backend: 'webgpu', cache: false, preflight });
-        let message = 'loaded';
-        try { await wanted.loadModel('/lfm3-reference/q8_0.gguf'); } catch (error) { message = `${error.code}: ${error.message}`; } finally { wanted.dispose(); }
-        assert(/^LOAD.*LFM3 WebGPU execution is unsupported; select backend: cpu/i.test(message), `WebGPU request, preflight ${preflight}: ${message}`);
-        assert(preflight === message.includes('on webgpu'), `Refused by ${preflight ? 'the worker' : 'preflight'}: ${message}`);
-      }
-      result.sdkGpuRejection = 'passed';
-    }
+    assert(result.errors.length === 0, 'GPU errors escaped their scopes');
     result.passed = true;
   } catch (error) { result.failure = String(error); }
   postMessage(result);
