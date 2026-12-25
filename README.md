@@ -38,8 +38,8 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Architecture | Native CPU | Native GPU | WASM CPU | WebGPU |
 |---|---|---|---|---|
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
-| Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Unsupported: CPU fallback ⁶ | Tested ⁵ | Unsupported: rejected ⁶ |
-| Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Unsupported: CPU fallback ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Unsupported: rejected ⁶ |
+| Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Experimental: Q8_0 ⁶ | Tested ⁵ | Experimental: Q8_0 ⁶ |
+| Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
@@ -92,8 +92,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
    redistributable fixture in CI (`flare-loader/tests/qwen3.rs`, browser runner).
    The full Qwen3-0.6B Q8_0 model is an opt-in test (`QWEN3_GGUF`). The browser
    caps context at 512 tokens unless `contextLength` asks for more. See [QWEN3.md](QWEN3.md).
-6. Qwen3 Q/K normalization is not implemented on GPU. `init_gpu()` returns false,
-   SDK `backend: 'webgpu'` rejects loading, and native code falls back to CPU.
+6. Qwen3 on GPU matches the pinned llama.cpp fixture on software adapters in CI
+   and on an Apple M1 Max. Other physical GPUs are untested.
 7. Forward pass, config and chat-template code exist. The only test is
    `other_gguf_architectures_keep_source_order`, which checks GGUF loading.
    No reference-output test exists.
@@ -130,7 +130,7 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     (attention scale 1/head_dim) against 16 steps of pinned llama.cpp logits
     on every load path in CI. The same fixture runs in the packaged browser
     runner on WASM CPU. In the browser `init_gpu()` returns false and the SDK
-    rejects `backend: 'webgpu'` for Granite, as for Qwen3. The official
+    rejects `backend: 'webgpu'` for Granite. The official
     Granite 4.2 3B Q8_0 is an opt-in native test (`GRANITE_GGUF`): 19 greedy
     decisions match llama.cpp. At 3B it does not fit browser memory, and
     preflight says so. Its attention scale disables resident GPU decode; native
@@ -600,7 +600,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] MoE on-demand expert loading from OPFS ([#387](../../issues/387))
 - [ ] WebTransport weight streaming with a server ([#397](../../issues/397))
 - [ ] AudioWorklet voice pipeline. Only speech API detection exists ([#395](../../issues/395))
-- [ ] Qwen3 on GPU (WebGPU or native)
+- [ ] Qwen3 on more GPUs than Apple's
 
 See all [open issues](../../issues) for the full backlog.
 

@@ -60,11 +60,12 @@ fn device_loss_returns_error_and_discards_gpu_context() {
 #[ignore = "requires a real GPU adapter"]
 fn invalid_pipeline_or_binding_rejects_decode_and_recovers_on_cpu() {
     let gpu = pollster::block_on(WebGpuBackend::new()).expect("GPU adapter required");
-    // The tiny fixture's four-element heads produce an unaligned second-head
-    // storage binding (offset 16 < the 256-byte minimum). That real
+    // Position 1 does not follow the empty cache, so this takes the per-head
+    // decode. There the tiny fixture's four-element heads produce an unaligned
+    // second-head storage binding (offset 16 < the 256-byte minimum). That real
     // validation failure must be surfaced, never sampled as zero logits.
     let mut model = resident_model(gpu, common::make_model());
-    let error = pollster::block_on(model.try_forward_async(2, 0)).unwrap_err();
+    let error = pollster::block_on(model.try_forward_async(2, 1)).unwrap_err();
     assert!(error.to_string().contains("Validation Error"), "{error}");
     assert_eq!(model.kv_cache().position(), 0);
     assert_eq!(model.backend().name(), "cpu");

@@ -73,11 +73,11 @@ Use Q8_0 there.
   JS buffers and browser overhead and is not a peak process-memory measurement.
   Cache Storage is optional and needs additional disk space. Mobile devices
   and low-memory tabs have not been validated.
-- WebGPU Qwen3 execution is **unsupported**. `init_gpu()` returns false with a
-  Q/K-normalization diagnostic. An explicit SDK `backend: 'webgpu'` request
-  rejects loading and tells the caller to select CPU. Native backend selection
-  falls back to the Qwen3 CPU implementation. No Qwen3 GPU speed or physical GPU
-  correctness is claimed.
+- WebGPU execution is **experimental**; ask for it with `backend: 'webgpu'`. The
+  fixture matches the pinned llama.cpp reference on software adapters in CI and on
+  an Apple M1 Max, where Qwen3-0.6B Q8_0 was also compared with the CPU. Other
+  physical GPUs are untested. Greedy replies can differ from the CPU's where two
+  tokens are nearly tied. `Flare.decide()` needs the CPU backend.
 - The supported tokenizer implements the exact official NFC and Split→ByteLevel
   sequence, including array-form merges and added thinking tokens. Other
   explicit pipelines are rejected. Encoding inserts no BOS. The official GGUF

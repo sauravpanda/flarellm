@@ -59,9 +59,13 @@ fn dequantize(raw: &RawWeight) -> Tensor {
 
 /// The same weights as f32 (the CPU reference) or attached as Q8_0 for the GPU.
 fn make_model(raw_weights: bool, rope_factors: Option<Vec<f32>>) -> Model {
+    make_model_with_vocab(raw_weights, rope_factors, VOCAB)
+}
+
+fn make_model_with_vocab(raw_weights: bool, rope_factors: Option<Vec<f32>>, vocab: usize) -> Model {
     let config = ModelConfig {
         architecture: Architecture::Llama,
-        vocab_size: VOCAB,
+        vocab_size: vocab,
         hidden_dim: DIM,
         intermediate_dim: INTER,
         num_layers: LAYERS,
@@ -118,7 +122,7 @@ fn make_model(raw_weights: bool, rope_factors: Option<Vec<f32>>) -> Model {
         token_embedding: dequantize(&q8_0(VOCAB, DIM, 100)),
         layers,
         output_norm: ones(),
-        output_weight: dequantize(&q8_0(VOCAB, DIM, 101)),
+        output_weight: dequantize(&q8_0(vocab, DIM, 101)),
         rope_factors,
     };
     let mut model = Model::new(config, weights);
@@ -150,7 +154,10 @@ fn assert_close(actual: &Tensor, expected: &Tensor, what: &str) {
         .map(|(a, e)| (a - e).abs())
         .fold(0.0f32, f32::max);
     eprintln!("{what}: max abs error {error:.2e}, scale {scale:.2e}");
-    assert!(scale > 0.0 && actual.data().len() == VOCAB, "{what}");
+    assert!(
+        scale > 0.0 && actual.data().len() == expected.data().len(),
+        "{what}"
+    );
     // The KV cache is f16 where the adapter supports it.
     assert!(
         error <= 1e-2 * scale,
@@ -256,4 +263,57 @@ fn cpu_continuation_of_a_gpu_only_context_is_refused() {
     let error = model.forward_prefill_chunk(&prompt(5)).unwrap_err();
     assert!(matches!(error, ModelError::GpuContextLost(_)), "{error}");
     assert_eq!(model.kv_cache().position(), 0);
+}
+
+/// The packed output head, and a head too large for one dispatch dimension.
+#[test]
+#[ignore = "requires a real GPU adapter"]
+fn packed_output_head_matches_cpu() {
+    for vocab in [VOCAB, 70_000] {
+        let mut cpu = make_model_with_vocab(false, None, vocab);
+        let mut gpu = make_model_with_vocab(true, None, vocab);
+        gpu.set_raw_output_weight(q8_0(vocab, DIM, 101));
+        assert!(gpu.has_raw_output_weight());
+        let backend = pollster::block_on(WebGpuBackend::new()).expect("GPU adapter required");
+        gpu.set_backend(Box::new(backend));
+        gpu.upload_weights_to_gpu();
+        assert!(gpu.backend().has_gpu_weights());
+
+        let tokens = prompt(9);
+        assert_close(
+            &gpu.forward_prefill(&tokens),
+            &cpu.forward_prefill(&tokens),
+            &format!("prefill, vocabulary {vocab}"),
+        );
+        assert_close(
+            &gpu.forward(5, 9),
+            &cpu.forward(5, 9),
+            &format!("decode, vocabulary {vocab}"),
+        );
+    }
+}
+
+/// F32 and F16 models have no packed weights to upload. Their decode still reads
+/// K/V from the GPU cache, which holds f16 on adapters that support it.
+#[test]
+#[ignore = "requires a real GPU adapter"]
+fn decode_without_uploaded_weights_matches_cpu() {
+    let mut cpu = make_model(false, None);
+    let mut gpu = make_model(false, None);
+    let backend = pollster::block_on(WebGpuBackend::new()).expect("GPU adapter required");
+    gpu.set_backend(Box::new(backend));
+    assert!(!gpu.backend().has_gpu_weights());
+    let tokens = prompt(5);
+    assert_close(
+        &gpu.forward_prefill(&tokens),
+        &cpu.forward_prefill(&tokens),
+        "prefill",
+    );
+    for pos in 5..9 {
+        assert_close(
+            &gpu.forward(7, pos),
+            &cpu.forward(7, pos),
+            &format!("decode at {pos}"),
+        );
+    }
 }

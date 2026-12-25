@@ -14,6 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `Model::forward_prefill` and `forward_prefill_async` share one implementation (#507).
 - Q4_K_M models are faster in WASM: about 1.9× in prefill and 2.5× in decode (Qwen3-0.6B), with new SIMD128 kernels for Q6_K and Q4_K tensors.
+- Qwen3 runs on WebGPU (`backend: 'webgpu'`, experimental). `Flare.decide()` still
+  needs the CPU backend.
+- Generation on the GPU uses the prompt kernels, which are much faster than the
+  old one-token path, and works on devices with 16 KiB of workgroup storage.
+- The GPU keeps a packed output layer when the model has one, and no longer holds
+  an unused copy of the token embeddings.
+- Fixed wrong output after the prompt for models without packed weights on GPUs
+  that store the context as f16.
 
 ## [@sauravpanda/flare 0.4.0]
 

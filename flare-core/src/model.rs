@@ -45,6 +45,27 @@ pub struct GpuPrefillInput<'a> {
     pub rope_inv_freqs: &'a [f32],
 }
 
+/// One layer's norm weights for [`ComputeBackend::upload_weights_to_gpu`].
+#[derive(Clone, Copy, Debug)]
+pub struct GpuLayerNorms<'a> {
+    pub attn: &'a [f32],
+    pub ffn: &'a [f32],
+    /// Post-attention and post-FFN norms (Gemma 2).
+    pub post_attn: Option<&'a [f32]>,
+    pub post_ffn: Option<&'a [f32]>,
+    /// Per-head query and key norms, `head_dim` long (Qwen3).
+    pub query: Option<&'a [f32]>,
+    pub key: Option<&'a [f32]>,
+}
+
+/// Output projection for [`ComputeBackend::upload_weights_to_gpu`].
+#[derive(Clone, Copy)]
+pub enum GpuOutputHead<'a> {
+    /// Row-major `[vocab_size * dim]`.
+    F32(&'a [f32]),
+    Packed(&'a RawWeight),
+}
+
 /// Ensure rayon's global thread pool is sized for CPU inference, not the
 /// host's total logical CPU count.
 ///
@@ -558,18 +579,15 @@ pub trait ComputeBackend: Send + Sync {
     ///
     /// # Arguments
     /// * `raw_layers` — per-layer raw quantized weight matrices
-    /// * `layer_norms` — per-layer norm weight slices (attn_norm, ffn_norm, post_attn_norm, post_ffn_norm)
+    /// * `layer_norms` — per-layer norm weights
     /// * `output_norm` — final RMSNorm weights
-    /// * `output_weight` — output projection (lm_head) f32 weights
-    /// * `token_embedding` — token embedding table f32 data
-    #[allow(clippy::type_complexity)]
+    /// * `output_head` — output projection (lm_head)
     fn upload_weights_to_gpu(
         &self,
         _raw_layers: &[RawLayerWeights],
-        _layer_norms: &[(&[f32], &[f32], Option<&[f32]>, Option<&[f32]>)],
+        _layer_norms: &[GpuLayerNorms<'_>],
         _output_norm: &[f32],
-        _output_weight: &[f32],
-        _token_embedding: &[f32],
+        _output_head: GpuOutputHead<'_>,
     ) {
     }
 
@@ -2067,27 +2085,30 @@ impl Model {
             None => return,
         };
 
-        #[allow(clippy::type_complexity)]
-        let layer_norms: Vec<(&[f32], &[f32], Option<&[f32]>, Option<&[f32]>)> = self
+        let layer_norms: Vec<GpuLayerNorms<'_>> = self
             .weights
             .layers
             .iter()
-            .map(|l| {
-                (
-                    l.attn_norm.data(),
-                    l.ffn_norm.data(),
-                    l.post_attn_norm.as_ref().map(|t| t.data()),
-                    l.post_ffn_norm.as_ref().map(|t| t.data()),
-                )
+            .map(|l| GpuLayerNorms {
+                attn: l.attn_norm.data(),
+                ffn: l.ffn_norm.data(),
+                post_attn: l.post_attn_norm.as_ref().map(Tensor::data),
+                post_ffn: l.post_ffn_norm.as_ref().map(Tensor::data),
+                query: l.attn_q_norm.as_ref().map(Tensor::data),
+                key: l.attn_k_norm.as_ref().map(Tensor::data),
             })
             .collect();
+        // The CPU logits path prefers the packed head too.
+        let output_head = match &self.raw_output_weight {
+            Some(raw) => GpuOutputHead::Packed(raw),
+            None => GpuOutputHead::F32(self.weights.output_weight.data()),
+        };
 
         self.backend.upload_weights_to_gpu(
             raw,
             &layer_norms,
             self.weights.output_norm.data(),
-            self.weights.output_weight.data(),
-            self.weights.token_embedding.data(),
+            output_head,
         );
     }
 
@@ -2116,12 +2137,7 @@ impl Model {
     /// Returns the previous backend.
     pub fn set_backend(&mut self, backend: Box<dyn ComputeBackend>) -> Box<dyn ComputeBackend> {
         self.kv_tokens = None;
-        let backend = if self.config.architecture == Architecture::Qwen3 {
-            if backend.supports_gpu_forward() {
-                log::warn!("Qwen3 uses CPU: resident GPU Q/K normalization is not implemented");
-            }
-            Box::new(CpuBackend) as Box<dyn ComputeBackend>
-        } else if backend.supports_gpu_forward() && self.has_attention_biases() {
+        let backend = if backend.supports_gpu_forward() && self.has_attention_biases() {
             // The GPU forward paths never add Q/K/V biases (Qwen2/Qwen2.5),
             // which changes the first greedy token of the Qwen2 fixture.
             log::warn!("models with attention biases use CPU: GPU paths do not apply them");
@@ -2346,6 +2362,14 @@ impl Model {
         // When GPU weights are uploaded, run the entire forward pass with a single
         // command encoder submission. Only the final logits are read back to CPU.
         // This avoids ~90+ CPU↔GPU round-trips per token.
+        let t_gpu = self.decode_tick();
+        if let Some(logits) = self
+            .forward_resident(&[token_id], pos)
+            .expect("GPU forward failed")
+        {
+            record_decode!(self, t_gpu, gpu_forward_ms);
+            return logits;
+        }
         if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
             let token_embed = self.embed_token(token_id);
             let token_embed = token_embed.as_slice();
@@ -2476,6 +2500,17 @@ impl Model {
         token_id: u32,
         pos: usize,
     ) -> Result<Tensor, ComputeError> {
+        match self.forward_resident_async(&[token_id], pos).await {
+            Ok(Some(logits)) => return Ok(logits),
+            Ok(None) => {}
+            Err(error) => {
+                // As below: neither cache can be trusted any more.
+                self.set_backend(Box::new(CpuBackend));
+                self.reset();
+                return Err(error);
+            }
+        }
+
         let dim = self.config.hidden_dim;
         let head_dim = self.config.head_dim;
         let num_heads = self.config.num_heads;
@@ -3417,9 +3452,9 @@ impl Model {
         self.forward_prefill_at(tokens, 0)
     }
 
-    /// Embeddings for a GPU-resident prefill of `len` tokens at `start_pos`,
+    /// Embeddings for a GPU-resident pass over `tokens` at `start_pos`,
     /// or `None` when this model or cache state needs the per-operation path.
-    fn resident_prefill_embeddings(&self, tokens: &[u32], start_pos: usize) -> Option<Vec<f32>> {
+    fn resident_embeddings(&self, tokens: &[u32], start_pos: usize) -> Option<Vec<f32>> {
         let config = &self.config;
         let supported = self.backend.has_gpu_weights()
             && self.backend.has_gpu_kv_cache()
@@ -3460,46 +3495,44 @@ impl Model {
         }
     }
 
-    /// Prefill on the GPU with a single readback. `Ok(None)` leaves the model
-    /// unchanged and means the caller must use the per-operation path.
-    fn prefill_resident(
+    /// Run prompt tokens or one decoded token on the GPU with a single readback.
+    /// `Ok(None)` leaves the model unchanged and means the caller must use the
+    /// per-operation path.
+    fn forward_resident(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
-        let t_total = self.tick();
-        let Some(embeddings) = self.resident_prefill_embeddings(tokens, start_pos) else {
+        let Some(embeddings) = self.resident_embeddings(tokens, start_pos) else {
             return Ok(None);
         };
         let logits = self
             .backend
             .forward_prefill_gpu(self.gpu_prefill_input(&embeddings, start_pos))?;
-        Ok(logits.map(|l| self.finish_resident_prefill(tokens, start_pos, l, t_total)))
+        Ok(logits.map(|l| self.finish_resident(tokens, start_pos, l)))
     }
 
-    async fn prefill_resident_async(
+    async fn forward_resident_async(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
-        let t_total = self.tick();
-        let Some(embeddings) = self.resident_prefill_embeddings(tokens, start_pos) else {
+        let Some(embeddings) = self.resident_embeddings(tokens, start_pos) else {
             return Ok(None);
         };
         let logits = self
             .backend
             .forward_prefill_gpu_async(self.gpu_prefill_input(&embeddings, start_pos))
             .await?;
-        Ok(logits.map(|l| self.finish_resident_prefill(tokens, start_pos, l, t_total)))
+        Ok(logits.map(|l| self.finish_resident(tokens, start_pos, l)))
     }
 
-    /// Account for K/V that a GPU-resident prefill wrote, and finish its logits.
-    fn finish_resident_prefill(
+    /// Account for K/V that a GPU-resident pass wrote, and finish its logits.
+    fn finish_resident(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
         mut logits: Vec<f32>,
-        t_total: Option<f64>,
     ) -> Tensor {
         self.gpu_only_from.get_or_insert(start_pos);
         for (i, &token) in tokens.iter().enumerate() {
@@ -3512,13 +3545,42 @@ impl Model {
                 *l = (*l / cap).tanh() * cap;
             }
         }
-        record_phase!(self, t_total, total_ms);
-        if let Some(profile) = self.prefill_profile.as_mut() {
-            profile.seq_len = tokens.len();
-            profile.num_layers = self.config.num_layers;
-        }
         let vocab = logits.len();
         Tensor::from_vec(logits, &[vocab]).unwrap()
+    }
+
+    fn prefill_resident(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Option<Tensor>, ComputeError> {
+        let t_total = self.tick();
+        let logits = self.forward_resident(tokens, start_pos)?;
+        if logits.is_some() {
+            self.record_resident_prefill(tokens.len(), t_total);
+        }
+        Ok(logits)
+    }
+
+    async fn prefill_resident_async(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Option<Tensor>, ComputeError> {
+        let t_total = self.tick();
+        let logits = self.forward_resident_async(tokens, start_pos).await?;
+        if logits.is_some() {
+            self.record_resident_prefill(tokens.len(), t_total);
+        }
+        Ok(logits)
+    }
+
+    fn record_resident_prefill(&mut self, seq_len: usize, t_total: Option<f64>) {
+        record_phase!(self, t_total, total_ms);
+        if let Some(profile) = self.prefill_profile.as_mut() {
+            profile.seq_len = seq_len;
+            profile.num_layers = self.config.num_layers;
+        }
     }
 
     /// Per-operation prefill body. `start_pos` is 0 for a whole-prompt prefill (the

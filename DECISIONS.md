@@ -55,8 +55,8 @@ are downloaded; inference remains local. The API makes no remote inference calls
   reduced tokenizers/untrained models are used only in CI, not quality claims.
 - Initial validated checkpoint is official **Qwen3-0.6B Q8_0 + original JSON
   tokenizer**, native CPU and browser WASM CPU. Other checkpoint quality is not
-  certified. Explicit browser WebGPU loading rejects Qwen3; existing native
-  backend selection falls back to CPU. No Qwen3 GPU testing is claimed.
+  certified. Decisions run on the CPU only: a model on the GPU rejects them, so
+  load it with `backend: 'cpu'`.
 - The result includes `choice`, original `index`, ordered `scores`,
   `promptVersion`, complete `prompt`, and `promptIds`. SDK `decisionMs` includes
   worker-side validation, tokenization and prefill, excluding load and message

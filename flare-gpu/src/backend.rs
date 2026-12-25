@@ -2,7 +2,10 @@
 
 use std::sync::Mutex;
 
-use flare_core::model::{ComputeBackend, ComputeError, GpuPrefillInput, RawWeight, WeightFormat};
+use flare_core::model::{
+    ComputeBackend, ComputeError, GpuLayerNorms, GpuOutputHead, GpuPrefillInput, RawWeight,
+    WeightFormat,
+};
 use flare_core::tensor::Tensor;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -224,6 +227,17 @@ struct GpuLayerWeights {
     post_attn_norm: Option<wgpu::Buffer>,
     /// Optional post-FFN RMSNorm (Gemma 2).
     post_ffn_norm: Option<wgpu::Buffer>,
+    /// Optional per-head query and key RMSNorm (Qwen3).
+    q_norm: Option<wgpu::Buffer>,
+    k_norm: Option<wgpu::Buffer>,
+}
+
+/// Output projection (lm_head), split by rows to fit the device's buffer and
+/// binding limits.
+enum GpuHead {
+    F32(Vec<GpuF32Shard>),
+    /// Each shard with the row it starts at.
+    Packed(Vec<(GpuWeightBuffer, usize)>),
 }
 
 /// A single shard of a large f32 matrix, stored row-major on the GPU.
@@ -243,14 +257,7 @@ struct GpuF32Shard {
 struct GpuResidentWeights {
     layers: Vec<GpuLayerWeights>,
     output_norm: wgpu::Buffer,
-    /// Output projection (lm_head): kept as f32 on GPU.
-    /// Sharded into multiple buffers to stay under the 256 MB device limit.
-    output_weight_shards: Vec<GpuF32Shard>,
-    /// Number of columns (== dim) in the output weight matrix.
-    output_weight_cols: usize,
-    /// Token embedding table: kept as f32 on GPU for embedding lookup.
-    /// Sharded for the same reason.
-    token_embedding_shards: Vec<GpuF32Shard>,
+    output_head: GpuHead,
     /// Model dimensions stored at upload time for buffer pre-allocation.
     dim: usize,
     q_dim: usize,
@@ -281,6 +288,8 @@ struct GpuForwardBuffers {
     ffn_out: wgpu::Buffer,
     final_normed: wgpu::Buffer,
     logits: wgpu::Buffer,
+    /// Buffers of a one-token resident pass, created on first use.
+    decode: std::sync::OnceLock<prefill::PrefillBuffers>,
 }
 
 /// WebGPU/wgpu compute backend.
@@ -2725,6 +2734,33 @@ impl WebGpuBackend {
         }
     }
 
+    /// Upload a packed output head, split by rows where it exceeds a limit.
+    fn upload_packed_head(&self, raw: &RawWeight) -> Vec<(GpuWeightBuffer, usize)> {
+        let row_bytes = raw.data.len() / raw.num_rows.max(1);
+        let limits = self.device.limits();
+        let max_bytes = Self::MAX_BUFFER_BYTES
+            .min(limits.max_storage_buffer_binding_size as usize)
+            .min(limits.max_buffer_size as usize);
+        // Multiples of 64 rows align each shard's logits to 256 bytes, and one
+        // dispatch dimension holds at most 65535 workgroups.
+        let shard_rows = ((max_bytes / row_bytes.max(1)).min(65_535) / 64 * 64).max(64);
+        (0..raw.num_rows)
+            .step_by(shard_rows)
+            .map(|start| {
+                let rows = shard_rows.min(raw.num_rows - start);
+                let shard = RawWeight {
+                    data: raw.data[start * row_bytes..(start + rows) * row_bytes]
+                        .to_vec()
+                        .into(),
+                    format: raw.format,
+                    num_rows: rows,
+                    blocks_per_row: raw.blocks_per_row,
+                };
+                (self.upload_raw_weight(&shard), start)
+            })
+            .collect()
+    }
+
     /// Upload f32 data to a persistent GPU storage buffer.
     fn upload_f32_buffer(&self, data: &[f32]) -> wgpu::Buffer {
         self.device
@@ -2797,19 +2833,13 @@ impl WebGpuBackend {
     pub fn upload_weights_to_gpu(
         &self,
         raw_layers: &[flare_core::model::RawLayerWeights],
-        layer_norms: &[(
-            &[f32],         // attn_norm
-            &[f32],         // ffn_norm
-            Option<&[f32]>, // post_attn_norm
-            Option<&[f32]>, // post_ffn_norm
-        )],
+        layer_norms: &[GpuLayerNorms<'_>],
         output_norm: &[f32],
-        output_weight: &[f32],
-        token_embedding: &[f32],
+        output_head: GpuOutputHead<'_>,
     ) {
         let mut layers = Vec::with_capacity(raw_layers.len());
-        for (i, raw_layer) in raw_layers.iter().enumerate() {
-            let (attn_n, ffn_n, post_attn_n, post_ffn_n) = &layer_norms[i];
+        let optional = |data: Option<&[f32]>| data.map(|d| self.upload_f32_buffer(d));
+        for (raw_layer, norms) in raw_layers.iter().zip(layer_norms) {
             layers.push(GpuLayerWeights {
                 wq: self.upload_raw_weight(&raw_layer.wq),
                 wk: self.upload_raw_weight(&raw_layer.wk),
@@ -2818,28 +2848,27 @@ impl WebGpuBackend {
                 w_gate: self.upload_raw_weight(&raw_layer.w_gate),
                 w_up: self.upload_raw_weight(&raw_layer.w_up),
                 w_down: self.upload_raw_weight(&raw_layer.w_down),
-                attn_norm: self.upload_f32_buffer(attn_n),
-                ffn_norm: self.upload_f32_buffer(ffn_n),
-                post_attn_norm: post_attn_n.map(|d| self.upload_f32_buffer(d)),
-                post_ffn_norm: post_ffn_n.map(|d| self.upload_f32_buffer(d)),
+                attn_norm: self.upload_f32_buffer(norms.attn),
+                ffn_norm: self.upload_f32_buffer(norms.ffn),
+                post_attn_norm: optional(norms.post_attn),
+                post_ffn_norm: optional(norms.post_ffn),
+                q_norm: optional(norms.query),
+                k_norm: optional(norms.key),
             });
         }
 
-        // output_weight is a (vocab_size × dim) matrix stored row-major.
-        // For large vocabs this exceeds the 256 MB wgpu buffer limit, so we
-        // shard it into multiple GPU buffers.
-        let dim = if raw_layers.is_empty() {
-            // Fallback: infer dim from the norm vector length.
-            output_norm.len()
-        } else {
-            output_norm.len()
+        let dim = output_norm.len();
+        let (output_head, vocab_size) = match output_head {
+            GpuOutputHead::F32(data) => {
+                let rows = data.len() / dim;
+                let shards = self.upload_f32_matrix_sharded(data, rows, dim);
+                (GpuHead::F32(shards), rows)
+            }
+            GpuOutputHead::Packed(raw) => {
+                let shards = self.upload_packed_head(raw);
+                (GpuHead::Packed(shards), raw.num_rows)
+            }
         };
-        let vocab_size = output_weight.len() / dim;
-        let output_weight_shards = self.upload_f32_matrix_sharded(output_weight, vocab_size, dim);
-
-        // token_embedding is also (vocab_size × dim) and can be equally large.
-        let emb_rows = token_embedding.len() / dim;
-        let token_embedding_shards = self.upload_f32_matrix_sharded(token_embedding, emb_rows, dim);
 
         // Infer model dimensions from the first layer's weight shapes.
         let (q_dim, kv_dim, intermediate_dim) = if let Some(first) = raw_layers.first() {
@@ -2851,9 +2880,7 @@ impl WebGpuBackend {
         let weights = GpuResidentWeights {
             layers,
             output_norm: self.upload_f32_buffer(output_norm),
-            output_weight_shards,
-            output_weight_cols: dim,
-            token_embedding_shards,
+            output_head,
             dim,
             q_dim,
             kv_dim,
@@ -2879,8 +2906,10 @@ impl WebGpuBackend {
             up: self.create_intermediate_buffer(intermediate_dim),
             silu: self.create_intermediate_buffer(intermediate_dim),
             ffn_out: self.create_intermediate_buffer(dim),
-            final_normed: self.create_intermediate_buffer(dim),
+            // The tiled kernel for a packed head reads a whole token group.
+            final_normed: self.create_intermediate_buffer(dim * prefill::TOKEN_GROUP),
             logits: self.create_intermediate_buffer(vocab_size),
+            decode: std::sync::OnceLock::new(),
         };
 
         *self
@@ -4322,9 +4351,29 @@ impl WebGpuBackend {
                     rms_norm_eps,
                 );
 
-                // 2. Q/K/V projections
-                self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wq, normed_buf, q_buf);
-                self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wk, normed_buf, k_buf);
+                // 2. Q/K/V projections, Q and K with per-head norms (Qwen3).
+                // Those go through the RoPE outputs, which are free until step 3.
+                for (weight, norm, heads, out, scratch) in [
+                    (&layer.wq, &layer.q_norm, num_heads, q_buf, q_rope_buf),
+                    (&layer.wk, &layer.k_norm, num_kv_heads, k_buf, k_rope_buf),
+                ] {
+                    let projected = if norm.is_some() { scratch } else { out };
+                    self.dispatch_dequant_matvec(
+                        &mut pass, &mut arena, weight, normed_buf, projected,
+                    );
+                    if let Some(norm) = norm {
+                        self.dispatch_rmsnorm(
+                            &mut pass,
+                            &mut arena,
+                            projected,
+                            norm,
+                            out,
+                            head_dim,
+                            heads,
+                            rms_norm_eps,
+                        );
+                    }
+                }
                 self.dispatch_dequant_matvec(&mut pass, &mut arena, &layer.wv, normed_buf, v_buf);
 
                 // 3. RoPE
@@ -4592,8 +4641,17 @@ impl WebGpuBackend {
             rms_norm_eps,
         );
 
-        // 16. Output logits (sharded batched_matvec)
-        for shard in &weights.output_weight_shards {
+        // 16. Output logits
+        let shards = match &weights.output_head {
+            GpuHead::F32(shards) => shards,
+            GpuHead::Packed(shards) => {
+                for (weight, row_offset) in shards {
+                    self.dispatch_packed_head(&mut pass, arena, weight, *row_offset, fwd);
+                }
+                return;
+            }
+        };
+        for shard in shards {
             let shard_rows = shard.num_rows;
             let params: [u32; 3] = [shard_rows as u32, dim as u32, 1u32];
             let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
@@ -5185,7 +5243,17 @@ impl ComputeBackend for WebGpuBackend {
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
 
         let layout_entries = Self::attention_layout();
-        let (attn_name, attn_shader) = self.attention_shader_pair();
+        // The shader must read the cache in the format it is stored in.
+        let (attn_name, attn_shader, attn_entry) = if kv.is_f16() {
+            (
+                "attention_scores_f16",
+                ATTENTION_F16_SHADER,
+                "attention_scores_f16",
+            )
+        } else {
+            let (name, shader) = self.attention_shader_pair();
+            (name, shader, "attention_scores")
+        };
 
         for h in 0..num_heads {
             let kv_head = h / heads_per_kv;
@@ -5218,7 +5286,7 @@ impl ComputeBackend for WebGpuBackend {
                 &self.device,
                 attn_name,
                 attn_shader,
-                "attention_scores",
+                attn_entry,
                 &layout_entries,
                 |cached| {
                     let bind_group = self.make_attention_bind_group(
@@ -5567,18 +5635,16 @@ impl ComputeBackend for WebGpuBackend {
     fn upload_weights_to_gpu(
         &self,
         raw_layers: &[flare_core::model::RawLayerWeights],
-        layer_norms: &[(&[f32], &[f32], Option<&[f32]>, Option<&[f32]>)],
+        layer_norms: &[GpuLayerNorms<'_>],
         output_norm: &[f32],
-        output_weight: &[f32],
-        token_embedding: &[f32],
+        output_head: GpuOutputHead<'_>,
     ) {
         WebGpuBackend::upload_weights_to_gpu(
             self,
             raw_layers,
             layer_norms,
             output_norm,
-            output_weight,
-            token_embedding,
+            output_head,
         );
     }
 

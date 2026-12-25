@@ -60,11 +60,12 @@ Fault modes override browser APIs only inside their dedicated worker:
 
 - `adapter16`: report a 16 KiB adapter; initialization must return false before
   requesting a device.
-- `device16`: force a 16 KiB device despite a capable adapter. This recreates
-  the original invalid attention pipeline.
+- `device16`: force a 16 KiB device despite a capable adapter. It must generate
+  the CPU sequence on the GPU, whose kernels need no more than that.
 - `pipeline`: replace the attention entry point with a missing name.
-- `dispatch`: exceed the maximum workgroups per dimension in the prefill. The
-  prompt must continue on the CPU with the CPU sequence and no error.
+- `dispatch`: exceed the maximum workgroups per dimension in the prefill.
+  In both modes the prompt must continue on the CPU with the CPU sequence and no
+  error.
 - `dispatch-decode`: the same fault in the first decode step.
 
 Decode failures must reject after the prefill token, emit no failed GPU
