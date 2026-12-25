@@ -1587,6 +1587,7 @@ impl FlareEngine {
             ChatTemplate::Phi3 => "Phi3".to_string(),
             ChatTemplate::Gemma => "Gemma".to_string(),
             ChatTemplate::Granite => "Granite (non-thinking)".to_string(),
+            ChatTemplate::Nanbeige => "Nanbeige (non-thinking)".to_string(),
             ChatTemplate::Alpaca => "Alpaca".to_string(),
             ChatTemplate::Raw => "Raw".to_string(),
         }

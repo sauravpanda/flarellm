@@ -13,7 +13,7 @@ use crate::kv_cache::{KvCache, QuantizedKvCache};
 use crate::tensor::Tensor;
 pub use crate::weight_bytes::{ByteSource, WeightBytes};
 
-mod packed;
+pub(crate) mod packed;
 #[cfg(test)]
 pub(crate) use packed::dot_q6k_q8_0_scalar;
 use packed::matvec_packed_q8_stacked_into;
@@ -88,7 +88,7 @@ pub enum GpuOutputHead<'a> {
 /// the library, or pre-build rayon's global pool themselves — this call is
 /// idempotent and silently no-ops if the pool is already initialized.
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm_threads"))]
-fn init_rayon_pool_once() {
+pub(crate) fn init_rayon_pool_once() {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -106,7 +106,7 @@ fn init_rayon_pool_once() {
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "wasm_threads")))]
-fn init_rayon_pool_once() {}
+pub(crate) fn init_rayon_pool_once() {}
 
 /// Identifies the quantization format for a raw weight tensor stored on the GPU path.
 ///
