@@ -12,6 +12,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { cpus, loadavg } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { TURNS, question } from './reuse_chat.mjs';
 
 const [packageDir, modelPath, tokenizerPath, outPath, roundsArg] = process.argv.slice(2);
 if (!outPath) throw new Error('usage: reuse_ttft.mjs PACKAGE_DIR MODEL TOKENIZER OUT [rounds]');
@@ -23,19 +24,6 @@ const { version } = JSON.parse(await readFile(resolve(packageDir, 'package.json'
 const tokenizer = wasm.FlareTokenizer.from_json(await readFile(tokenizerPath, 'utf8'));
 const engine = wasm.FlareEngine.load_with_context(new Uint8Array(await readFile(modelPath)), 1024);
 
-const TURNS = [
-  ['I am planning a small vegetable garden. What should I grow first?',
-    'Start with plants that forgive mistakes. Lettuce, radishes, bush beans and courgettes all grow quickly and need little care. Radishes are ready in about four weeks, so you will see a result early. Give each plant enough room, water in the morning, and keep notes about what worked.'],
-  ['My garden gets sun only in the afternoon. Does that change anything?',
-    'A little. Afternoon sun is hot, so leafy plants such as lettuce and spinach may wilt or go to seed in summer. Plant them where something taller gives shade. Beans, courgettes and tomatoes like the warmth, as long as they get about six hours of light. Water deeply, because the soil dries faster on that side.'],
-  ['How do I prepare the soil before planting?',
-    'Remove weeds with their roots, then loosen the top twenty centimetres with a fork. Mix in a layer of compost about five centimetres deep. If water stands on the surface after rain, add more compost or build a raised bed. Let the bed settle for a week, rake it level, and plant when the soil is moist but not sticky.'],
-  ['What do I do about slugs?',
-    'Check under pots and boards in the evening and remove them by hand. Water in the morning so the surface is dry at night. Copper tape works on pots, and a shallow dish of beer traps some of them. Protect seedlings with a cut plastic bottle until they are strong enough to survive a few bites.'],
-];
-const SUBJECTS = ['Tomatoes', 'Basil', 'Carrots', 'Onions', 'Peppers', 'Spinach', 'Pumpkins', 'Garlic',
-  'Cabbage', 'Potatoes', 'Strawberries', 'Mint', 'Beetroot', 'Peas', 'Cucumbers', 'Leeks'];
-const question = i => `${SUBJECTS[i % SUBJECTS.length]}: when should I plant them, and how far apart?`;
 const encode = (turns, ask) => tokenizer.encode(
   TURNS.slice(0, turns).map(([u, a]) => `<|im_start|>user\n${u}<|im_end|>\n<|im_start|>assistant\n${a}<|im_end|>\n`).join('')
   + `<|im_start|>user\n${ask}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`);

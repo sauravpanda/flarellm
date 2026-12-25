@@ -111,8 +111,8 @@ reprocess the whole conversation.
 - **Non-goals:** Qwen3, Qwen2.5 or Granite on GPU; new decode kernels; WebNN.
 - **Exit criteria:**
   - [x] GPU prefill logits match CPU on the software adapters in CI.
-  - [ ] GPU beats the current CPU path at 128 tokens or more, by a margin that
-        grows with length, on named hardware.
+  - [x] GPU beats the current CPU path at 128 tokens or more, by a margin that
+        grows with length, on named hardware (M1 Max, Chromium: experiment 14).
   - [ ] Decode stays within 5% of the baseline; no new `unsafe`.
   - [ ] One prefill implementation remains, with no native regression.
 - **Depends on:** the clean baseline from milestone 1.
@@ -185,12 +185,12 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 |---|---|---|---|---|---|
 | 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Measure in a real browser page | [#510] | S | 4-bit is done; context reuse was measured only in Node, and GPU against CPU at only one prompt length | Reuse, and GPU against CPU prompts by length, ten rounds each |
-| 4 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
-| 5 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
+| 3 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
+| 4 | Repeatable replies on the CPU | None | S | The SDK sizes prompt chunks by time, and the chunks change the CPU's rounding, so a temperature 0 reply can differ between runs | The same prompt gives the same scores for every chunk size, without a measurable slowdown |
+| 5 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
 | 6 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
-Items 1, 2, 3 and 5 finish milestones 1 and 4. Qwen3 on the GPU, the
+Items 1, 2 and 3 finish milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
@@ -208,9 +208,9 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | No sign of it: median ratio 1.00 at 128 tokens (95% interval of the mean 0.76–1.04) and 1.01 at 512 (0.90–1.05), twelve rounds on a busy machine |
 | Qwen3 on the GPU | Is it faster than the CPU in Chromium? | Done: first token 19× sooner and decode 2.07× faster, ten rounds. SmolLM2 on the GPU decodes 1.85× faster than before, but its first token is slower (59 to 84 ms) |
 | SmolLM2, GPU against CPU | Which is better for a very small model? | Done: on the GPU the first token is 7.7× sooner and decode 0.63× as fast; break-even near 90 tokens. The first-token delay is absent with 2-token replies |
-| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | Done: at every length tried. Qwen3 10.8× at 16 tokens to 21× at 256; SmolLM2 4.2× to 11× |
 | 4-bit in a page | Do the Node results hold in Chromium? | Done: yes. Q4_K_M decodes at 0.81× of Q8_0 on the CPU and 0.86× on the GPU, with a third less memory; on the GPU its first token is 1.31× sooner |
-| Reuse in a page | Does the Node result hold in Chromium? | With item 3 |
+| Reuse in a page | Does the Node result hold in Chromium? | Done: yes. First token 5.7× to 19× sooner on the CPU, 3.3× to 9.3× on the GPU |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441
