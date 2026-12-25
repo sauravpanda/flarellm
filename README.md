@@ -371,7 +371,7 @@ console.log(report.architecture, report.quantization.dominant,
 
 const flare = await Flare.init({
   contextLength: report.recommendation?.contextLength ?? undefined, // cap the KV cache
-  preflight: true,   // default: refuse models the backend cannot run (e.g. browser Q4_0, #529)
+  preflight: true,   // default: refuse models that cannot run (e.g. browser Q4_0, #529) or fit in WASM memory
   manifest: { size: 138_000_000, sha256: '…' }, // optional: verified before caching
   cache: true,
   evict: true,       // evict least-recently-used cached models when quota is short

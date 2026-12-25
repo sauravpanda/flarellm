@@ -151,6 +151,24 @@ test('inspectModel reports unsupported models instead of loading them', async ()
   assert.throws(() => assertLoadable(qwen, 'webgpu'), /Qwen3 WebGPU execution is unsupported/);
 });
 
+test('models that exceed the WASM memory limit are refused with a usable context', async () => {
+  const report = await inspectGguf(new Blob([gguf()]), inspect_gguf_header);
+  const GiB = 2 ** 30;
+  const sized = (weights, contextLen, kvPerToken) => ({ ...report, memory: { ...report.memory, contextLen,
+    kvCacheBytes: contextLen * kvPerToken, wasmPeakBytes: weights + contextLen * kvPerToken, wasmLimitBytes: 4 * GiB } });
+  assert.doesNotThrow(() => assertLoadable(sized(3 * GiB, 8192, 65536)));
+  assert.throws(() => assertLoadable(sized(3 * GiB, 131072, 65536)), error => {
+    assert.equal(error.code, 'MODEL_TOO_LARGE');
+    const context = Number(/contextLength to (\d+)/.exec(error.message)[1]);
+    assert.ok(context >= 8192, `suggested ${context}`);
+    assert.doesNotThrow(() => assertLoadable(sized(3 * GiB, context, 65536)));
+    return true;
+  });
+  // No context is small enough when the weights alone are too large.
+  assert.throws(() => assertLoadable(sized(4.2 * GiB, 128, 65536)), /smaller model or quantization/);
+  assert.doesNotThrow(() => assertLoadable({ ...report, memory: null }));
+});
+
 test('inspectModel recommends a context when over budget and rejects malformed input', async () => {
   const blob = new Blob([gguf()]);
   const full = await inspectGguf(blob, inspect_gguf_header);

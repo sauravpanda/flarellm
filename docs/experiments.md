@@ -20,6 +20,7 @@ python3 benchmarks/experiment_stats.py
 | 5 | Does remembering the conversation speed up follow-ups? | Yes: the first word needs **4.5× to 13.5×** less work, more for longer chats | Strong |
 | 6 | Does Flare give the same answers as llama.cpp? | Yes on 22 of 22 tokens, and 31 of 32 decisions | Good, small set |
 | 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
+| 8 | Is a 4-bit model as fast as 8-bit in the browser engine? | **No.** It uses 29% less memory but writes about 3× slower | Strong |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -231,6 +232,33 @@ probably above about 80%, because 16 is a small test.
 nothing, because the model already got the format right every time. A harder test
 is needed to see whether it helps.
 
+## 8. 4-bit models in the browser engine
+
+**Question.** On a Mac app, 4-bit models write as fast as 8-bit ones (experiment 2).
+Is that also true in the browser engine?
+
+**Test.** Qwen3-0.6B, npm package 0.4.0 under Node.js, ten rounds in turns: read 64
+tokens, then write 16. As in experiment 5, we measured processor time because the
+computer was very busy. Below 1× means 4-bit was slower.
+
+| Test | 4-bit speed against 8-bit | 95% CI | Verdict |
+|---|---:|---:|---|
+| Read 64 tokens | 0.46× | 0.45–0.47 | Slower |
+| Write 16 tokens | **0.31×** | 0.30–0.32 | Slower |
+| Memory used | 1.49 GiB against 2.10 GiB | | 29% less |
+
+**What it means.** We expected them to be equal, and they aren't. The likely reason
+is that some 4-bit steps have fast code for Mac processors but only basic code
+for browsers. That is now on the work list.
+
+**When 4-bit is still the right choice.** Memory can decide it. Llama-3.2-1B in
+8-bit crashes in the browser engine, because it needs more than the 4 GB limit. In
+4-bit it loads. The SDK used to find this out only after downloading 1.3 GB. It now
+checks first, and its verdict matched what really happened in six test loads.
+
+**What we can't say.** We made the 4-bit file from the 8-bit one, so this measures
+speed, not quality. We haven't yet measured which step costs the most.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -243,7 +271,7 @@ is needed to see whether it helps.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiment 5 has ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5 and 8 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -270,3 +298,4 @@ is needed to see whether it helps.
 | 5 | [`2026-12-25-apple-m1-max-reuse-ttft.json`](../benchmarks/browser/2026-12-25-apple-m1-max-reuse-ttft.json), from [`reuse_ttft.mjs`](../benchmarks/reuse_ttft.mjs) |
 | 6 | [QWEN3.md](../QWEN3.md), "Reference results", and [BENCHMARKS.md](../BENCHMARKS.md) |
 | 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
+| 8 | [`2026-12-25-apple-m1-max-qwen3-wasm-q4km.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json), from [`wasm_quant_ab.mjs`](../benchmarks/wasm_quant_ab.mjs) |

@@ -112,6 +112,14 @@ for case in data["cases"]:
     same = sum(r["full"]["tokens"] == r["reuse"]["tokens"] for r in rounds)
     print(f"      reused {rounds[0]['reuse']['reused']} tokens; same reply in {same}/{len(rounds)} rounds")
 
+print("\n8. Qwen3-0.6B in the WASM engine, Q4_K_M speed / Q8_0 speed")
+data = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q4km.json")
+for step in ("prefill", "decode"):
+    for clock in ("cpu_ms", "wall_ms"):
+        show_ratio(f"  {step}, {clock}", [r["a"][step][clock] / r["b"][step][clock] for r in data["rounds"]])
+for name in ("a", "b"):
+    print(f"  {data[name]['file']}: {data[name]['wasm_heap_bytes'] / 2**30:.2f} GiB WASM memory")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),

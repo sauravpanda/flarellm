@@ -43,8 +43,9 @@ export interface FlareConfig {
    * model's context). Use `inspectModel(...).recommendation.contextLength`
    * when the default does not fit. */
   contextLength?: number;
-  /** Inspect the GGUF header before downloading and refuse models the
-   * selected backend cannot run (default true). */
+  /** Inspect the GGUF header before downloading and refuse models that the
+   * selected backend cannot run or that would exceed the WASM memory limit
+   * at `contextLength` (default true). */
   preflight?: boolean;
   /** Expected size/SHA-256 of the model file; verified before it is cached. */
   manifest?: ModelManifest;
