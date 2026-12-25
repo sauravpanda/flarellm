@@ -41,6 +41,11 @@ pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, G
     }
 }
 
+/// Whether the graph can run on WebGPU ([`flare_core::arch::ArchGraph::gpu_graph`]).
+pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
+    matches!(gguf.architecture(), Some(lfm3::ARCHITECTURE))
+}
+
 /// Names of the tensors to keep packed, or `None` for the shared graph. Every
 /// name must satisfy [`crate::gguf::can_pack_for_cpu`]; all others are decoded
 /// to f32. An empty set loads the whole model as f32.

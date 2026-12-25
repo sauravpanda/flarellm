@@ -296,7 +296,7 @@ fn a_full_context_drops_the_oldest_tokens() {
 }
 
 #[test]
-fn preflight_accepts_the_cpu_and_refuses_webgpu() {
+fn preflight_accepts_both_backends_as_experimental() {
     for (target, context) in [(Target::Browser, 256), (Target::Native, 256)] {
         let options = InspectOptions {
             target,
@@ -311,9 +311,7 @@ fn preflight_accepts_the_cpu_and_refuses_webgpu() {
         assert!(report.architecture_supported && report.loadable);
         assert_eq!(report.compatibility.cpu.status, SupportLevel::Experimental);
         let webgpu = &report.compatibility.webgpu;
-        assert_eq!(webgpu.status, SupportLevel::Unsupported);
-        let refused = "Lfm3 WebGPU execution is unsupported; select backend: cpu";
-        assert!(webgpu.reasons.iter().any(|r| r == refused), "{webgpu:?}");
+        assert_eq!(webgpu.status, SupportLevel::Experimental, "{webgpu:?}");
         assert_eq!(report.context.engine_default, context);
         assert_eq!(report.quantization.dominant, "Q8_0");
         let memory = report.memory.unwrap();
@@ -328,7 +326,10 @@ fn preflight_accepts_the_cpu_and_refuses_webgpu() {
         assert_eq!(memory.weights_bytes, bytes.sum::<u64>());
         // Four attention layers of 256 tokens; four convolutions round up to one.
         assert_eq!(memory.kv_cache_bytes, 5 * 256 * 256);
-        assert_eq!(memory.gpu_upload_bytes, None);
+        let uploaded = gguf.tensors.iter().filter(|t| packed.contains(&t.name));
+        let uploaded = uploaded.map(|t| t.byte_size()).sum::<u64>();
+        assert_eq!(memory.gpu_upload_bytes, Some(uploaded));
+        assert_eq!(memory.gpu_fits, Some(true));
     }
 }
 

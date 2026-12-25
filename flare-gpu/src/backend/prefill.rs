@@ -120,23 +120,9 @@ impl WebGpuBackend {
         if !self.can_prefill(&input) {
             return Ok(None);
         }
-        // As in `try_forward_single_token_gpu_async`: cover pipeline creation,
-        // encoding and submission, and pop every scope before the first await.
-        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let staging = self.submit_prefill(&input);
-        let validation = validation_scope.pop();
-        let internal = internal_scope.pop();
-        let oom = oom_scope.pop();
-        let logits = self
-            .read_logits_checked(staging, [validation, internal, oom])
-            .await;
-        if logits.is_err() {
-            // One of them may be what failed.
-            self.forget_bind_groups();
-        }
-        logits.map(Some)
+        self.submit_checked(|| self.submit_prefill(&input))
+            .await
+            .map(Some)
     }
 
     /// Record and submit every batch. Returns the staging buffer that receives
@@ -393,7 +379,7 @@ impl WebGpuBackend {
     }
 
     /// `output = weight × input` for every token of the batch.
-    fn dispatch_prefill_matmul(
+    pub(super) fn dispatch_prefill_matmul(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         arena: &mut UniformArena,
@@ -477,7 +463,7 @@ impl WebGpuBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_prefill_rope(
+    pub(super) fn dispatch_prefill_rope(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         arena: &mut UniformArena,

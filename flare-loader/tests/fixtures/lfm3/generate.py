@@ -2,10 +2,14 @@
 
 Writes f32.gguf (every matrix F32) and q8_0.gguf (the same matrices as Q8_0).
 The weights are random: no Liquid AI weights, code or vocabulary are used.
+
+With an output path, writes there the Q8_0 weights decoded to F32 instead: what
+an engine computes that does not quantize activations (see export_reference.py).
 """
 import hashlib
 import random
 import struct
+import sys
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -70,7 +74,15 @@ def quantize_q8_0(values):
     return out
 
 
-def build(quantized):
+def decode_q8_0(data):
+    out = b''
+    for i in range(0, len(data), 34):
+        scale, *weights = struct.unpack('<e32b', data[i:i + 34])
+        out += pack('<32f', *[scale * w for w in weights])
+    return out
+
+
+def build(quantized, decoded=False):
     rng = random.Random(1703)
     tensors = []
 
@@ -81,7 +93,8 @@ def build(quantized):
         else:
             values = [rng.uniform(-spread, spread) for _ in range(cols * rows)]
         if matrix and quantized:
-            tensors.append((name, dims, 8, quantize_q8_0(values)))
+            data = quantize_q8_0(values)
+            tensors.append((name, dims, 0, decode_q8_0(data)) if decoded else (name, dims, 8, data))
         else:
             tensors.append((name, dims, 0, pack(f'<{len(values)}f', *values)))
 
@@ -124,6 +137,9 @@ def build(quantized):
     return header + bytes(-len(header) % 32) + body
 
 
+if len(sys.argv) > 1:
+    Path(sys.argv[1]).write_bytes(build(True, decoded=True))
+    sys.exit()
 for filename, quantized in [('f32.gguf', False), ('q8_0.gguf', True)]:
     model = build(quantized)
     (root / filename).write_bytes(model)

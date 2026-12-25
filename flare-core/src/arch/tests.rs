@@ -1,8 +1,12 @@
+use super::gpu::GpuGraph;
 use super::ArchGraph;
 use crate::config::ModelConfig;
+use crate::error::ModelError;
 use crate::generate::Generator;
-use crate::model::{Model, ModelWeights};
+use crate::model::{ComputeBackend, ComputeError, GpuOutputHead, Model, ModelWeights};
 use crate::sampling::SamplingParams;
+use crate::tensor::Tensor;
+use std::sync::{Arc, Mutex};
 
 const VOCAB: usize = 16;
 
@@ -12,6 +16,7 @@ struct Recurrent {
     state: u64,
     len: usize,
     allocated: usize,
+    gpu: bool,
 }
 
 impl ArchGraph for Recurrent {
@@ -45,9 +50,96 @@ impl ArchGraph for Recurrent {
     fn state_bytes(&self) -> u64 {
         8
     }
+
+    fn gpu_graph(&self) -> Option<GpuGraph<'_>> {
+        self.gpu
+            .then(|| GpuGraph::new(1, &[1.0], 1e-5, GpuOutputHead::F32(&[0.0; VOCAB])))
+    }
+
+    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
+        tokens.iter().map(|&t| t as f32).collect()
+    }
+}
+
+/// What a [`ToyGpu`] did, seen from outside the model.
+#[derive(Default)]
+struct ToyGpuState {
+    graph: Recurrent,
+    uploaded: bool,
+    /// Tokens per call.
+    calls: Vec<usize>,
+    fail_next: bool,
+}
+
+/// Runs the toy as a GPU would, with its own state.
+struct ToyGpu(Arc<Mutex<ToyGpuState>>);
+
+impl ComputeBackend for ToyGpu {
+    fn matmul(&self, _: &Tensor, _: &Tensor, _: &mut Tensor) {
+        unreachable!("the graph runs as a whole")
+    }
+    fn rmsnorm(&self, _: &Tensor, _: &Tensor, _: f32, _: &mut Tensor) {
+        unreachable!("the graph runs as a whole")
+    }
+    fn rope(&self, _: &mut Tensor, _: &mut Tensor, _: usize, _: usize, _: f32) {
+        unreachable!("the graph runs as a whole")
+    }
+    fn softmax(&self, _: &mut Tensor) {
+        unreachable!("the graph runs as a whole")
+    }
+    fn silu_mul(&self, _: &Tensor, _: &Tensor, _: &mut Tensor) {
+        unreachable!("the graph runs as a whole")
+    }
+    fn supports_gpu_forward(&self) -> bool {
+        true
+    }
+    fn has_gpu_weights(&self) -> bool {
+        self.0.lock().unwrap().uploaded
+    }
+    fn upload_graph(&self, graph: &GpuGraph<'_>) -> bool {
+        graph.validate().unwrap();
+        self.0.lock().unwrap().uploaded = true;
+        true
+    }
+    fn forward_graph_gpu(
+        &self,
+        input: &[f32],
+        start: usize,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        let mut gpu = self.0.lock().unwrap();
+        if std::mem::take(&mut gpu.fail_next) {
+            return Err(ComputeError::Gpu("lost".into()));
+        }
+        if start == 0 {
+            gpu.graph.reset();
+        }
+        let tokens: Vec<u32> = input.iter().map(|&t| t as u32).collect();
+        gpu.calls.push(tokens.len());
+        Ok(Some(gpu.graph.forward(&tokens, start)))
+    }
+    fn name(&self) -> &'static str {
+        "toy-gpu"
+    }
+}
+
+/// A model on the toy GPU, and the GPU's side of it.
+fn gpu_model() -> (Model, Arc<Mutex<ToyGpuState>>) {
+    let mut m = model_with(Recurrent {
+        gpu: true,
+        ..Default::default()
+    });
+    let state = Arc::default();
+    m.set_backend(Box::new(ToyGpu(Arc::clone(&state))));
+    m.reset();
+    assert_eq!(m.backend().name(), "toy-gpu");
+    (m, state)
 }
 
 fn model() -> Model {
+    model_with(Recurrent::default())
+}
+
+fn model_with(graph: Recurrent) -> Model {
     let config = ModelConfig {
         vocab_size: VOCAB,
         hidden_dim: 8,
@@ -59,10 +151,7 @@ fn model() -> Model {
         max_seq_len: 64,
         ..ModelConfig::default()
     };
-    Model::new(
-        config,
-        ModelWeights::from_graph(Box::<Recurrent>::default()),
-    )
+    Model::new(config, ModelWeights::from_graph(Box::new(graph)))
 }
 
 const PROMPT: [u32; 7] = [3, 1, 4, 1, 5, 9, 2];
@@ -124,4 +213,87 @@ fn speculation_is_off_because_it_rolls_back() {
     assert_eq!(expected.len(), 20);
     assert_eq!(run(true, false), expected);
     assert_eq!(run(false, true), expected);
+}
+
+#[test]
+fn a_graph_runs_on_the_gpu_and_continues_there() {
+    let expected = model().forward_prefill(&PROMPT).data().to_vec();
+    let (mut m, gpu) = gpu_model();
+    m.forward_prefill_chunk(&PROMPT[..3]).unwrap();
+    m.forward_prefill_chunk(&PROMPT[3..6]).unwrap();
+    assert_eq!(m.forward(PROMPT[6], 6).data(), expected);
+    assert_eq!(gpu.lock().unwrap().calls, [3, 3, 1]);
+
+    // Extended, then edited: the second starts over.
+    let longer: Vec<u32> = PROMPT.into_iter().chain([8, 8]).collect();
+    assert_eq!(m.retain_kv_prefix(&longer), PROMPT.len());
+    m.forward_prefill_chunk(&longer[PROMPT.len()..]).unwrap();
+    assert_eq!(m.retain_kv_prefix(&PROMPT), 0);
+    let restarted = ready(m.forward_prefill_chunk_async(&PROMPT)).unwrap();
+    assert_eq!(restarted.data(), expected);
+    // A whole prompt starts over by itself.
+    assert_eq!(m.forward_prefill(&PROMPT).data(), expected);
+
+    // Decoding continues past the context length; a longer prompt does not fit
+    // and runs on the CPU.
+    let long: Vec<u32> = (0..70).map(|i| i % 16).collect();
+    let mut cpu = model();
+    let mut logits = m.forward_prefill(&long[..60]).data().to_vec();
+    let mut wanted = cpu.forward_prefill(&long[..60]).data().to_vec();
+    for (pos, &token) in long.iter().enumerate().skip(60) {
+        assert_eq!(logits, wanted);
+        logits = m.forward(token, pos).data().to_vec();
+        wanted = cpu.forward(token, pos).data().to_vec();
+    }
+    assert_eq!(logits, wanted);
+    let calls = gpu.lock().unwrap().calls.len();
+    assert_eq!(m.forward_prefill(&long).data(), wanted);
+    assert_eq!(gpu.lock().unwrap().calls.len(), calls);
+}
+
+#[test]
+fn a_graph_without_a_gpu_version_stays_on_the_cpu() {
+    let mut m = model();
+    assert!(!m.graph_supports_gpu());
+    let gpu: Arc<Mutex<ToyGpuState>> = Arc::default();
+    m.set_backend(Box::new(ToyGpu(Arc::clone(&gpu))));
+    assert_eq!(m.backend().name(), "cpu");
+    assert!(!gpu.lock().unwrap().uploaded);
+}
+
+#[test]
+fn a_failed_gpu_loses_the_context_and_leaves_the_cpu() {
+    let expected = model().forward_prefill(&PROMPT).data().to_vec();
+
+    // A new prompt continues on the CPU.
+    let (mut m, gpu) = gpu_model();
+    gpu.lock().unwrap().fail_next = true;
+    assert_eq!(m.forward_prefill_chunk(&PROMPT).unwrap().data(), expected);
+    assert_eq!(m.backend().name(), "cpu");
+
+    // Anything that needs the lost state is an error, then starts over.
+    for decode in [false, true] {
+        let (mut m, gpu) = gpu_model();
+        m.forward_prefill_chunk(&PROMPT[..6]).unwrap();
+        gpu.lock().unwrap().fail_next = true;
+        if decode {
+            assert!(ready(m.try_forward_async(PROMPT[6], 6)).is_err());
+        } else {
+            let error = m.forward_prefill_chunk(&PROMPT[6..]).unwrap_err();
+            assert!(matches!(error, ModelError::GpuContextLost(_)), "{error}");
+        }
+        assert_eq!(m.backend().name(), "cpu");
+        assert!(m.kv_cache().is_empty());
+        assert_eq!(m.forward_prefill_chunk(&PROMPT).unwrap().data(), expected);
+    }
+}
+
+/// Finish a future that never waits, as those of the toy.
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("the toy GPU never waits"),
+    }
 }

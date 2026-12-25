@@ -1,9 +1,9 @@
 # Liquid LFM3 (text)
 
-Flare runs the LFM3 text architecture (`general.architecture = lfm3`) on native
-and WASM CPU. Its output matches llama.cpp on small random models. **No official
-weights have been run yet**, so preflight reports CPU support as experimental.
-WebGPU is refused.
+Flare runs the LFM3 text architecture (`general.architecture = lfm3`) on CPU and
+WebGPU, natively and in the browser. Its output matches llama.cpp on small random
+models. **No official weights have been run yet**, so preflight reports both as
+experimental.
 
 ## License of the weights
 
@@ -61,8 +61,12 @@ a difference.
   1.2 GiB, and 2.0 GiB for Q8_0, below the 4 GiB limit. With the copy that the page
   holds while loading, both exceed the default 2 GiB budget, so `memory.fits` is
   false. Neither file was loaded in a browser.
-- **WebGPU:** `init_gpu()` returns false and the SDK rejects
-  `backend: 'webgpu'`. A native GPU backend falls back to the CPU.
+- **WebGPU:** prompts and generation run on the GPU with one readback per step,
+  and the context stays there. Keys and values are f16 where the device allows.
+  Logits differ slightly from the CPU for quantized files, because the CPU rounds
+  activations and the GPU does not. If a weight or the context does not fit the
+  device's buffer limits, `init_gpu()` returns false and the CPU is used. Speed
+  was not measured.
 - **Native:** the server and CLI load it. The iOS/macOS engine still accepts
   Qwen3 only.
 

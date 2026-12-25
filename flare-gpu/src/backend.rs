@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+use flare_core::arch::gpu::GpuGraph;
 use flare_core::model::{
     ComputeBackend, ComputeError, GpuLayerNorms, GpuOutputHead, GpuPrefillInput, RawWeight,
     WeightFormat,
@@ -14,6 +15,7 @@ use crate::buffers::{self, BufferPool, UniformArena};
 use crate::kv_cache::GpuKvCache;
 use crate::pipeline::{try_create_wgpu_cache, CachedPipeline, PipelineCache};
 
+mod graph;
 mod prefill;
 
 #[derive(Debug, Error)]
@@ -319,6 +321,8 @@ pub struct WebGpuBackend {
     /// Pre-allocated intermediate buffers for `forward_single_token_gpu`.
     /// Allocated once when `upload_weights_to_gpu` is called.
     gpu_forward_buffers: Mutex<Option<GpuForwardBuffers>>,
+    /// Layers and state of a model with its own graph (`upload_graph`).
+    graph: Mutex<Option<graph::ResidentGraph>>,
     /// Per-dispatch uniform params for the single-submit forward pass.
     uniform_arena: Mutex<UniformArena>,
     /// Divisors of the rotary frequencies for resident decode; empty when unscaled.
@@ -443,6 +447,7 @@ impl WebGpuBackend {
             gpu_kv_cache: Mutex::new(None),
             gpu_weights: Mutex::new(None),
             gpu_forward_buffers: Mutex::new(None),
+            graph: Mutex::new(None),
             uniform_arena,
             rope_factors: Mutex::new(Vec::new()),
             attention_scale: Mutex::new(None),
@@ -4154,6 +4159,32 @@ impl WebGpuBackend {
             .await
     }
 
+    /// Run `submit`, which submits a resident pass and returns its staging
+    /// buffer, and read the logits back.
+    ///
+    /// As in `try_forward_single_token_gpu_async`: cover pipeline creation,
+    /// encoding and submission, and pop every scope before the first await.
+    async fn submit_checked(
+        &self,
+        submit: impl FnOnce() -> wgpu::Buffer,
+    ) -> Result<Vec<f32>, GpuError> {
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal_scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let staging = submit();
+        let validation = validation_scope.pop();
+        let internal = internal_scope.pop();
+        let oom = oom_scope.pop();
+        let logits = self
+            .read_logits_checked(staging, [validation, internal, oom])
+            .await;
+        if logits.is_err() {
+            // One of them may be what failed.
+            self.forget_bind_groups();
+        }
+        logits
+    }
+
     /// Wait for a submitted forward pass and copy its logits out of `staging`.
     /// `errors` are the popped error scopes that covered the submission.
     async fn read_logits_checked<F>(
@@ -5575,6 +5606,39 @@ impl ComputeBackend for WebGpuBackend {
 
     fn has_gpu_weights(&self) -> bool {
         WebGpuBackend::has_gpu_weights(self)
+    }
+
+    fn upload_graph(&self, graph: &GpuGraph<'_>) -> bool {
+        self.upload_resident_graph(graph)
+            .inspect_err(|reason| log::warn!("flare-gpu: cannot run this model graph: {reason}"))
+            .is_ok()
+    }
+
+    fn forward_graph_gpu(
+        &self,
+        input: &[f32],
+        start: usize,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        // As in `forward_prefill_gpu`.
+        if cfg!(target_arch = "wasm32") {
+            return Ok(None);
+        }
+        pollster::block_on(self.forward_graph_gpu_async(input, start))
+    }
+
+    fn forward_graph_gpu_async<'a>(
+        &'a self,
+        input: &'a [f32],
+        start: usize,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Option<Vec<f32>>, ComputeError>> + 'a>,
+    > {
+        Box::pin(async move {
+            self.run_resident_graph(input, start)
+                .await
+                .map(Some)
+                .map_err(|e| ComputeError::Gpu(e.to_string()))
+        })
     }
 
     fn name(&self) -> &'static str {
