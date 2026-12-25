@@ -1,14 +1,14 @@
 //! LFM3 against independent llama.cpp references. See `fixtures/lfm3/README.md`.
 use flare_core::{
-    arch::lfm3::{Lfm3LayerKind, Lfm3Model},
-    error::ModelError,
+    config::Architecture, generate::Generator, model::Model, sampling::SamplingParams,
 };
 use flare_loader::{
-    arch::lfm3,
     gguf::{GgufError, GgufFile, MetadataValue, TensorInfo},
+    inspect::{inspect_gguf_prefix, InspectOptions, InspectStatus, SupportLevel, Target},
     quantize::QuantFormat,
+    weights::*,
 };
-use std::{io::Cursor, sync::Arc};
+use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 const F32: &[u8] = include_bytes!("fixtures/lfm3/f32.gguf");
 const Q8_0: &[u8] = include_bytes!("fixtures/lfm3/q8_0.gguf");
@@ -19,10 +19,28 @@ const REFERENCE: &str = include_str!("fixtures/lfm3/reference.json");
 const F32_BOUND: f32 = 5e-5;
 const Q8_0_BOUND: f32 = 0.3;
 
-fn load(bytes: &[u8]) -> Lfm3Model {
+fn header(bytes: &[u8]) -> GgufFile {
+    GgufFile::parse_header(&mut Cursor::new(bytes)).unwrap()
+}
+
+/// Load after `change` edited the parsed header, with room for `context` tokens.
+fn try_load(
+    bytes: &[u8],
+    context: usize,
+    change: impl Fn(&mut GgufFile),
+) -> Result<Model, GgufError> {
     let mut reader = Cursor::new(bytes);
-    let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    lfm3::load(&gguf, &mut reader, usize::MAX).unwrap()
+    let mut gguf = GgufFile::parse_header(&mut reader)?;
+    change(&mut gguf);
+    let mut config = gguf.to_model_config()?;
+    config.max_seq_len = config.max_seq_len.min(context);
+    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, true)?;
+    assert!(raw.is_none(), "the graph holds its own packed weights");
+    Ok(Model::new(config, weights))
+}
+
+fn load(bytes: &[u8]) -> Model {
+    try_load(bytes, usize::MAX, |_| ()).unwrap()
 }
 
 struct Case {
@@ -72,10 +90,10 @@ fn max_error(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Feed `tokens` in pieces of `chunk` and return the last logits.
-fn feed(model: &mut Lfm3Model, tokens: &[u32], chunk: usize) -> Vec<f32> {
+fn feed(model: &mut Model, tokens: &[u32], chunk: usize) -> Vec<f32> {
     let mut logits = Vec::new();
     for part in tokens.chunks(chunk) {
-        logits = model.process(part, model.len()).unwrap();
+        logits = model.forward_prefill_chunk(part).unwrap().data().to_vec();
     }
     logits
 }
@@ -96,54 +114,85 @@ fn logits_and_greedy_tokens_match_llama_cpp() {
                 assert_eq!(argmax(&logits), *token, "{label}");
                 worst = worst.max(max_error(&logits, expected));
                 assert!(worst <= case.bound, "{label}: error {worst}");
-                logits = model.process(&[*token], model.len()).unwrap();
+                let position = case.prompt.len() + step;
+                logits = model.forward(*token, position).data().to_vec();
             }
             println!("prompt {}, chunk {chunk}: {worst}", case.prompt.len());
         }
     }
 }
 
+/// Every way the engines load a file gives the same model.
 #[test]
-fn zero_copy_loading_gives_the_same_logits() {
+fn all_load_paths_give_the_same_logits() {
+    let prompt: Vec<u32> = (0..20).collect();
     for bytes in [F32, Q8_0] {
-        let gguf = GgufFile::parse_header(&mut Cursor::new(bytes)).unwrap();
-        let mut mapped = lfm3::load_zero_copy(&gguf, Arc::new(bytes), 64).unwrap();
-        let prompt: Vec<u32> = (0..20).collect();
-        assert_eq!(
-            mapped.process(&prompt, 0).unwrap(),
-            load(bytes).process(&prompt, 0).unwrap()
-        );
-        assert_eq!(mapped.config().max_seq_len, 64);
+        let gguf = header(bytes);
+        let mut reader = Cursor::new(bytes);
+        let mut tensors = HashMap::new();
+        let mut raw = HashMap::new();
+        let packed = matmul_skip_set(&gguf).unwrap();
+        // Tied embedding, 8 x 3 FFN, 4 x 2 convolution and 4 x 5 attention matrices.
+        assert_eq!(packed.len(), if bytes == F32 { 0 } else { 53 });
+        for info in &gguf.tensors {
+            let start = (gguf.tensor_data_offset + info.offset) as usize;
+            let data = &bytes[start..start + info.byte_size() as usize];
+            let skip = packed.contains(&info.name);
+            let (tensor, packed) =
+                GgufFile::decode_tensor_from_bytes(info, data, skip, skip).unwrap();
+            tensors.insert(info.name.clone(), tensor);
+            raw.extend(packed.map(|p| (info.name.clone(), p)));
+        }
+        let zero_copy = load_model_weights_zero_copy(&gguf, Arc::new(bytes)).unwrap();
+        assert!(zero_copy.raw_layers.is_none() && zero_copy.token_embedding.is_none());
+        let expected = load(bytes).forward_prefill(&prompt).data().to_vec();
+        for (path, weights) in [
+            ("f32 entry", load_model_weights(&gguf, &mut reader).unwrap()),
+            (
+                "with raw",
+                load_model_weights_with_raw(&gguf, &mut reader).unwrap().0,
+            ),
+            ("zero copy", zero_copy.weights),
+            (
+                "tensor by tensor",
+                assemble_model_weights_from_maps(&gguf, tensors, raw)
+                    .unwrap()
+                    .0,
+            ),
+        ] {
+            let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
+            // What the engines call after loading must not disturb the graph.
+            assert!(!attach_quantized_output_weight(&gguf, &mut reader, &mut model).unwrap());
+            model.build_fused_f32_weights();
+            model.ensure_quantized_output_weight();
+            model.warmup();
+            assert!(model.has_own_graph());
+            assert_eq!(model.forward_prefill(&prompt).data(), expected, "{path}");
+        }
     }
 }
 
 #[test]
-fn header_describes_the_layers() {
-    use Lfm3LayerKind::{FullAttention as Full, ShortConv as Conv, SlidingAttention as Sliding};
-    let gguf = GgufFile::parse_header(&mut Cursor::new(F32)).unwrap();
-    let config = lfm3::config_from_header(&gguf).unwrap();
-    assert_eq!(
-        config.layers,
-        [Conv, Conv, Full, Conv, Sliding, Conv, Full, Sliding]
-    );
-    assert_eq!((config.sliding_window, config.conv_kernel), (8, 7));
-    assert_eq!((config.num_heads, config.num_kv_heads), (4, 2));
-    assert_eq!((config.hidden_dim, config.head_dim), (32, 16));
-    assert_eq!(config.rope_theta_full, 1e6);
-    assert_eq!(config.rope_theta_sliding, 1e4);
-    let model = load(F32);
-    let factors = &model.config().full_rope_factors;
-    assert_eq!(factors[..4], [1.0; 4]);
-    assert!(factors[4..].iter().all(|&f| f == 1e30));
+fn generation_matches_the_reference_tokens() {
+    for case in &cases() {
+        let mut model = load(case.model);
+        let params = SamplingParams {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        };
+        let expected: Vec<u32> = case.steps.iter().map(|s| s.0).collect();
+        let mut generator = Generator::new(&mut model, params);
+        let tokens = generator.generate(&case.prompt, expected.len(), None, || 0.5, |_, _| true);
+        assert_eq!(tokens, expected);
+    }
 }
 
 /// First prompt logits of a model whose header `change` edited.
 fn error_after(change: impl Fn(&mut GgufFile), case: &Case) -> f32 {
-    let mut reader = Cursor::new(case.model);
-    let mut gguf = GgufFile::parse_header(&mut reader).unwrap();
-    change(&mut gguf);
-    let mut model = lfm3::load(&gguf, &mut reader, usize::MAX).unwrap();
-    max_error(&model.process(&case.prompt, 0).unwrap(), &case.steps[0].1)
+    let mut model = try_load(case.model, usize::MAX, change).unwrap();
+    let logits = model.forward_prefill(&case.prompt);
+    max_error(logits.data(), &case.steps[0].1)
 }
 
 /// The reference must notice each LFM3-specific setting, otherwise the match
@@ -181,109 +230,99 @@ fn wrong_settings_fail_the_reference() {
         assert!(error > 10.0 * F32_BOUND, "{what}: only {error}");
     }
     // Partial rotation is weight data: unmask the tail.
-    let gguf = GgufFile::parse_header(&mut Cursor::new(F32)).unwrap();
-    let mut model = lfm3::load_with(&gguf, usize::MAX, |info| {
-        let start = (gguf.tensor_data_offset + info.offset) as usize;
-        let bytes = &F32[start..start + info.byte_size() as usize];
-        Ok(match info.name.as_str() {
-            "rope_freqs.weight" => [1f32; 8].iter().flat_map(|v| v.to_le_bytes()).collect(),
-            _ => bytes.to_vec(),
-        }
-        .into())
-    })
-    .unwrap();
-    let error = max_error(&model.process(&case.prompt, 0).unwrap(), &case.steps[0].1);
+    let gguf = header(F32);
+    let factors = gguf.find_tensor("rope_freqs.weight").unwrap();
+    let start = (gguf.tensor_data_offset + factors.offset) as usize;
+    let mut bytes = F32.to_vec();
+    for (i, value) in [1f32; 8].iter().enumerate() {
+        bytes[start + 4 * i..][..4].copy_from_slice(&value.to_le_bytes());
+    }
+    let logits = load(&bytes).forward_prefill(&case.prompt);
+    let error = max_error(logits.data(), &case.steps[0].1);
     assert!(error > 10.0 * F32_BOUND, "full rotation: only {error}");
 }
 
 #[test]
 fn context_reuse_is_exact_or_starts_over() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 29 + 3) % 128).collect();
-    let (first, rest) = prompt.split_at(25);
-    let mut fresh = load(F32);
-    let expected = fresh.process(&prompt, 0).unwrap();
+    let expected = load(F32).forward_prefill(&prompt).data().to_vec();
 
     // Continuing after everything that was processed is exact.
     let mut model = load(F32);
-    model.process(first, 0).unwrap();
-    assert_eq!(model.retain(25), 25);
-    assert_eq!(model.len(), 25);
-    assert!(max_error(&model.process(rest, 25).unwrap(), &expected) <= F32_BOUND);
+    model.forward_prefill(&prompt[..25]);
+    assert_eq!(model.retain_kv_prefix(&prompt), 25);
+    let reused = model.forward_prefill_chunk(&prompt[25..]).unwrap();
+    assert!(max_error(reused.data(), &expected) <= F32_BOUND);
 
-    // Any shorter or longer prefix starts over, also one token back, and
-    // nothing of the old context leaks into the next one.
-    for keep in [0, 1, 24, 39, 41, usize::MAX] {
+    // Any shorter prefix starts over, also one token back, and nothing of the
+    // old context leaks into the next one.
+    for shared in [0, 1, 24, 39] {
+        let mut other = prompt.clone();
+        other[shared] ^= 1;
         let mut model = load(F32);
-        model.process(&prompt, 0).unwrap();
-        model.process(&[1], 40).unwrap();
-        if keep == 41 {
-            assert_eq!(model.retain(keep), 41);
-            continue;
-        }
-        assert_eq!(model.retain(keep), 0, "keep {keep}");
-        assert!(model.is_empty());
-        assert_eq!(model.process(&prompt, 0).unwrap(), expected);
+        model.forward_prefill(&other);
+        assert_eq!(model.retain_kv_prefix(&prompt), 0, "{shared} shared");
+        assert!(model.kv_cache().is_empty());
+        let restarted = model.forward_prefill_chunk(&prompt).unwrap();
+        assert_eq!(restarted.data(), expected);
     }
 }
 
+/// Beyond the context length full attention forgets the oldest token, like the
+/// shared graph, however the tokens arrive.
 #[test]
-fn rejected_calls_leave_the_context_unchanged() {
-    let mut reader = Cursor::new(F32);
-    let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let mut model = lfm3::load(&gguf, &mut reader, 12).unwrap();
-    model.process(&[1, 2, 3], 0).unwrap();
-    assert!(model.process(&[], 3).is_err());
-    assert!(model.process(&[4], 0).is_err());
-    assert!(model.process(&[4], 4).is_err());
-    assert!(model.process(&[4, 128], 3).is_err());
-    assert!(matches!(
-        model.process(&[4; 10], 3),
-        Err(ModelError::ContextLengthExceeded {
-            current: 13,
-            max: 12
-        })
-    ));
-    let logits = model.process(&[4], 3).unwrap();
-    assert_eq!(logits, {
-        let mut other = load(F32);
-        other.process(&[1, 2, 3], 0).unwrap();
-        other.process(&[4], 3).unwrap()
-    });
-    model.process(&[4; 8], 4).unwrap();
-    assert!(model.process(&[4], 12).is_err());
+fn a_full_context_drops_the_oldest_tokens() {
+    let tokens: Vec<u32> = (0..60).map(|i| (i * 29 + 3) % 128).collect();
+    let run = |context: usize, first: usize| {
+        let mut model = try_load(F32, context, |_| ()).unwrap();
+        let mut logits = feed(&mut model, &tokens[..first], first);
+        for (position, &token) in tokens.iter().enumerate().skip(first) {
+            logits = model.forward(token, position).data().to_vec();
+        }
+        assert_eq!(model.config().max_seq_len, context);
+        logits
+    };
+    let expected = run(20, 20);
+    for first in [1, 7, 19] {
+        assert!(max_error(&run(20, first), &expected) <= F32_BOUND);
+    }
+    // One token more or less is visible in the logits.
+    for context in [19, 21, 60] {
+        assert!(max_error(&run(context, 10), &expected) > 10.0 * F32_BOUND);
+    }
+    let mut model = try_load(F32, 20, |_| ()).unwrap();
+    assert!(model.forward_prefill_chunk(&tokens[..21]).is_err());
+    assert!(max_error(model.forward_prefill(&tokens).data(), &expected) <= F32_BOUND);
 }
 
 #[test]
-fn state_size_is_bounded_by_the_estimate() {
-    let mut model = load(F32);
-    let config = model.config().clone();
-    // Three convolutions keep 6 rows of 32 values; nothing else yet.
-    assert_eq!(model.state_bytes(), 4 * 6 * 32 * 4);
-    assert_eq!(model.state_bytes() as u64, config.state_bytes(0));
-    // Two full layers store every token, two sliding ones only 7.
-    let row = 2 * 32 * 4;
-    assert_eq!(
-        config.state_bytes(200) - config.state_bytes(0),
-        2 * 200 * row + 2 * 7 * row
-    );
-    feed(&mut model, &[5; 200], 9);
-    assert!(model.state_bytes() as u64 >= config.state_bytes(200));
-    model.reset();
-    assert_eq!(model.state_bytes() as u64, config.state_bytes(0));
-}
-
-fn try_load(bytes: &[u8]) -> Result<Lfm3Model, GgufError> {
-    let mut reader = Cursor::new(bytes);
-    let gguf = GgufFile::parse_header(&mut reader)?;
-    lfm3::load(&gguf, &mut reader, 64)
-}
-
-/// Load after `change` edited the parsed header.
-fn load_changed(change: impl Fn(&mut GgufFile)) -> Result<Lfm3Model, GgufError> {
-    let mut reader = Cursor::new(F32);
-    let mut gguf = GgufFile::parse_header(&mut reader).unwrap();
-    change(&mut gguf);
-    lfm3::load(&gguf, &mut reader, 64)
+fn preflight_accepts_the_cpu_and_refuses_webgpu() {
+    for (target, context) in [(Target::Browser, 256), (Target::Native, 256)] {
+        let options = InspectOptions {
+            target,
+            webgpu_available: Some(true),
+            ..Default::default()
+        };
+        let size = Some(Q8_0.len() as u64);
+        let InspectStatus::Complete { report } = inspect_gguf_prefix(Q8_0, size, &options).unwrap()
+        else {
+            panic!("the header is complete");
+        };
+        assert!(report.architecture_supported && report.loadable);
+        assert_eq!(report.compatibility.cpu.status, SupportLevel::Experimental);
+        let webgpu = &report.compatibility.webgpu;
+        assert_eq!(webgpu.status, SupportLevel::Unsupported);
+        let refused = "Lfm3 WebGPU execution is unsupported; select backend: cpu";
+        assert!(webgpu.reasons.iter().any(|r| r == refused), "{webgpu:?}");
+        assert_eq!(report.context.engine_default, context);
+        assert_eq!(report.quantization.dominant, "Q8_0");
+        let memory = report.memory.unwrap();
+        // Everything but the norms, kernels and frequencies stays packed.
+        assert!(memory.weights_bytes < Q8_0.len() as u64);
+        // Four attention layers of 256 tokens; four convolutions round up to one.
+        assert_eq!(memory.kv_cache_bytes, 5 * 256 * 256);
+        assert_eq!(memory.gpu_upload_bytes, None);
+    }
 }
 
 #[test]
@@ -342,19 +381,19 @@ fn malformed_metadata_is_an_error() {
         ("expert_count", kv(4)),
     ];
     for (name, value) in changes {
-        let result = load_changed(|gguf| {
+        let result = try_load(F32, 64, |gguf| {
             gguf.metadata.insert(format!("lfm3.{name}"), value.clone());
         });
         assert!(result.is_err(), "{name} = {value:?} was accepted");
     }
-    let gguf = GgufFile::parse_header(&mut Cursor::new(F32)).unwrap();
+    let gguf = header(F32);
     for key in gguf.metadata.keys().filter(|k| k.starts_with("lfm3.")) {
-        let result = load_changed(|gguf| {
+        let result = try_load(F32, 64, |gguf| {
             gguf.metadata.remove(key);
         });
         assert_eq!(result.is_ok(), key == "lfm3.vocab_size", "without {key}");
     }
-    assert!(load_changed(|gguf| {
+    assert!(try_load(F32, 64, |gguf| {
         let hadamard = "prism.hadamard.version".to_owned();
         gguf.metadata.insert(hadamard, MetadataValue::Uint32(1));
     })
@@ -363,12 +402,7 @@ fn malformed_metadata_is_an_error() {
 
 #[test]
 fn malformed_tensors_are_an_error() {
-    let names: Vec<String> = GgufFile::parse_header(&mut Cursor::new(F32))
-        .unwrap()
-        .tensors
-        .iter()
-        .map(|t| t.name.clone())
-        .collect();
+    let names: Vec<String> = header(F32).tensors.iter().map(|t| t.name.clone()).collect();
     fn find<'a>(gguf: &'a mut GgufFile, name: &str) -> &'a mut TensorInfo {
         gguf.tensors.iter_mut().find(|t| t.name == name).unwrap()
     }
@@ -391,7 +425,7 @@ fn malformed_tensors_are_an_error() {
             ),
         ];
         for (what, change) in changes {
-            assert!(load_changed(change).is_err(), "{name}: {what}");
+            assert!(try_load(F32, 64, change).is_err(), "{name}: {what}");
         }
     }
     // Rows of 32 are not whole blocks of 256, and vectors are never packed.
@@ -401,12 +435,12 @@ fn malformed_tensors_are_an_error() {
         ("blk.0.shortconv.conv.weight", QuantFormat::Q8_0),
     ] {
         assert!(
-            load_changed(|g| find(g, name).dtype = dtype).is_err(),
+            try_load(F32, 64, |g| find(g, name).dtype = dtype).is_err(),
             "{name}"
         );
     }
     let extra = |name: &'static str| {
-        load_changed(move |g| {
+        try_load(F32, 64, move |g| {
             let mut tensor = g.tensors[0].clone();
             tensor.name = name.into();
             g.tensors.push(tensor);
@@ -417,19 +451,18 @@ fn malformed_tensors_are_an_error() {
     // An untied head is the one optional tensor.
     let mut untied = extra("output.weight").unwrap();
     assert_eq!(
-        untied.process(&[2, 4, 7], 0).unwrap(),
-        load(F32).process(&[2, 4, 7], 0).unwrap()
+        untied.forward_prefill(&[2, 4, 7]).data(),
+        load(F32).forward_prefill(&[2, 4, 7]).data()
     );
 }
 
 #[test]
 fn truncated_files_are_an_error() {
     for bytes in [F32, Q8_0] {
-        let header = GgufFile::parse_header(&mut Cursor::new(bytes))
-            .unwrap()
-            .tensor_data_offset as usize;
-        for len in (0..header).step_by(37).chain([header, bytes.len() - 1]) {
-            assert!(try_load(&bytes[..len]).is_err(), "cut to {len} bytes");
+        let data = header(bytes).tensor_data_offset as usize;
+        for len in (0..data).step_by(37).chain([data, bytes.len() - 1]) {
+            let cut = &bytes[..len];
+            assert!(try_load(cut, 64, |_| ()).is_err(), "cut to {len} bytes");
         }
     }
 }
@@ -437,9 +470,7 @@ fn truncated_files_are_an_error() {
 /// Deterministic byte damage in the header: an error or a working model.
 fn damage_header(seed: u32) {
     let mut damaged = Q8_0.to_vec();
-    let header = GgufFile::parse_header(&mut Cursor::new(Q8_0))
-        .unwrap()
-        .tensor_data_offset as usize;
+    let header = header(Q8_0).tensor_data_offset as usize;
     let mut state = seed;
     let mut next = || {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -448,11 +479,11 @@ fn damage_header(seed: u32) {
     for _ in 0..3000 {
         let at = next() as usize % header;
         let old = std::mem::replace(&mut damaged[at], next() as u8);
-        if let Ok(mut model) = try_load(&damaged) {
+        if let Ok(mut model) = try_load(&damaged, 64, |_| ()) {
             let vocab = model.config().vocab_size as u32;
             let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|t| t % vocab);
             let fits = tokens.len().min(model.config().max_seq_len);
-            model.process(&tokens[..fits], 0).unwrap();
+            model.forward_prefill(&tokens[..fits]);
         }
         damaged[at] = old;
     }
@@ -498,19 +529,26 @@ fn real_lfm3_tokenizer_matches_hf_ids() {
     );
 }
 
-/// The official header alone: shapes, layer order and the embedded vocabulary.
+/// The official header alone: preflight and the embedded vocabulary.
 #[test]
 #[ignore = "requires an LFM3-1.7B GGUF or its first 8,247,360 bytes; set LFM3_HEADER"]
 fn real_lfm3_header_is_accepted() {
     use flare_core::tokenizer::Tokenizer;
     let bytes = std::fs::read(std::env::var("LFM3_HEADER").expect("LFM3_HEADER")).unwrap();
-    let gguf = GgufFile::parse_header(&mut Cursor::new(&bytes)).unwrap();
-    let config = lfm3::config_from_header(&gguf).unwrap();
-    let count = |kind| config.layers.iter().filter(|&&k| k == kind).count();
-    assert_eq!(count(Lfm3LayerKind::ShortConv), 13);
-    assert_eq!(count(Lfm3LayerKind::FullAttention), 6);
-    assert_eq!(count(Lfm3LayerKind::SlidingAttention), 5);
-    assert_eq!((config.sliding_window, config.conv_kernel), (256, 7));
+    let gguf = header(&bytes);
+    let config = gguf.to_model_config().unwrap();
+    assert_eq!(config.architecture, Architecture::Lfm3);
+    assert_eq!((config.num_layers, config.hidden_dim), (24, 2048));
+    let options = InspectOptions {
+        context_length: Some(4096),
+        ..Default::default()
+    };
+    let InspectStatus::Complete { report } = inspect_gguf_prefix(&bytes, None, &options).unwrap()
+    else {
+        panic!("the header is complete");
+    };
+    assert!(report.loadable);
+    println!("{:#?}\n{:#?}", report.compatibility, report.memory);
     let tokenizer = flare_loader::tokenizer::bpe_tokenizer_from_gguf(&gguf).unwrap();
     assert_eq!(tokenizer.bos_token_id(), Some(124894));
     assert_eq!(tokenizer.eos_token_id(), Some(124900));
@@ -534,7 +572,10 @@ fn real_lfm3_reference() {
         serde_json::from_str(&std::fs::read_to_string(reference).unwrap()).unwrap();
     let path = std::env::var("LFM3_GGUF").expect("LFM3_GGUF");
     let (gguf, source) = flare_loader::mmap::open_gguf(path).unwrap();
-    let mut model = lfm3::load_zero_copy(&gguf, source, 1024).unwrap();
+    let mut config = gguf.to_model_config().unwrap();
+    config.max_seq_len = 1024;
+    let weights = load_model_weights_zero_copy(&gguf, source).unwrap().weights;
+    let mut model = Model::new(config, weights);
     let mut worst = 0.0f32;
     for case in reference["cases"].as_array().unwrap() {
         let prompt: Vec<u32> = serde_json::from_value(case["prompt"].clone()).unwrap();
@@ -554,7 +595,7 @@ fn real_lfm3_reference() {
                     // The coarse cross-kernel bound of the other real models.
                     assert!(error <= 0.8 + 0.02 * value.abs(), "{label}: {error}");
                 }
-                logits = model.process(&[token], model.len()).unwrap();
+                logits = model.forward(token, prompt.len() + step).data().to_vec();
             }
         }
     }

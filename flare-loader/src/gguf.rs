@@ -298,6 +298,9 @@ impl GgufFile {
         let arch_str = self
             .architecture()
             .ok_or_else(|| GgufError::MissingMetadata("general.architecture".into()))?;
+        if let Some(config) = crate::arch::config(self)? {
+            return Ok(config);
+        }
 
         let architecture = match arch_str.to_lowercase().as_str() {
             "llama" => Architecture::Llama,

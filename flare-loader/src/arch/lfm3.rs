@@ -4,19 +4,22 @@
 //! whatever this module does not implement is an error: a key or tensor that
 //! were silently ignored would give wrong text instead of a message.
 
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
 
 use flare_core::arch::lfm3::{
     Lfm3Config, Lfm3Layer, Lfm3LayerKind, Lfm3Matrix, Lfm3Model, Lfm3Operator, Lfm3Weights,
 };
-use flare_core::model::{ByteSource, RawWeight, WeightBytes};
+use flare_core::config::{Architecture, ModelConfig};
+use flare_core::model::{ModelWeights, RawWeight};
+use flare_core::tensor::Tensor;
 
 use crate::gguf::{self, GgufError, GgufFile, MetadataValue, TensorInfo};
 use crate::quantize::QuantFormat;
 
 /// `general.architecture` of these files.
-pub const ARCHITECTURE: &str = "lfm3";
+pub(crate) const ARCHITECTURE: &str = "lfm3";
+const OUTPUT: &str = "output.weight";
+const CONV_KERNEL: &str = ".shortconv.conv.weight";
 /// More layers than any plausible model; bounds work on a hostile header.
 const MAX_LAYERS: usize = 1024;
 
@@ -251,8 +254,8 @@ fn check_tensors(
     tensors: &HashMap<&str, &TensorInfo>,
 ) -> Result<(), GgufError> {
     let mut expected = expected_tensors(c, sandwich);
-    if tensors.contains_key("output.weight") {
-        expected.push(("output.weight".into(), vec![c.hidden_dim, c.vocab_size]));
+    if tensors.contains_key(OUTPUT) {
+        expected.push((OUTPUT.into(), vec![c.hidden_dim, c.vocab_size]));
     }
     for (name, dims) in &expected {
         let info = tensor(tensors, name)?;
@@ -282,8 +285,7 @@ fn check_tensors(
         )));
     }
     if tensors.len() != expected.len() {
-        let known: std::collections::HashSet<&str> =
-            expected.iter().map(|(name, _)| name.as_str()).collect();
+        let known: HashSet<&str> = expected.iter().map(|(name, _)| name.as_str()).collect();
         let mut extra: Vec<&str> = tensors
             .keys()
             .copied()
@@ -302,87 +304,63 @@ fn is_float(format: QuantFormat) -> bool {
     )
 }
 
-/// Check that a header describes an LFM3 text model this crate can run, and
-/// return its configuration. `full_rope_factors` is empty: it is weight data.
-pub fn config_from_header(gguf: &GgufFile) -> Result<Lfm3Config, GgufError> {
-    read_header(gguf).map(|header| header.config)
-}
-
-/// Load a model from a seekable GGUF, copying its weights.
-///
-/// `max_seq_len` limits the context; the trained length is the upper bound.
-///
-/// # Errors
-/// For anything malformed or unsupported, including a truncated file.
-pub fn load<R: Read + Seek>(
-    gguf: &GgufFile,
-    reader: &mut R,
-    max_seq_len: usize,
-) -> Result<Lfm3Model, GgufError> {
-    let end = reader.seek(SeekFrom::End(0))?;
-    load_with(gguf, max_seq_len, |info| {
-        let (start, len) = file_range(gguf, info, end)?;
-        reader.seek(SeekFrom::Start(start as u64))?;
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes)?;
-        Ok(bytes.into())
+/// Validated configuration for the engine around the graph. `num_kv_heads`,
+/// `rope_theta` and the norm epsilon describe the full-attention layers.
+pub(crate) fn config(gguf: &GgufFile) -> Result<ModelConfig, GgufError> {
+    let c = read_header(gguf)?.config;
+    Ok(ModelConfig {
+        architecture: Architecture::Lfm3,
+        vocab_size: c.vocab_size,
+        hidden_dim: c.hidden_dim,
+        intermediate_dim: c.intermediate_dim,
+        num_layers: c.layers.len(),
+        num_heads: c.num_heads,
+        num_kv_heads: c.num_kv_heads,
+        head_dim: c.head_dim,
+        max_seq_len: c.max_seq_len,
+        rope_theta: c.rope_theta_full,
+        rms_norm_eps: c.norm_eps,
+        ..ModelConfig::default()
     })
 }
 
-/// As [`load`], from a complete file in memory (typically a memory map).
-/// Weights in a format the CPU reads directly borrow from `source`.
-pub fn load_zero_copy(
-    gguf: &GgufFile,
-    source: ByteSource,
-    max_seq_len: usize,
-) -> Result<Lfm3Model, GgufError> {
-    let end = (*source).as_ref().len() as u64;
-    load_with(gguf, max_seq_len, |info| {
-        let (start, len) = file_range(gguf, info, end)?;
-        WeightBytes::shared(source.clone(), start, len)
-            .ok_or_else(|| invalid(format!("{} lies outside the file", info.name)))
-    })
+/// Bytes of state after `tokens` tokens.
+pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<u64, GgufError> {
+    let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
+    Ok(read_header(gguf)?.config.state_bytes(tokens))
 }
 
-/// Start and length of a tensor's data in a file of `end` bytes.
-fn file_range(gguf: &GgufFile, info: &TensorInfo, end: u64) -> Result<(usize, usize), GgufError> {
-    let len = info.byte_size();
-    gguf.tensor_data_offset
-        .checked_add(info.offset)
-        .filter(|start| start.checked_add(len).is_some_and(|stop| stop <= end))
-        .and_then(|start| Some((start.try_into().ok()?, len.try_into().ok()?)))
-        .ok_or_else(|| invalid(format!("{} lies outside the file", info.name)))
+/// Every quantized matrix, the embedding included, runs on its packed bytes.
+pub(crate) fn packed_tensors(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    let Header {
+        config, sandwich, ..
+    } = read_header(gguf)?;
+    Ok(expected_tensors(&config, sandwich)
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain([OUTPUT.to_owned()])
+        .filter(|name| !name.ends_with(CONV_KERNEL))
+        .filter(|name| gguf.find_tensor(name).is_some_and(gguf::can_pack_for_cpu))
+        .collect())
 }
 
-/// Assemble a model from tensor bytes supplied by `fetch`, which is called
-/// once per tensor.
-pub fn load_with(
+/// Build the graph, taking its tensors out of `dense` and `packed`.
+pub(crate) fn assemble(
     gguf: &GgufFile,
-    max_seq_len: usize,
-    mut fetch: impl FnMut(&TensorInfo) -> Result<WeightBytes, GgufError>,
-) -> Result<Lfm3Model, GgufError> {
+    dense: &mut HashMap<String, Tensor>,
+    packed: &mut HashMap<String, RawWeight>,
+) -> Result<ModelWeights, GgufError> {
     let Header {
         mut config,
         sandwich,
         tensors,
     } = read_header(gguf)?;
-    let mut bytes = |name: &str| -> Result<_, GgufError> {
-        let info = tensor(&tensors, name)?;
-        let bytes = fetch(info)?;
-        if bytes.len() as u64 != info.byte_size() {
-            return Err(invalid(format!("{name} has the wrong length")));
-        }
-        Ok((info, bytes))
+    let mut take = |name: &str| {
+        let tensor = dense.remove(name);
+        tensor.ok_or_else(|| GgufError::TensorNotFound(name.into()))
     };
-    let decode = |info: &TensorInfo, bytes: &[u8]| {
-        gguf::dequantize_tensor(bytes, info.dtype, info.numel() as usize)
-    };
-    let mut vector = |name: &str| {
-        let (info, data) = bytes(name)?;
-        decode(info, &data)
-    };
+    let mut vector = |name: &str| take(name).map(|t| t.data().to_vec());
     config.full_rope_factors = vector("rope_freqs.weight")?;
-    config.max_seq_len = config.max_seq_len.min(max_seq_len);
     let output_norm = vector("output_norm.weight")?;
     let mut norms = Vec::with_capacity(config.layers.len());
     for (i, kind) in config.layers.iter().enumerate() {
@@ -399,24 +377,15 @@ pub fn load_with(
         norms.push((pre, post, inner));
     }
     let mut matrix = |name: &str| -> Result<Lfm3Matrix, GgufError> {
-        let (info, data) = bytes(name)?;
-        let (cols, rows) = (info.dimensions[0] as usize, info.dimensions[1] as usize);
-        if is_float(info.dtype) {
-            let data = decode(info, &data)?;
-            return Ok(Lfm3Matrix::Dense { data, rows, cols });
+        let tensor = take(name)?;
+        if let Some(raw) = packed.remove(name) {
+            return Ok(Lfm3Matrix::Packed(raw));
         }
-        Ok(Lfm3Matrix::Packed(
-            match gguf::quant_to_weight_format(info.dtype) {
-                Some(format) if gguf::has_cpu_kernel(info.dtype) => RawWeight {
-                    data,
-                    format,
-                    num_rows: rows,
-                    blocks_per_row: cols / format.weights_per_block(),
-                },
-                // Converted to Q8_0.
-                _ => gguf::pack_for_cpu(info, data.to_vec())?,
-            },
-        ))
+        let &[cols, rows] = tensor.shape() else {
+            return Err(invalid(format!("{name} is not a matrix")));
+        };
+        let data = tensor.data().to_vec();
+        Ok(Lfm3Matrix::Dense { data, rows, cols })
     };
     let mut layers = Vec::with_capacity(config.layers.len());
     for (i, (kind, ((operator_norm, ffn_norm), post_norms, inner))) in
@@ -451,12 +420,80 @@ pub fn load_with(
     }
     let weights = Lfm3Weights {
         token_embedding: matrix("token_embd.weight")?,
-        output: match tensors.contains_key("output.weight") {
-            true => Some(matrix("output.weight")?),
+        output: match tensors.contains_key(OUTPUT) {
+            true => Some(matrix(OUTPUT)?),
             false => None,
         },
         layers,
         output_norm,
     };
-    Lfm3Model::new(config, weights).map_err(invalid)
+    let model = Lfm3Model::new(config, weights).map_err(invalid)?;
+    Ok(ModelWeights::from_graph(Box::new(model)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const F32: &[u8] = include_bytes!("../../tests/fixtures/lfm3/f32.gguf");
+
+    #[test]
+    fn header_describes_the_layers() {
+        use Lfm3LayerKind::{FullAttention as Full, ShortConv as Conv, SlidingAttention as Slide};
+        let gguf = GgufFile::parse_header(&mut Cursor::new(F32)).unwrap();
+        let c = read_header(&gguf).unwrap().config;
+        assert_eq!(c.layers, [Conv, Conv, Full, Conv, Slide, Conv, Full, Slide]);
+        assert_eq!((c.sliding_window, c.conv_kernel), (8, 7));
+        assert_eq!((c.num_heads, c.num_kv_heads), (4, 2));
+        assert_eq!((c.hidden_dim, c.head_dim), (32, 16));
+        assert_eq!((c.rope_theta_full, c.rope_theta_sliding), (1e6, 1e4));
+    }
+
+    #[test]
+    fn enormous_contexts_do_not_overflow_preflight() {
+        use crate::inspect::{inspect_gguf_prefix, InspectOptions, InspectStatus};
+        let mut gguf = GgufFile::parse_header(&mut Cursor::new(F32)).unwrap();
+        let context = "lfm3.context_length".to_owned();
+        let huge = MetadataValue::Uint64(usize::MAX as u64);
+        gguf.metadata.insert(context, huge);
+        assert_eq!(state_bytes(&gguf, u64::MAX).unwrap(), u64::MAX);
+        let options = InspectOptions {
+            context_length: Some(u64::MAX),
+            ..Default::default()
+        };
+        let status = inspect_gguf_prefix(F32, None, &options).unwrap();
+        assert!(matches!(status, InspectStatus::Complete { .. }));
+    }
+
+    #[test]
+    fn state_stays_below_the_estimate() {
+        let mut reader = Cursor::new(F32);
+        let gguf = GgufFile::parse_header(&mut reader).unwrap();
+        let config = read_header(&gguf).unwrap().config;
+        let mut graph = super::super::load(&gguf, &mut reader)
+            .unwrap()
+            .unwrap()
+            .graph
+            .unwrap();
+        for context in [100, 256, 700] {
+            // Convolutions keep 6 rows of 32 values from the start.
+            graph.allocate(context);
+            assert_eq!(graph.state_bytes(), 4 * 6 * 32 * 4);
+            let limit = Lfm3Config {
+                max_seq_len: context,
+                ..config.clone()
+            };
+            assert_eq!(limit.state_bytes(0), graph.state_bytes());
+            let mut len = 0;
+            for chunk in [1, 40, 59, 1, 200, 600, 1, 1] {
+                graph.forward(&vec![5; chunk], len);
+                len += chunk;
+                let (now, bound) = (graph.state_bytes(), limit.state_bytes(len));
+                assert!(now <= bound, "{len} of {context}: {now} > {bound}");
+            }
+            graph.reset();
+            assert_eq!(graph.state_bytes(), limit.state_bytes(0));
+        }
+    }
 }

@@ -42,6 +42,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
+| Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Unsupported: CPU fallback ¹⁸ | Tested, fixture only ¹⁸ | Unsupported: rejected ¹⁸ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
@@ -154,6 +155,15 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     Q4_K_M are opt-in native tests (`QWEN3_Q4_GGUF`) that compare greedy text with
     llama.cpp. 1.7B is the limit of `NativeEngine`. No 4-bit Qwen3 has been run in a
     browser: preflight accepts Q4_K_M and refuses Q4_0 ¹⁴.
+18. `flare-loader/tests/lfm3.rs` checks random LFM3-convention fixtures in F32
+    and Q8_0 (short convolutions, full and sliding attention, partial RoPE)
+    against 16 steps of pinned llama.cpp logits, with prompts beyond the sliding
+    window and split in several ways. The packaged browser runner repeats this on
+    WASM CPU. The official 1.7B weights were not run, only their file headers and
+    tokenizer were checked, so preflight says experimental. Models with their own
+    graph stay on the CPU: `init_gpu()` returns false and the SDK rejects
+    `backend: 'webgpu'`. The weights have a revenue-limited license. See
+    [LFM3.md](LFM3.md).
 
 ### Browsers and platforms
 
@@ -239,7 +249,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
   Native hosts can also build it from GGUF metadata when the model declares
   `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
-- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, LFM3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Tool calling](TOOLS.md): OpenAI-shaped `tools` / `tool_choice` / `tool_calls` in core, the browser SDK and the server.
   Tool names and arguments are constrained to the declared tools' schemas. Qwen3 and Llama 3.x use their official
@@ -329,7 +339,7 @@ the tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
-  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 after 0.4.0)
+  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 from 0.5.0)
   cache: true,                          // persist model bytes (OPFS, else Cache Storage)
   tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
   onProgress: (loaded, total) => console.log(loaded, total),
@@ -572,6 +582,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Llama-family Q4_K_M on native CPU, matching llama.cpp, with prefill at 80–90% of the Q8_0 speed on an M1 Max ([#441](../../issues/441), #577, #582)
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
+- [x] Liquid LFM3 text architecture on native and WASM CPU, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API
 - [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths
@@ -592,7 +603,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] WebGPU subgroup shaders. Verified on software adapters (llvmpipe, SwiftShader) and Apple M1 Max only; other GPU vendors untested ([#386](../../issues/386))
 - [ ] Edge runtime: `flare-edge` engine exists, but no Workers/Spin deployment is tested ([#392](../../issues/392))
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
-- [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet), Gemma 4 and LFM3. They need new operators ([survey](docs/model-survey.md))
+- [ ] Hybrid linear-attention models (Qwen3.5 Gated DeltaNet) and Gemma 4. They need new operators ([survey](docs/model-survey.md))
 - [ ] Browser Q4_0 weights. Preflight refuses them ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))

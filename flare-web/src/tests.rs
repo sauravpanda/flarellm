@@ -363,6 +363,44 @@ fn granite_async_prefill_and_decode_match_independent_fixture() {
 }
 
 #[test]
+fn lfm3_async_generation_matches_independent_fixture_and_refuses_webgpu() {
+    let bytes = include_bytes!("../../flare-loader/tests/fixtures/lfm3/q8_0.gguf");
+    let mut reader = std::io::Cursor::new(bytes);
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let mut config = gguf.to_model_config().unwrap();
+    limit_browser_context(&mut config);
+    let (weights, _) = load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    let mut model = Model::new(config, weights);
+    assert!(browser_gpu_refusal(&model).is_some());
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../flare-loader/tests/fixtures/lfm3/reference.json"
+    ))
+    .unwrap();
+    for case in reference["cases"].as_array().unwrap() {
+        if case["model"] != "q8_0.gguf" {
+            continue;
+        }
+        let prompt: Vec<u32> = serde_json::from_value(case["prompt"].clone()).unwrap();
+        let mut logits = pollster::block_on(model.forward_prefill_async(&prompt));
+        for (step, expected) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let token = expected["token"].as_u64().unwrap() as u32;
+            let best = logits.data().iter().enumerate();
+            let best = best.max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            assert_eq!(best, token, "step {step}");
+            for (actual, value) in logits
+                .data()
+                .iter()
+                .zip(expected["logits"].as_array().unwrap())
+            {
+                assert!((actual - value.as_f64().unwrap() as f32).abs() <= 0.3);
+            }
+            logits =
+                pollster::block_on(model.try_forward_async(token, prompt.len() + step)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn granite_engine_uses_its_template_and_eos() {
     let mut e = engine();
     e.chat_template = ChatTemplate::from_gguf_template("<|im_start|>", "granite");

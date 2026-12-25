@@ -7,6 +7,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::type_complexity)]
 
+use crate::arch::ArchGraph;
 use crate::config::{Architecture, ModelConfig};
 use crate::error::ModelError;
 use crate::kv_cache::{KvCache, QuantizedKvCache};
@@ -1478,6 +1479,23 @@ pub struct ModelWeights {
     /// Divisors of the `head_dim / 2` rotary frequencies (`rope_freqs.weight`
     /// in Llama 3.1/3.2 GGUF files). `None` keeps the plain `rope_theta` ladder.
     pub rope_factors: Option<Vec<f32>>,
+    /// A model with its own graph. The fields above are then empty.
+    pub graph: Option<Box<dyn ArchGraph>>,
+}
+
+impl ModelWeights {
+    /// Weights of a model that runs on its own graph.
+    pub fn from_graph(graph: Box<dyn ArchGraph>) -> Self {
+        let empty = || Tensor::zeros(&[0]);
+        Self {
+            token_embedding: empty(),
+            layers: Vec::new(),
+            output_norm: empty(),
+            output_weight: empty(),
+            rope_factors: None,
+            graph: Some(graph),
+        }
+    }
 }
 
 /// Accumulate elapsed ms into `PrefillProfile.$field` when profiling is active.
@@ -1713,18 +1731,26 @@ impl Model {
         )
     }
 
-    pub fn new(config: ModelConfig, weights: ModelWeights) -> Self {
+    pub fn new(config: ModelConfig, mut weights: ModelWeights) -> Self {
         // Cap rayon's global pool at 10 threads the first time a model is
         // constructed.  See `init_rayon_pool_once` for the rationale.
         init_rayon_pool_once();
 
+        // A graph keeps its own state; the cache then only counts positions.
+        let cache_layers = match &mut weights.graph {
+            Some(graph) => {
+                graph.allocate(config.max_seq_len);
+                0
+            }
+            None => config.num_layers,
+        };
         let kv_cache = KvCache::new(
-            config.num_layers,
+            cache_layers,
             config.max_seq_len,
             config.num_kv_heads,
             config.head_dim,
         );
-        let quantized_kv_cache = if config.kv_cache_bits == 2 {
+        let quantized_kv_cache = if config.kv_cache_bits == 2 && weights.graph.is_none() {
             Some(QuantizedKvCache::new(
                 config.num_layers,
                 config.max_seq_len,
@@ -2143,6 +2169,9 @@ impl Model {
             // which changes the first greedy token of the Qwen2 fixture.
             log::warn!("models with attention biases use CPU: GPU paths do not apply them");
             Box::new(CpuBackend) as Box<dyn ComputeBackend>
+        } else if backend.supports_gpu_forward() && self.has_own_graph() {
+            log::warn!("models with their own graph run on the CPU");
+            Box::new(CpuBackend) as Box<dyn ComputeBackend>
         } else {
             backend
         };
@@ -2179,6 +2208,29 @@ impl Model {
         })
     }
 
+    /// Whether the model runs on its own [`ArchGraph`] instead of the shared
+    /// layers. Such a model runs on the CPU, and may be unable to drop recent
+    /// tokens without starting over.
+    pub fn has_own_graph(&self) -> bool {
+        self.weights.graph.is_some()
+    }
+
+    /// Run a chunk on the model's own graph; `None` for the shared layers.
+    /// `start` 0 begins a new context.
+    fn forward_graph(&mut self, tokens: &[u32], start: usize) -> Option<Tensor> {
+        self.weights.graph.as_ref()?;
+        if start == 0 && !self.kv_cache.is_empty() {
+            self.reset();
+        }
+        let logits = self.weights.graph.as_mut()?.forward(tokens, start);
+        for (i, &token) in tokens.iter().enumerate() {
+            self.record_kv_token(token, start + i);
+            self.kv_cache.advance();
+        }
+        let shape = [logits.len()];
+        Some(Tensor::from_vec(logits, &shape).expect("one dimension holds every logit"))
+    }
+
     pub fn weights(&self) -> &ModelWeights {
         &self.weights
     }
@@ -2193,6 +2245,9 @@ impl Model {
     }
 
     pub fn reset(&mut self) {
+        if let Some(graph) = &mut self.weights.graph {
+            graph.reset();
+        }
         self.kv_cache.clear();
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.clear();
@@ -2226,7 +2281,8 @@ impl Model {
     ///
     /// Returns 0 and resets the cache when nothing can be reused: no common
     /// prefix, a full context (older entries may have been evicted), 2-bit KV
-    /// quantization, or weights or a backend changed since the last reset.
+    /// quantization, weights or a backend changed since the last reset, or a
+    /// model whose state cannot be rolled back that far.
     pub fn retain_kv_prefix(&mut self, prompt: &[u32]) -> usize {
         let usable =
             self.quantized_kv_cache.is_none() && self.kv_cache.len() < self.config.max_seq_len;
@@ -2241,10 +2297,9 @@ impl Model {
         };
         if reused == 0 {
             self.reset();
-        } else {
-            self.truncate_kv_cache(reused);
+            return 0;
         }
-        reused
+        self.truncate_kv_cache(reused)
     }
 
     /// Run a dummy forward pass to warm caches and initialize thread pools.
@@ -2351,6 +2406,9 @@ impl Model {
 
     #[allow(clippy::needless_range_loop)]
     fn forward_inner(&mut self, token_id: u32, pos: usize) -> Tensor {
+        if let Some(logits) = self.forward_graph(&[token_id], pos) {
+            return logits;
+        }
         // Copy config values we need for the GPU fast path (avoids holding
         // a borrow on self.config across the forward_layers call below).
         let dim = self.config.hidden_dim;
@@ -2597,7 +2655,9 @@ impl Model {
     fn forward_greedy_inner(&mut self, token_id: u32, pos: usize) -> (u32, f32) {
         // GPU-resident fast path: fall back to full forward + argmax since
         // the GPU path returns all logits anyway.
-        if self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache() {
+        if self.has_own_graph()
+            || (self.backend.has_gpu_weights() && self.backend.has_gpu_kv_cache())
+        {
             let logits_tensor = self.forward_inner(token_id, pos);
             let logits = logits_tensor.data();
             let mut best_idx = 0u32;
@@ -3589,6 +3649,10 @@ impl Model {
     /// length for a continuation chunk.
     fn forward_prefill_at(&mut self, tokens: &[u32], start_pos: usize) -> Tensor {
         let t_total = self.tick();
+        if let Some(logits) = self.forward_graph(tokens, start_pos) {
+            self.record_resident_prefill(tokens.len(), t_total);
+            return logits;
+        }
 
         let config = self.config.clone();
         let dim = config.hidden_dim;
@@ -4211,6 +4275,10 @@ impl Model {
     pub fn forward_partial(&mut self, token_id: u32, pos: usize, num_layers: usize) -> Tensor {
         assert!(num_layers > 0, "forward_partial requires at least 1 layer");
         assert!(
+            !self.has_own_graph(),
+            "forward_partial needs the shared layers"
+        );
+        assert!(
             num_layers <= self.available_layers(),
             "forward_partial: requested {num_layers} layers but only {} are available",
             self.available_layers()
@@ -4826,6 +4894,10 @@ impl Model {
             !layer_indices.is_empty(),
             "forward_skip_layers requires at least 1 layer"
         );
+        assert!(
+            !self.has_own_graph(),
+            "forward_skip_layers needs the shared layers"
+        );
         let num_layers_total = self.available_layers();
         for &idx in layer_indices {
             assert!(
@@ -5404,7 +5476,22 @@ impl Model {
     ///
     /// Used by self-speculative decoding to undo draft-phase KV entries
     /// before re-running the verify phase with the full model.
-    pub fn truncate_kv_cache(&mut self, target_len: usize) {
+    ///
+    /// Returns the length kept, which is shorter only for a model with its own
+    /// graph ([`Self::has_own_graph`]) that cannot be rolled back that far.
+    pub fn truncate_kv_cache(&mut self, target_len: usize) -> usize {
+        let target_len = match &mut self.weights.graph {
+            Some(graph) => {
+                let len = target_len.min(self.kv_cache.len());
+                let kept = graph.keep_prefix(len).min(len);
+                if kept == 0 {
+                    self.reset();
+                    return 0;
+                }
+                kept
+            }
+            None => target_len,
+        };
         self.kv_cache.truncate_to(target_len);
         if let Some(ref mut qkv) = self.quantized_kv_cache {
             qkv.truncate_to(target_len);
@@ -5415,6 +5502,7 @@ impl Model {
         if self.gpu_only_from >= Some(self.kv_cache.len()) {
             self.gpu_only_from = None;
         }
+        self.kv_cache.len()
     }
 }
 
@@ -11494,6 +11582,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         Model::new(config, weights)
@@ -11605,6 +11694,7 @@ mod tests {
                 output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
                 output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
                 rope_factors: None,
+                graph: None,
             };
             Model::new(config.clone(), weights)
         };
@@ -11706,6 +11796,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(out_w, &[16]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -11785,6 +11876,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_w(4 * dim), &[4 * dim]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -11844,6 +11936,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         let mut model_2layer = Model::new(config, weights);
@@ -12338,6 +12431,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(make_weights(vocab * dim), &[vocab * dim]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         Model::new(config, weights)
@@ -12561,6 +12655,7 @@ mod tests {
             output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
             output_weight: Tensor::from_vec(vec![0.1; 8 * dim], &[8 * dim]).unwrap(),
             rope_factors: None,
+            graph: None,
         };
 
         let mut model = Model::new(config, weights);
@@ -13580,6 +13675,7 @@ mod tests {
                 output_norm: Tensor::from_vec(vec![1.0; 64], &[64]).unwrap(),
                 output_weight: empty,
                 rope_factors: None,
+                graph: None,
             },
         );
         let (bytes, _) = q8_0_matrix(4, 64, 3);

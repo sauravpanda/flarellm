@@ -394,6 +394,9 @@ fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
     if model.has_attention_biases() {
         return Some("Q/K/V-bias models (Qwen2) use WASM CPU: WebGPU does not apply the biases");
     }
+    if model.has_own_graph() {
+        return Some("this architecture uses WASM CPU: its graph has no WebGPU version");
+    }
     match model.config().architecture {
         Architecture::Granite => {
             Some("Granite uses WASM CPU: resident WebGPU decode does not apply its attention scale")
@@ -657,7 +660,7 @@ impl FlareLoader {
         }
         if let Some(rl) = raw_layers {
             model.set_raw_weights(rl);
-        } else {
+        } else if !model.has_own_graph() {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
             );
@@ -862,7 +865,7 @@ impl FlareEngine {
 
         if let Some(raw_layers) = raw_layers {
             model.set_raw_weights(raw_layers);
-        } else {
+        } else if !model.has_own_graph() {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
             );
@@ -3949,7 +3952,9 @@ mod tests;
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
     if matches!(
         config.architecture,
-        flare_core::config::Architecture::Qwen3 | flare_core::config::Architecture::Granite
+        flare_core::config::Architecture::Qwen3
+            | flare_core::config::Architecture::Granite
+            | flare_core::config::Architecture::Lfm3
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

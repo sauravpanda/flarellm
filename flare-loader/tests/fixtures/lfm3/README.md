@@ -28,7 +28,7 @@ five tokens at a time and one at a time (largest difference 3.3e-6).
 
 Greedy tokens must be equal. The largest accepted logit error is:
 
-- **F32: 5e-5.** Observed: 4e-6. `wrong_settings_fail_the_reference` shows that a
+- **F32: 5e-5.** Observed: 4e-6 natively, 5.2e-6 in WASM. `wrong_settings_fail_the_reference` shows that a
   window one token off, either rotary base, the norm epsilon or a full instead of
   partial rotation fails it.
 - **Q8_0: 0.3.** Observed: 0.24, for logits up to 7.4. Both engines quantize the

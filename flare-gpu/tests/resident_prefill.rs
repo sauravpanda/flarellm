@@ -124,6 +124,7 @@ fn make_model_with_vocab(raw_weights: bool, rope_factors: Option<Vec<f32>>, voca
         output_norm: ones(),
         output_weight: dequantize(&q8_0(vocab, DIM, 101)),
         rope_factors,
+        graph: None,
     };
     let mut model = Model::new(config, weights);
     if raw_weights {

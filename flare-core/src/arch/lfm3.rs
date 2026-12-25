@@ -16,8 +16,9 @@
 //!   that `rope_freqs` leaves unmasked.
 //!
 //! The convolution and window states only move forward, so a context can be
-//! continued or restarted, but not cut back: see [`Lfm3Model::retain`].
+//! continued or restarted, but not cut back.
 
+use super::ArchGraph;
 use crate::attention::{causal_attention, AttentionShape};
 use crate::error::ModelError;
 use crate::model::{
@@ -58,7 +59,7 @@ pub struct Lfm3Config {
     pub sliding_window: usize,
     /// Width of the short convolution.
     pub conv_kernel: usize,
-    /// Longest context this instance accepts.
+    /// Longest context. Full attention drops the oldest token beyond it.
     pub max_seq_len: usize,
 }
 
@@ -121,17 +122,28 @@ impl Lfm3Config {
         self.num_kv_heads * self.head_dim
     }
 
-    /// Bytes of convolution and attention state for `tokens` tokens.
+    /// Most bytes of convolution and attention state `tokens` tokens can take,
+    /// including the room kept for the next ones.
     pub fn state_bytes(&self, tokens: usize) -> u64 {
-        let rows = |kind| match kind {
-            Lfm3LayerKind::ShortConv => (self.conv_kernel - 1) as u64 * self.hidden_dim as u64,
-            Lfm3LayerKind::FullAttention => 2 * tokens as u64 * self.kv_dim() as u64,
-            Lfm3LayerKind::SlidingAttention => {
-                2 * tokens.min(self.sliding_window - 1) as u64 * self.kv_dim() as u64
-            }
+        // Rows a window keeps while a batch is added, in allocation steps.
+        // Saturating: preflight calls this with sizes from an untrusted header.
+        let kept = |window: usize| {
+            let rows = tokens.min((window - 1).saturating_add(MAX_BATCH)) as u64;
+            let step = GROW_TOKENS as u64;
+            rows.div_ceil(step).saturating_mul(step)
         };
-        let floats = self.layers.iter().map(|&kind| rows(kind)).sum::<u64>();
-        floats * std::mem::size_of::<f32>() as u64
+        let values = |kind| match kind {
+            Lfm3LayerKind::ShortConv => (self.conv_kernel - 1) as u64 * self.hidden_dim as u64,
+            Lfm3LayerKind::FullAttention => {
+                kept(self.max_seq_len).saturating_mul(2 * self.kv_dim() as u64)
+            }
+            Lfm3LayerKind::SlidingAttention => kept(self.sliding_window.min(self.max_seq_len))
+                .saturating_mul(2 * self.kv_dim() as u64),
+        };
+        self.layers
+            .iter()
+            .fold(0u64, |sum, &kind| sum.saturating_add(values(kind)))
+            .saturating_mul(std::mem::size_of::<f32>() as u64)
     }
 }
 
@@ -285,22 +297,12 @@ impl Lfm3Model {
                     .collect();
             }
         }
-        let rope_full = RopeTable::with_factors(
-            config.head_dim,
-            config.max_seq_len,
-            config.rope_theta_full,
-            Some(&config.full_rope_factors),
-        );
-        let rope_sliding = RopeTable::new(
-            config.head_dim,
-            config.max_seq_len,
-            config.rope_theta_sliding,
-        );
         let mut model = Self {
+            // Without `allocate`, angles are computed as needed.
+            rope_full: rope(&config, 0, false),
+            rope_sliding: rope(&config, 0, true),
             config,
             weights,
-            rope_full,
-            rope_sliding,
             state: Vec::new(),
             len: 0,
         };
@@ -312,105 +314,8 @@ impl Lfm3Model {
         &self.config
     }
 
-    /// Tokens in the context.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Empty the context and release its memory.
-    pub fn reset(&mut self) {
-        let c = &self.config;
-        self.len = 0;
-        self.state = c
-            .layers
-            .iter()
-            .map(|kind| match kind {
-                Lfm3LayerKind::ShortConv => {
-                    LayerState::Conv(vec![0.0; (c.conv_kernel - 1) * c.hidden_dim])
-                }
-                _ => LayerState::Attention {
-                    k: Vec::new(),
-                    v: Vec::new(),
-                },
-            })
-            .collect();
-    }
-
-    /// Keep the first `len` tokens of the context and return how many were
-    /// really kept: all of them, or 0 after starting over.
-    ///
-    /// The convolution state and the evicted part of the sliding window at an
-    /// earlier position are gone, so nothing in between can be exact.
-    pub fn retain(&mut self, len: usize) -> usize {
-        if len != self.len {
-            self.reset();
-        }
-        self.len
-    }
-
-    /// Bytes the context uses now.
-    pub fn state_bytes(&self) -> usize {
-        let floats = |s: &LayerState| match s {
-            LayerState::Conv(rows) => rows.capacity(),
-            LayerState::Attention { k, v } => k.capacity() + v.capacity(),
-        };
-        self.state.iter().map(floats).sum::<usize>() * std::mem::size_of::<f32>()
-    }
-
-    /// Append `tokens` at position `start` and return the logits after the
-    /// last one. How a prompt is split into calls does not matter beyond
-    /// floating-point rounding.
-    ///
-    /// # Errors
-    /// For no tokens, a token outside the vocabulary, a `start` that is not
-    /// the end of the context, or a full context. The context is unchanged.
-    pub fn process(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>, ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::InvalidConfig("LFM3: no tokens".into()));
-        }
-        if start != self.len {
-            return Err(ModelError::InvalidConfig(format!(
-                "LFM3: the context holds {} tokens, cannot continue at {start}",
-                self.len
-            )));
-        }
-        let vocab = self.config.vocab_size;
-        if let Some(token) = tokens.iter().find(|&&t| t as usize >= vocab) {
-            return Err(ModelError::InvalidConfig(format!(
-                "LFM3: token {token} is outside the vocabulary of {vocab}"
-            )));
-        }
-        let end = start.saturating_add(tokens.len());
-        if end > self.config.max_seq_len {
-            return Err(ModelError::ContextLengthExceeded {
-                current: end,
-                max: self.config.max_seq_len,
-            });
-        }
-        let dim = self.config.hidden_dim;
-        let mut hidden = Vec::new();
-        for batch in tokens.chunks(MAX_BATCH) {
-            hidden = self.forward(batch);
-        }
-        let mut normed = vec![0.0; dim];
-        rmsnorm_into(
-            &hidden[hidden.len() - dim..],
-            &self.weights.output_norm,
-            self.config.norm_eps,
-            &mut normed,
-        );
-        let output = self.weights.output.as_ref();
-        Ok(output
-            .unwrap_or(&self.weights.token_embedding)
-            .logits(&normed))
-    }
-
-    /// Run checked tokens through every layer; returns their hidden states.
-    fn forward(&mut self, tokens: &[u32]) -> Vec<f32> {
+    /// Run tokens through every layer; returns their hidden states.
+    fn run(&mut self, tokens: &[u32]) -> Vec<f32> {
         let (c, n) = (&self.config, tokens.len());
         let mut x = vec![0.0; n * c.hidden_dim];
         for (&token, row) in tokens.iter().zip(x.chunks_exact_mut(c.hidden_dim)) {
@@ -465,6 +370,82 @@ impl Lfm3Model {
     }
 }
 
+impl ArchGraph for Lfm3Model {
+    fn allocate(&mut self, max_seq_len: usize) {
+        self.config.max_seq_len = max_seq_len.max(1);
+        self.rope_full = rope(&self.config, max_seq_len, false);
+        self.rope_sliding = rope(&self.config, max_seq_len, true);
+        self.reset();
+    }
+
+    /// Tokens always continue the context, so the position is known here.
+    /// Like the shared graph, panics for a token outside the vocabulary.
+    fn forward(&mut self, tokens: &[u32], _start: usize) -> Vec<f32> {
+        let dim = self.config.hidden_dim;
+        let mut hidden = vec![0.0; dim];
+        for batch in tokens.chunks(MAX_BATCH) {
+            hidden = self.run(batch);
+        }
+        let mut normed = vec![0.0; dim];
+        rmsnorm_into(
+            &hidden[hidden.len() - dim..],
+            &self.weights.output_norm,
+            self.config.norm_eps,
+            &mut normed,
+        );
+        let output = self.weights.output.as_ref();
+        output
+            .unwrap_or(&self.weights.token_embedding)
+            .logits(&normed)
+    }
+
+    fn reset(&mut self) {
+        let c = &self.config;
+        self.len = 0;
+        self.state = c
+            .layers
+            .iter()
+            .map(|kind| match kind {
+                Lfm3LayerKind::ShortConv => {
+                    LayerState::Conv(vec![0.0; (c.conv_kernel - 1) * c.hidden_dim])
+                }
+                _ => LayerState::Attention {
+                    k: Vec::new(),
+                    v: Vec::new(),
+                },
+            })
+            .collect();
+    }
+
+    /// All or nothing: the convolution inputs and the part of the sliding
+    /// window an earlier position needs are gone.
+    fn keep_prefix(&mut self, len: usize) -> usize {
+        if len != self.len {
+            self.reset();
+        }
+        self.len
+    }
+
+    fn state_bytes(&self) -> u64 {
+        let floats = |s: &LayerState| match s {
+            LayerState::Conv(rows) => rows.capacity(),
+            LayerState::Attention { k, v } => k.capacity() + v.capacity(),
+        };
+        let floats = self.state.iter().map(floats).sum::<usize>();
+        floats as u64 * std::mem::size_of::<f32>() as u64
+    }
+}
+
+/// Rotary angles of one attention kind for the first `positions` tokens.
+fn rope(c: &Lfm3Config, positions: usize, sliding: bool) -> RopeTable {
+    if sliding {
+        RopeTable::new(c.head_dim, positions, c.rope_theta_sliding)
+    } else {
+        let factors = Some(c.full_rope_factors.as_slice());
+        RopeTable::with_factors(c.head_dim, positions, c.rope_theta_full, factors)
+    }
+}
+
 fn add(x: &mut [f32], y: &[f32]) {
     for (x, y) in x.iter_mut().zip(y) {
         *x += y;
@@ -490,20 +471,21 @@ fn short_conv(
     in_proj: &Lfm3Matrix,
     out_proj: &Lfm3Matrix,
     conv: &[f32],
-    past: &mut Vec<f32>,
+    past: &mut [f32],
     x: &[f32],
     n: usize,
 ) -> Vec<f32> {
     let dim = c.hidden_dim;
     let projected = in_proj.mul(x, n);
-    let kept = past.len();
+    let mut inputs = Vec::with_capacity(past.len() + n * dim);
+    inputs.extend_from_slice(past);
     for row in projected.chunks_exact(3 * dim) {
         let (b, rest) = row.split_at(dim);
-        past.extend(b.iter().zip(&rest[dim..]).map(|(b, v)| b * v));
+        inputs.extend(b.iter().zip(&rest[dim..]).map(|(b, v)| b * v));
     }
     let mut y = vec![0.0; n * dim];
     for (t, out) in y.chunks_exact_mut(dim).enumerate() {
-        let window = &past[t * dim..][..c.conv_kernel * dim];
+        let window = &inputs[t * dim..][..c.conv_kernel * dim];
         for (input, weights) in window.chunks_exact(dim).zip(conv.chunks_exact(dim)) {
             for ((o, i), w) in out.iter_mut().zip(input).zip(weights) {
                 *o += i * w;
@@ -514,7 +496,7 @@ fn short_conv(
             *o *= g;
         }
     }
-    past.drain(..past.len() - kept);
+    past.copy_from_slice(&inputs[n * dim..]);
     out_proj.mul(&y, n)
 }
 
@@ -568,8 +550,15 @@ fn attention(
         head_dim,
         softcap: 0.0,
     };
+    let window = if sliding {
+        c.sliding_window.min(c.max_seq_len)
+    } else {
+        c.max_seq_len
+    };
     let mut y = vec![0.0; n * q_dim];
-    if sliding {
+    if shape.n_kv <= window {
+        causal_attention(&q, ks, vs, shape, &mut y);
+    } else {
         // Every query has its own first visible key.
         let past = shape.n_kv - n;
         for (i, (q, y)) in q
@@ -578,7 +567,7 @@ fn attention(
             .enumerate()
         {
             let end = past + i + 1;
-            let first = end.saturating_sub(c.sliding_window);
+            let first = end.saturating_sub(window);
             let rows = first * kv_dim..end * kv_dim;
             let shape = AttentionShape {
                 n_q: 1,
@@ -587,13 +576,11 @@ fn attention(
             };
             causal_attention(q, &ks[rows.clone()], &vs[rows], shape, y);
         }
-        // The next token sees at most `sliding_window - 1` of these rows.
-        let evicted = shape.n_kv.saturating_sub(c.sliding_window - 1) * kv_dim;
-        ks.drain(..evicted);
-        vs.drain(..evicted);
-    } else {
-        causal_attention(&q, ks, vs, shape, &mut y);
     }
+    // The next token sees at most `window - 1` of these rows.
+    let evicted = shape.n_kv.saturating_sub(window - 1) * kv_dim;
+    ks.drain(..evicted);
+    vs.drain(..evicted);
 
     let gates = wg.mul(x, n);
     for (head, gate) in y.chunks_exact_mut(head_dim).zip(gates) {

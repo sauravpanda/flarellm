@@ -15,8 +15,8 @@ use std::io::{Cursor, ErrorKind};
 
 use flare_core::config::Architecture;
 use flare_core::memory::{
-    estimate_peak_memory, format_bytes_u64, max_fitting_context, GpuPlanInput, KvDtype, ModelShape,
-    PeakMemoryEstimate, PeakMemoryInput,
+    estimate_peak_memory, format_bytes_u64, kv_cache_bytes, max_fitting_context, GpuPlanInput,
+    KvDtype, ModelShape, PeakMemoryEstimate, PeakMemoryInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -448,6 +448,12 @@ fn build_report(
     let mut warnings = Vec::new();
     let browser = options.target == Target::Browser;
 
+    // Set when the model runs on its own graph, which names its packed tensors.
+    let own_packed = crate::arch::packed_tensors(gguf).ok().flatten();
+    let is_matmul = |name: &str| match &own_packed {
+        Some(packed) => packed.contains(name),
+        None => is_matmul(name),
+    };
     // Tensor table: validate bounds and tally formats.
     let mut names = HashSet::with_capacity(gguf.tensors.len());
     let mut by_format: BTreeMap<String, FormatUsage> = BTreeMap::new();
@@ -523,7 +529,7 @@ fn build_report(
             }
         }
     }
-    if !has_output {
+    if !has_output && own_packed.is_none() {
         // Tied head: the loader clones the embedding.
         f32_bytes = f32_bytes.saturating_add(embedding_f32);
     }
@@ -653,6 +659,21 @@ fn build_report(
     };
     let architecture_supported = config.is_some();
     if let Some(config) = &config {
+        if own_packed.is_some() {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                format!(
+                    "{:?} WebGPU execution is unsupported; select backend: cpu",
+                    config.architecture
+                ),
+            );
+        }
+        if config.architecture == Architecture::Lfm3 {
+            cpu.downgrade(
+                SupportLevel::Experimental,
+                "LFM3 was checked with a small reference model, not with the official weights",
+            );
+        }
         if config.architecture == Architecture::Qwen3 {
             webgpu.downgrade(
                 SupportLevel::Experimental,
@@ -718,7 +739,12 @@ fn build_report(
         .as_ref()
         .map_or(trained_context.unwrap_or(2048), |c| {
             let ctx = c.max_seq_len as u64;
-            if browser && matches!(c.architecture, Architecture::Qwen3 | Architecture::Granite) {
+            if browser
+                && matches!(
+                    c.architecture,
+                    Architecture::Qwen3 | Architecture::Granite | Architecture::Lfm3
+                )
+            {
                 ctx.min(512)
             } else {
                 ctx
@@ -764,27 +790,44 @@ fn build_report(
                 .unwrap_or(WEBGPU_DEFAULT_MAX_BUFFER),
             budget_bytes: options.gpu_budget_bytes,
         });
+        let mut shape = ModelShape {
+            num_layers: dims.layers,
+            num_heads: dims.heads,
+            num_kv_heads: dims.kv_heads,
+            head_dim: dims.head_dim,
+            hidden_dim: dims.hidden,
+            intermediate_dim: dims.feed_forward,
+            vocab_size: dims.vocab,
+        };
+        let mut kv_dtype = options.kv_dtype.unwrap_or(KvDtype::F32);
+        if let Some(state) = crate::arch::state_bytes(gguf, estimated)? {
+            // The estimator counts full K/V layers: use as many as hold the state.
+            kv_dtype = KvDtype::F32;
+            shape.num_layers = 1;
+            shape.num_layers = state.div_ceil(kv_cache_bytes(&shape, estimated, kv_dtype).max(1));
+        }
         let input = PeakMemoryInput {
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
-            shape: ModelShape {
-                num_layers: dims.layers,
-                num_heads: dims.heads,
-                num_kv_heads: dims.kv_heads,
-                head_dim: dims.head_dim,
-                hidden_dim: dims.hidden,
-                intermediate_dim: dims.feed_forward,
-                vocab_size: dims.vocab,
-            },
+            shape,
             context_len: estimated,
-            kv_dtype: options.kv_dtype.unwrap_or(KvDtype::F32),
+            kv_dtype,
             staging_copies: options.staging_copies.unwrap_or(1),
             budget_bytes: options.budget_bytes.unwrap_or(default_budget),
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
-        let estimate = estimate_peak_memory(&input);
+        let mut estimate = estimate_peak_memory(&input);
+        if own_packed.is_some() {
+            estimate
+                .assumptions
+                .retain(|a| !a.starts_with("Layer matrices"));
+            estimate.assumptions.push(
+                "Quantized matrices, the embedding included, stay quantized; other tensors are f32"
+                    .into(),
+            );
+        }
         if estimate.gpu_fits == Some(false) {
             webgpu.downgrade(
                 SupportLevel::Experimental,
