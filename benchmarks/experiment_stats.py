@@ -131,6 +131,30 @@ for title, name in (
         for clock in ("cpu_ms", "wall_ms"):
             show_ratio(f"  {step}, {clock}", [r["a"][step][clock] / r["b"][step][clock] for r in data["rounds"]])
 
+print("\n10. Harder tool calls, with / without the format rules")
+rows = load("evaluations/tools/results-hard-qwen3-0.6b-q8_0.json")
+for setting in ("recommended", "plain", "both"):
+    chosen = [r for r in rows if setting in ("both", r["setting"])]
+    for rules in (True, False):
+        side = [r for r in chosen if r["constrained"] == rules]
+        attempted = [r for r in side if "<tool_call>" in r["text"]]
+        for label, passed, total in (
+            ("usable, of attempted", sum(r["valid"] for r in attempted), len(attempted)),
+            ("all details right", sum(r["correct"] for r in side), len(side)),
+        ):
+            low, high = wilson(passed, total)
+            print(f"  {setting}, {'rules' if rules else 'free'}: {label} {passed}/{total}"
+                  f"  95% CI {100 * low:.0f}-{100 * high:.0f}%")
+pairs = {}
+for r in rows:
+    pairs.setdefault((r["id"], r["setting"], r["seed"]), {})[r["constrained"]] = r["valid"]
+helped = [key for key, valid in pairs.items() if valid[True] and not valid[False]]
+hurt = [key for key, valid in pairs.items() if valid[False] and not valid[True]]
+requests = len({key[0] for key in helped})
+print(f"  usable only with rules: {len(helped)} pairs, {requests} requests; only without: {len(hurt)}")
+if not hurt:
+    print(f"  two-sided sign test by request: p = {2 * 0.5 ** requests:.3f}")
+
 print("\n6-7. Pass rates")
 for label, passed, total in (
     ("tool call made and schema-valid", 16, 16), ("correct tool arguments", 11, 16),

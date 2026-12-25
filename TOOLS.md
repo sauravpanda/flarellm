@@ -189,9 +189,7 @@ What this shows, and what it does not:
   case. These 20 cases are too easy to show a validity gain; they show that
   the constraint does not hurt, that `auto` still answers chit-chat in text
   (4/4), and that the official prompt format is right. The guarantee matters
-  where free decoding can fail (sampling, longer or nested schemas, enums the
-  user paraphrases, smaller or quantized models); a harder eval for that is
-  the next step, not measured here.
+  where free decoding can fail (sampling, longer or nested schemas, enums user paraphrases, smaller or quantized models): see the harder set below.
 - **Valid is not correct.** 5 of 16 calls had wrong or missing arguments:
   the requested unit was dropped twice (`fahrenheit`, `celsius`; `unit` is
   optional), `(17 + 25) / 6` lost its parentheses, `max_results: 3` was not
@@ -200,8 +198,29 @@ What this shows, and what it does not:
   `Europe/Paris`. Validate arguments in the application before acting.
 - Output speed including prefill of the tool prompt (five tool schemas) was 4.1–4.6
   tokens/s on the loaded machine; it is not a benchmark.
-- Only greedy Qwen3-0.6B Q8_0 is measured. Llama 3.x tool calling is tested
+- Only Qwen3-0.6B Q8_0 is measured. Llama 3.x tool calling is tested
   for rendering and grammar only, not quality.
+
+### Harder set, with sampling
+
+12 requests with nested objects, arrays and paraphrased enum values
+([`hard-cases.json`](evaluations/tools/hard-cases.json)), 10 seeds, two sampling
+settings, `auto`, with and without the constraint on the same prompts and random
+numbers ([outputs](evaluations/tools/results-hard-qwen3-0.6b-q8_0.json)):
+
+| | Constrained | Unconstrained |
+|---|---|---|
+| Schema-valid, of attempted calls | 220/220 | 203/220 |
+| Every scored argument correct, of all replies | 57/240 | 54/240 |
+
+The constraint removed malformed and schema-breaking calls and never broke a valid
+one. It did not make the arguments more accurate. Details and statistics:
+[experiment 10](docs/experiments.md#10-harder-tool-calls).
+
+```bash
+QWEN3_GGUF=Qwen3-0.6B-Q8_0.gguf QWEN3_TOKENIZER=tokenizer.json TOOL_EVAL_OUT=results.json \
+  cargo test -p flarellm-server --release --test qwen3_tool_sampling -- --ignored --nocapture
+```
 
 ## Tests
 
