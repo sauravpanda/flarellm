@@ -369,10 +369,21 @@ struct PendingPrefill {
     elapsed_ms: f64,
 }
 
-impl PendingPrefill {
-    /// End of the next chunk of at most `max_chunk_tokens` tokens.
-    fn chunk_end(&self, max_chunk_tokens: u32) -> usize {
-        (self.offset + max_chunk_tokens.max(1) as usize).min(self.tokens.len())
+/// Tokens the CPU prompt kernels process together. Leftover tokens take other
+/// kernels, which round differently.
+const CPU_PREFILL_GROUP: usize = 4;
+
+/// Tokens in the next prompt chunk, at most `max` of the `remaining` ones.
+///
+/// On the CPU, chunks are whole groups and the 1 to 3 leftover tokens of a
+/// prompt come last, on their own. The logits then don't depend on `max`, which
+/// callers choose by timing, as long as it is at least [`CPU_PREFILL_GROUP`].
+fn prefill_chunk_len(remaining: usize, max: usize, on_cpu: bool) -> usize {
+    let len = remaining.min(max.max(1));
+    if on_cpu && len > CPU_PREFILL_GROUP {
+        len - len % CPU_PREFILL_GROUP
+    } else {
+        len
     }
 }
 
@@ -2407,12 +2418,16 @@ impl FlareEngine {
     /// prompt is prefilled and decoding can start (also when no chunked
     /// prefill is pending). `last_prefill_ms` then holds the summed time of
     /// all steps.
+    ///
+    /// On the CPU, a step takes a multiple of four tokens, and the last one to
+    /// three tokens of a prompt get their own step. For `max_chunk_tokens` of 4
+    /// or more, the logits are therefore the same for every chunk size.
     #[wasm_bindgen]
     pub fn prefill_step(&mut self, max_chunk_tokens: u32) -> Result<bool, JsError> {
         let Some(state) = self.stream_prefill.take() else {
             return Ok(true);
         };
-        let end = state.chunk_end(max_chunk_tokens);
+        let end = self.next_prefill_end(&state, max_chunk_tokens);
         let t0 = now_ms();
         let chunk = &state.tokens[state.offset..end];
         let logits = if state.offset == 0 {
@@ -2433,7 +2448,7 @@ impl FlareEngine {
         let Some(state) = self.stream_prefill.take() else {
             return Ok(true);
         };
-        let end = state.chunk_end(max_chunk_tokens);
+        let end = self.next_prefill_end(&state, max_chunk_tokens);
         let t0 = now_ms();
         let chunk = &state.tokens[state.offset..end];
         let logits = if state.offset == 0 {
@@ -2530,6 +2545,13 @@ impl FlareEngine {
             Some(self.model.forward_prefill(&effective).data().to_vec())
         };
         self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
+    }
+
+    /// End of the next chunk of at most `max_chunk_tokens` tokens.
+    fn next_prefill_end(&self, state: &PendingPrefill, max_chunk_tokens: u32) -> usize {
+        let remaining = state.tokens.len() - state.offset;
+        let on_cpu = !self.model.backend().has_gpu_weights();
+        state.offset + prefill_chunk_len(remaining, max_chunk_tokens as usize, on_cpu)
     }
 
     /// Shared tail of the prefill steps: records progress, and sets up decoding

@@ -40,6 +40,30 @@ const opfsProbe = () => new Promise(resolve => {
   worker.onmessage = ({ data }) => finish(data);
   worker.onerror = e => finish({ usable: false, reason: e.message || 'OPFS probe worker failed' });
 });
+/** The SDK sizes prompt chunks by time, so every size must give the same logits. */
+const chunkSizes = async url => {
+  const engine = FlareEngine.load(new Uint8Array(await (await fetch(url)).arrayBuffer()));
+  try {
+    const last = Math.min(engine.max_seq_len - 4, 47);
+    for (let length = last - 3; length <= last; length++) {
+      const prompt = Uint32Array.from({ length }, (_, i) => 3 + (i * 7) % 24);
+      let reference;
+      for (const chunk of [4, 5, 7, 8, 13, 16, 18, 32, 512]) {
+        engine.reset();
+        engine.begin_stream_chunked(prompt, 3, 0, 1, 0, 1, 0);
+        while (!engine.prefill_step(chunk)) { /* next chunk */ }
+        const steps = [];
+        while (!engine.stream_done && engine.next_token() !== undefined) steps.push(Array.from(engine.last_logits));
+        const logits = steps.flat();
+        assert(logits.length && logits.every(Number.isFinite), 'Generation must produce logits');
+        reference ??= logits;
+        assert(logits.length === reference.length && logits.every((x, i) => x === reference[i]),
+          `${url}: chunks of ${chunk} change the logits of a ${length}-token prompt`);
+      }
+    }
+    return last;
+  } finally { engine.free(); }
+};
 /** Load with `cache: true` while run.mjs keeps the origin's quota too small. */
 window.runFullStorage = async () => {
   const fixture = await (await fetch('/fixture.json')).json();
@@ -73,6 +97,8 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Qwen2 logits, Q/K/V biases, tied output and load paths', await ropeRun(gpu, false, false, false, true));
     record('independent Q4_K_M (Q4_K + Q6_K) logits, RoPE factors, load paths and SDK generation', await ropeRun(gpu, false, false, false, false, true));
     if (!gpu) record('F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats());
+    record('CPU logits do not depend on the prompt chunk size', {
+      longestPrompts: [await chunkSizes('/decision-fixture.gguf'), await chunkSizes('/rope-reference/gqa.gguf'), await chunkSizes('/q4km-reference/gqa.gguf')] });
     record('independent Qwen3 tokenizer IDs', await tokenizerParity('/qwen3-tokenizer/qwen3-reduced.json', true));
     const parity = await tokenizerParity();
     if (originalTokenizer) record('full original-tokenizer IDs', await tokenizerParity('/original-tokenizer.json'));

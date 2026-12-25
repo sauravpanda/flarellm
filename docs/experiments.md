@@ -497,6 +497,10 @@ without memory. The SDK sizes its chunks by time, so on the CPU a close choice c
 go either way between runs, even at temperature 0. We didn't reproduce the exact
 split, so this is the likely cause, not a proven one.
 
+*Fixed since:* the engine now always cuts CPU prompts in groups of four tokens, so the
+chunk size no longer changes the scores. Ten rounds showed no slowdown (0.997–1.007×
+at 113 tokens). Reusing the chat can still round differently from reading it again.
+
 **Limits.** One model on one Mac, and 8-token replies.
 
 ## How the statistics work
