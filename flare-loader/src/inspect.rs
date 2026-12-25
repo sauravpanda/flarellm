@@ -504,7 +504,10 @@ fn build_report(
         if is_matmul(&t.name) {
             raw_bytes = raw_bytes.saturating_add(bytes);
             largest_raw = largest_raw.max(bytes);
-            *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            // A packed embedding is not a layer matrix.
+            if t.name.starts_with("blk.") {
+                *matmul_bytes_by_format.entry(label).or_insert(0) += bytes;
+            }
             if !matmul_formats.contains(&t.dtype) {
                 matmul_formats.push(t.dtype);
             }

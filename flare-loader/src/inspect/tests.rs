@@ -541,3 +541,38 @@ fn report_serializes_with_camel_case_keys() {
     assert_eq!(options.context_length, Some(512));
     assert_eq!(options.kv_dtype, Some(KvDtype::F16));
 }
+
+#[test]
+fn qwen35_counts_recurrent_state_and_refuses_webgpu() {
+    let fixture: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
+    let size = Some(fixture.len() as u64);
+    let options = InspectOptions {
+        context_length: Some(100),
+        ..Default::default()
+    };
+    let r = complete(fixture, size, &options);
+    assert_eq!(r.architecture.as_deref(), Some("qwen35"));
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert!(r.compatibility.webgpu.reasons[0].contains("Qwen3.5 WebGPU"));
+    assert_eq!(r.quantization.dominant, "Q8_0");
+    // The fixture has no vocabulary. No matrix is reported as f32 or converted.
+    assert_eq!(r.warnings, ["no embedded vocabulary; provide tokenizerUrl"]);
+    // Only one of the four layers stores keys and values: 2 heads of 32 floats.
+    let memory = r.memory.unwrap();
+    assert_eq!(memory.kv_cache_bytes, 2 * 2 * 32 * 4 * 100);
+
+    let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(fixture)).unwrap();
+    gguf.metadata.insert(
+        "qwen35.context_length".into(),
+        MetadataValue::Uint32(262_144),
+    );
+    let r = build_report(&gguf, size, &InspectOptions::default()).unwrap();
+    assert_eq!(r.context.engine_default, 512);
+
+    // An unusable model is a reason, not a failed inspection.
+    gguf.tensors.retain(|t| t.name != "blk.1.ssm_a");
+    let r = build_report(&gguf, None, &InspectOptions::default()).unwrap();
+    assert!(!r.loadable);
+    assert!(r.compatibility.cpu.reasons[0].contains("blk.1.ssm_a"));
+}

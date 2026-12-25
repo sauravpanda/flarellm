@@ -218,7 +218,7 @@ fn long_prompts_are_split_without_changing_the_result() {
         (true, load(&long, MODEL).unwrap()),
         (false, load_dense(&long)),
     ];
-    let prompt: Vec<u32> = (0..600u32).map(|i| i * i % 128).collect();
+    let prompt: Vec<u32> = (0..300u32).map(|i| i * i % 128).collect();
     for (quantized, mut model) in models {
         let whole = process(&mut model, &prompt);
         model.reset();

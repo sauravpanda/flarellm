@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Qwen3.5 text models (`qwen35` GGUF, 0.8B and 2B layout) on native and WASM CPU: Gated DeltaNet layers with recurrent state, gated full attention, the Qwen3.5 tokenizer and its non-thinking chat template. Checked against llama.cpp on a small fixture; no trained model has been compared yet. WebGPU is refused.
+
+### Fixed
+- A GGUF tensor that claims to be larger than the file is an error before any memory is allocated for it.
+
 ## [@sauravpanda/flare 0.5.0]
 
 Prompts and Qwen3 now run on the GPU, 4-bit models are faster in WASM, and

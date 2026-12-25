@@ -92,7 +92,8 @@ Use Q8_0 there.
 - F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K layer tensors are accepted for this
   architecture; other formats are rejected. Qwen3 SafeTensors
   auto-inference is rejected because config semantics cannot be inferred from
-  shapes. MoE, Qwen3.5/DeltaNet, multimodal models and custom classifier heads remain unsupported. An
+  shapes. MoE, multimodal models and custom classifier heads remain unsupported. Qwen3.5 is a
+  [separate architecture](docs/model-survey.md). An
   experimental CPU [bounded-decision API](DECISIONS.md) is available separately.
 
 ## Reference results

@@ -175,7 +175,8 @@ No issue by the owner covers these.
 4. **Models on GPU beyond Llama (L).** Qwen3 is done (#597). Qwen2.5 needs
    approval and Q/K/V biases on the GPU. `flare-gpu/`, `flare-core/src/model.rs`.
 5. **Qwen3.5 (L).** The next browser-sized architecture according to the
-   [survey](model-survey.md); it needs new operators on CPU and GPU.
+   [survey](model-survey.md). The CPU path is implemented and fixture-tested.
+   Left: a comparison on a trained model, and WebGPU operators.
 
 ## Next work items
 
@@ -185,7 +186,7 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 |---|---|---|---|---|---|
 | 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 3 | Qwen3.5 | None | L | The next browser-sized model family | The CPU path is done; a trained model matches llama.cpp and WebGPU works, see proposal 5 |
 
 Items 1 and 2 finish milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).

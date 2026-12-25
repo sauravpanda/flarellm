@@ -3,8 +3,8 @@ import { FlareTokenizer } from '@sauravpanda/flare/wasm';
 const equal = (a, b, label) => {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${label}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`);
 };
-export async function tokenizerParity(tokenizerUrl = '/tokenizer-parity/smollm2-reduced.json', qwen = false) {
-  const reference = await (await fetch(qwen ? '/qwen3-tokenizer/reference.json' : '/tokenizer-parity/reference.json')).json();
+export async function tokenizerParity(tokenizerUrl = '/tokenizer-parity/smollm2-reduced.json', qwen = undefined) {
+  const reference = await (await fetch(qwen ? `/${qwen}-tokenizer/reference.json` : '/tokenizer-parity/reference.json')).json();
   const json = await (await fetch(tokenizerUrl)).text();
   const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json)))].map(b => b.toString(16).padStart(2, '0')).join('');
   equal(hash, tokenizerUrl.includes('-reduced.json') ? reference.fixtureSha256 : reference.originalSha256, 'Tokenizer checksum');
@@ -15,7 +15,7 @@ export async function tokenizerParity(tokenizerUrl = '/tokenizer-parity/smollm2-
       equal([...tokenizer.encode(text)], ids, `Independent tokenizer IDs for ${JSON.stringify(text)}`);
       tokenIdsCompared += ids.length;
     }
-    equal(tokenizer.eos_token_id, qwen ? 151645 : 0, 'Existing EOS metadata');
+    equal(tokenizer.eos_token_id, { qwen3: 151645, qwen35: 248046 }[qwen] ?? 0, 'Existing EOS metadata');
   } finally { tokenizer.free(); }
   // Actual WASM negative control: no pre_tokenizer reproduces the old algorithm.
   const legacyJson = JSON.parse(json);

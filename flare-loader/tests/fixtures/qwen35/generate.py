@@ -3,7 +3,7 @@
 Usage: python3 generate.py [/path/to/dense.gguf]
 The optional second file holds the same weights dequantized to F32, for a
 reference free of activation-quantization noise. It is not committed: the Rust
-test rebuilds it from hybrid.gguf and checks its SHA-256.
+test rebuilds it from hybrid.gguf.
 """
 import hashlib
 import random

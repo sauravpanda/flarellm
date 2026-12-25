@@ -76,6 +76,7 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     /// Check that the dimensions describe a model this module can run.
+    #[allow(clippy::manual_is_multiple_of)] // `is_multiple_of` is newer than the MSRV
     pub fn validate(&self) -> Result<(), ModelError> {
         let bad = |what: &str| Err(ModelError::InvalidConfig(format!("Qwen3.5: {what}")));
         if [
@@ -96,13 +97,13 @@ impl Qwen35Config {
         {
             return bad("every dimension must be positive");
         }
-        if self.num_heads % self.num_kv_heads > 0 {
+        if self.num_heads % self.num_kv_heads != 0 {
             return bad("attention heads must be a multiple of KV heads");
         }
-        if self.value_heads % self.key_heads > 0 {
+        if self.value_heads % self.key_heads != 0 {
             return bad("value heads must be a multiple of key heads");
         }
-        if self.rope_dim % 2 > 0 || self.rope_dim > self.head_dim {
+        if self.rope_dim % 2 != 0 || self.rope_dim > self.head_dim {
             return bad("the rotary part must be even and fit in the head");
         }
         if self.state_dim > MAX_STATE_DIM {
