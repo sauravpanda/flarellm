@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `cache: true`, a model or tokenizer that the browser has no room to store is
   loaded from memory instead of failing with `QUOTA`. `LoadResult.cacheError` says
   why it was not stored. `ModelManager.download()` still fails.
+- On the CPU, the SDK's replies at temperature 0 no longer depend on timing. The size
+  of a prompt chunk, which the SDK chooses by speed, used to change the rounding.
 - Fixed wrong output after the prompt for models without packed weights on GPUs
   that store the context as f16.
 

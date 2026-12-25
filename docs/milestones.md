@@ -186,9 +186,8 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 | 1 | Publish the next npm version | [#532] | S | 0.4.0 lacks GPU prompt processing, Qwen3 on the GPU, the faster 4-bit kernels and the "model too large" error | Owner approves; a clean install answers in a real browser |
 | 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
 | 3 | Quick start from the npm package | [#522] | S | Closes milestone 1's documentation | A new reader can follow it in an empty folder; CI runs it |
-| 4 | Repeatable replies on the CPU | None | S | The SDK sizes prompt chunks by time, and the chunks change the CPU's rounding, so a temperature 0 reply can differ between runs | The same prompt gives the same scores for every chunk size, without a measurable slowdown |
-| 5 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
-| 6 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
+| 4 | Faster GPU generation for very small models | None | M | SmolLM2 writes at 0.63× of the CPU's speed on the GPU | The cost per token is profiled; decode matches the CPU, or the docs say when to use each |
+| 5 | Qwen3.5 | None | L | The next browser-sized model family | **Needs approval**, see proposal 5 |
 
 Items 1, 2 and 3 finish milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).

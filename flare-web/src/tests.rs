@@ -76,7 +76,13 @@ fn chunked_prefill_matches_batch_generation() {
                         assert!(stream.prefill_remaining() > 0);
                     }
                     let effective = stream.with_bos(&prompt).len() as u32;
-                    assert_eq!(steps, effective.div_ceil(chunk).saturating_sub(1));
+                    // With room for whole groups of four, leftover tokens get their own step.
+                    let expected_steps = if chunk < 4 {
+                        effective.div_ceil(chunk)
+                    } else {
+                        (effective / 4).min(1) + (effective % 4).min(1)
+                    };
+                    assert_eq!(steps, expected_steps.saturating_sub(1));
                     assert_eq!(stream.prefill_remaining(), 0);
                     let mut actual = Vec::new();
                     while let Some(token) = pollster::block_on(stream.next_token_async()).unwrap() {
@@ -430,4 +436,32 @@ fn qwen2_engine_refuses_webgpu_and_uses_the_qwen25_template() {
         prompt,
         "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
     );
+}
+
+#[test]
+fn cpu_prompt_chunks_do_not_depend_on_the_requested_size() {
+    // Splits a prompt as `prefill_step` does and returns the chunk lengths.
+    let split = |tokens: usize, max: usize, on_cpu: bool| {
+        let (mut left, mut chunks) = (tokens, Vec::new());
+        while left > 0 {
+            chunks.push(prefill_chunk_len(left, max, on_cpu));
+            left -= chunks[chunks.len() - 1];
+        }
+        chunks
+    };
+    for tokens in 1..70 {
+        for max in 4..80 {
+            let mut chunks = split(tokens, max, true);
+            assert!(chunks.iter().all(|&n| n <= max));
+            assert_eq!(chunks.iter().sum::<usize>(), tokens);
+            // Whole groups, then at most one chunk with the leftover tokens.
+            if tokens % CPU_PREFILL_GROUP != 0 {
+                assert_eq!(chunks.pop(), Some(tokens % CPU_PREFILL_GROUP));
+            }
+            assert!(chunks.iter().all(|n| n % CPU_PREFILL_GROUP == 0));
+        }
+    }
+    assert_eq!(split(5, 2, true), [2, 2, 1]);
+    assert_eq!(split(3, 0, true), [1, 1, 1]);
+    assert_eq!(split(113, 64, false), [64, 49]);
 }
