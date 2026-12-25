@@ -28,7 +28,7 @@ without a baseline we couldn't show that it worked.
 | 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; **next:** clean baseline |
 | 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Mostly done |
 | 3 | Live, fast multi-turn chat | [#519], [#525] | L | Done |
-| 5 | Easy model discovery | [#449] | S | Live; a check of the two larger models remains |
+| 5 | Easy model discovery | [#449] | S | Done |
 | 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Started |
 
 4 needs the baseline from 1. 5 lists only models that load (2).
@@ -132,8 +132,8 @@ reprocess the whole conversation.
 - **Exit criteria:**
   - [x] Every listed model is pinned to a revision and SHA-256, and passes preflight.
   - [x] Cached models are marked and load without downloading again.
-  - [x] The deployed page works, including its links (checked with SmolLM2-135M in
-        Chromium; not yet with the two larger models).
+  - [x] The deployed page works, including its links (all three models answer in
+        Chromium).
 - **Depends on:** milestones 1 and 2.
 - **Risks:** the 1B models in the issue may not fit in browser memory.
 - **Owner only:** approve the model list.
