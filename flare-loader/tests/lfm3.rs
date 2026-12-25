@@ -326,9 +326,8 @@ fn preflight_accepts_both_backends_as_experimental() {
         assert_eq!(memory.weights_bytes, bytes.sum::<u64>());
         // Four attention layers of 256 tokens; four convolutions round up to one.
         assert_eq!(memory.kv_cache_bytes, 5 * 256 * 256);
-        let uploaded = gguf.tensors.iter().filter(|t| packed.contains(&t.name));
-        let uploaded = uploaded.map(|t| t.byte_size()).sum::<u64>();
-        assert_eq!(memory.gpu_upload_bytes, Some(uploaded));
+        // The embedding is the output too, so the GPU gets every tensor.
+        assert_eq!(memory.gpu_upload_bytes, Some(memory.weights_bytes));
         assert_eq!(memory.gpu_fits, Some(true));
     }
 }

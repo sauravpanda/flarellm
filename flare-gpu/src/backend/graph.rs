@@ -12,6 +12,7 @@ use flare_core::arch::gpu::{
 use super::prefill::TOKEN_GROUP;
 use super::*;
 
+const ROPE_PAIRS_SHADER: &str = include_str!("../../shaders/graph/rope_pairs.wgsl");
 const SIGMOID_GATE_SHADER: &str = include_str!("../../shaders/graph/sigmoid_gate.wgsl");
 const SLICE_SHADER: &str = include_str!("../../shaders/graph/slice.wgsl");
 const CAUSAL_CONV_SHADER: &str = include_str!("../../shaders/graph/causal_conv.wgsl");
@@ -356,6 +357,19 @@ impl WebGpuBackend {
                     b.tokens,
                 );
             }
+            GpuOp::RopePairs { inv_freqs, data } => {
+                let (freqs, half) = &b.graph.vectors[inv_freqs.0];
+                let width = b.width(data) as u32;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_rope_pairs", ROPE_PAIRS_SHADER, "graph_rope_pairs"),
+                    &Self::single_input_layout(),
+                    &[freqs, b.buffer(data)].map(wgpu::Buffer::as_entire_buffer_binding),
+                    &[start, width, *half as u32],
+                    [(width / 2).div_ceil(64), tokens],
+                );
+            }
             GpuOp::Append { input, state } => {
                 let state = &b.graph.state[state.0];
                 let (name, shader) = APPEND[usize::from(state.f16)];
@@ -614,6 +628,52 @@ mod tests {
         assert!(weight.contains("a weight matrix needs"), "{weight}");
     }
 
+    /// Two operations on one matrix, as in a model that repeats its layers.
+    #[test]
+    #[ignore = "requires a real GPU adapter"]
+    fn a_matrix_used_twice_is_uploaded_once() {
+        // Row i has its only value, 2, in column i + 1: a rotation and a factor.
+        let mut shift = [0.0; 64];
+        let mut identity = [0.0; 64];
+        for i in 0..8 {
+            shift[i * 8 + (i + 1) % 8] = 2.0;
+            identity[i * 8 + i] = 1.0;
+        }
+        let norm = [1.0; 8];
+        let mut g = GpuGraph::new(8, &norm, 1e-5, GpuOutputHead::F32(&identity));
+        let [once, twice] = [0; 2].map(|_| g.scratch(8));
+        let matrix = g.matrix(GpuMatrix::Dense {
+            data: &shift,
+            rows: 8,
+            cols: 8,
+        });
+        for (input, output) in [(g.input, once), (once, twice)] {
+            g.ops.push(GpuOp::MatMul {
+                matrix,
+                input,
+                output,
+            });
+        }
+        g.hidden = twice;
+
+        let backend = pollster::block_on(WebGpuBackend::new()).expect("GPU adapter required");
+        backend.upload_resident_graph(&g).unwrap();
+        let resident = backend.graph.lock().unwrap();
+        assert_eq!(resident.as_ref().unwrap().matrices.len(), 1);
+        drop(resident);
+
+        let input = [1.0, -2.0, 3.0, 4.0, -5.0, 6.0, 7.0, 8.0];
+        let logits = pollster::block_on(backend.run_resident_graph(&input, 0)).unwrap();
+        let rms = (input.iter().map(|x| x * x).sum::<f32>() / 8.0).sqrt();
+        for (i, logit) in logits.iter().enumerate() {
+            let expected = input[(i + 2) % 8] / rms;
+            assert!(
+                (logit - expected).abs() < 1e-4,
+                "{i}: {logit} vs {expected}"
+            );
+        }
+    }
+
     #[test]
     fn recurrent_convolution_rows_must_stay_f32() {
         let (norm, weights, kernel) = ([1.0; 8], [0.0; 64], [0.0; 24]);
@@ -686,6 +746,7 @@ mod tests {
     fn graph_shaders_pass_naga_validation() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
         let others = [
+            ("rope pairs", ROPE_PAIRS_SHADER),
             ("sigmoid gate", SIGMOID_GATE_SHADER),
             ("slice", SLICE_SHADER),
             ("causal conv", CAUSAL_CONV_SHADER),

@@ -478,13 +478,19 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let r = complete(&header, Some(size), &options);
     assert_eq!(r.dimensions.map(|d| d.layers), Some(22));
     assert_eq!(r.context.engine_default, 512);
-    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Experimental);
     assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
     let memory = r.memory.expect("memory");
     // 352 KiB per token: 22 layers x 2 loops x (keys + values) x 8 x 128 x f32.
     assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
     // Every tensor is held as stored, once: no f32 embedding or output layer.
     assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
+    // The GPU gets the same weights once, without the embedding.
+    let on_cpu = 3072 * 166_144 / 256 * 144;
+    let uploaded = memory.weights_bytes - on_cpu;
+    assert_eq!(memory.gpu_upload_bytes, Some(uploaded));
+    assert_eq!(memory.gpu_state_bytes, Some(memory.kv_cache_bytes));
+    assert_eq!(memory.gpu_fits, Some(true));
     // Loaded a tensor at a time, so the file is never in WASM memory as a whole.
     let output = 3072 * 166_144 / 256 * 210;
     let load = memory.wasm_peak_bytes
@@ -508,6 +514,8 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
     let once = complete(&header, Some(size), &options);
     let once = once.memory.expect("memory");
     assert_eq!(once.kv_cache_bytes, 512 * 176 * 1024);
+    assert_eq!(once.gpu_state_bytes, Some(512 * 176 * 1024));
+    assert_eq!(once.gpu_upload_bytes, Some(uploaded));
 
     let native = InspectOptions {
         target: Target::Native,
@@ -525,6 +533,72 @@ fn nanbeige_counts_every_loop_and_just_fits_in_a_browser() {
         let r = complete(&header, Some(size), &options);
         assert!(!r.loadable && r.memory.is_none(), "{loops}");
     }
+}
+
+/// Bytes that the loaded model hands to the GPU, and preflight's estimate.
+fn uploaded_and_estimated(model: &[u8]) -> (u64, u64) {
+    use flare_core::arch::gpu::GpuMatrix;
+    use flare_core::model::GpuOutputHead;
+    let mut reader = std::io::Cursor::new(model);
+    let gguf = GgufFile::parse_header(&mut reader).unwrap();
+    let weights = crate::arch::load(&gguf, &mut reader).unwrap().unwrap();
+    let graph = weights.graph.as_ref().unwrap().gpu_graph().unwrap();
+    let matrices = graph.matrices.iter().map(|m| match m {
+        GpuMatrix::Packed(raw) => raw.data.len(),
+        GpuMatrix::Dense { data, .. } => data.len() * 4,
+    });
+    let head = match graph.output_head {
+        GpuOutputHead::Packed(raw) => raw.data.len(),
+        GpuOutputHead::F32(data) => data.len() * 4,
+    };
+    let vectors = graph.vectors.iter().map(|v| v.len() * 4);
+    let uploaded = matrices.chain(vectors).sum::<usize>() + head + graph.output_norm.len() * 4;
+    let report = complete(model, Some(model.len() as u64), &InspectOptions::default());
+    let estimate = report.memory.unwrap().gpu_upload_bytes.unwrap();
+    (uploaded as u64, estimate)
+}
+
+#[test]
+fn lfm3_upload_estimate_matches_the_graph() {
+    let f32_model: &[u8] = include_bytes!("../../tests/fixtures/lfm3/f32.gguf");
+    let q8_0: &[u8] = include_bytes!("../../tests/fixtures/lfm3/q8_0.gguf");
+    for model in [f32_model, q8_0] {
+        let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(model)).unwrap();
+        assert!(gguf.find_tensor("output.weight").is_none());
+        let (uploaded, estimate) = uploaded_and_estimated(model);
+        // Two tables of 8 frequencies instead of the file's one of 8 factors.
+        assert_eq!(uploaded, estimate + 8 * 4);
+    }
+}
+
+#[test]
+fn qwen35_upload_estimate_matches_the_graph() {
+    let model: &[u8] = include_bytes!("../../tests/fixtures/qwen35/hybrid.gguf");
+    let mut gguf = GgufFile::parse_header(&mut std::io::Cursor::new(model)).unwrap();
+    // The prediction block is in the file, but not in the graph.
+    let unused = |t: &&TensorInfo| crate::arch::is_unused(&gguf, &t.name);
+    let unused: Vec<_> = gguf.tensors.iter().filter(unused).collect();
+    assert!(!unused.is_empty() && unused.iter().all(|t| t.name.starts_with("blk.4.")));
+    assert!(gguf.find_tensor("output.weight").is_none());
+    let (uploaded, estimate) = uploaded_and_estimated(model);
+    // The graph adds 4 frequencies and 32 unit-norm values per linear layer.
+    assert_eq!(uploaded, estimate + (4 + 3 * 32) * 4);
+
+    // A tied embedding that stays f32 counts too, next to packed layers.
+    let upload = |gguf: &GgufFile| {
+        let r = build_report(gguf, None, &InspectOptions::default()).unwrap();
+        r.memory.unwrap().gpu_upload_bytes.unwrap()
+    };
+    let before = upload(&gguf);
+    let embedding = gguf.tensors.iter_mut();
+    let embedding = embedding
+        .into_iter()
+        .find(|t| t.name == "token_embd.weight");
+    let embedding = embedding.unwrap();
+    let (packed, values) = (embedding.byte_size(), embedding.numel());
+    embedding.dtype = QuantFormat::F16;
+    embedding.offset = 1 << 30; // room for the larger tensor
+    assert_eq!(upload(&gguf), before - packed + 4 * values);
 }
 
 #[test]
