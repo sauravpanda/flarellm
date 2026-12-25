@@ -15,6 +15,7 @@
 //! let weights = load_model_weights(&gguf, &mut reader)?;
 //! ```
 
+pub mod arch;
 pub mod gguf;
 pub mod inspect;
 pub mod lora;
