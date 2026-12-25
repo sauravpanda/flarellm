@@ -12,10 +12,19 @@ template.
 | `vocabulary.json` | The part of the real vocabulary the test texts can reach, at its real IDs |
 | `prompts.json` | IDs of 24 texts and 5 rendered conversations |
 
-Every case has 16 greedy tokens, which must match exactly, and all 128 logits
-for the first two and the last step. The bound is `0.04 + 0.002 * |reference|`
+Every case with two loops and the norm between them has 8 greedy tokens, the
+others have 3. They must match exactly. All 128 logits of the first two and the
+last step must match within a bound. The bound is `0.04 + 0.002 * |reference|`
 for `gqa`, as for the other architectures, and `0.5` for `q4km`, as for the
 Llama K-quant fixture: llama.cpp and Flare round K-quant inputs differently.
+
+The seeds in `generate.py` come from `select_seeds.py`, which looks only at
+llama.cpp's output. It takes the first seed for which every greedy token leads
+the runner-up by at least 0.05 (`gqa`) or 0.12 (`q4km`), because two correct
+implementations may disagree on a near-tie.
+
+`vocabulary.json` and `prompts.json` contain parts of the Nanbeige tokenizer and
+chat template, licensed under [Apache-2.0](LICENSE-APACHE).
 
 ## Pinned sources
 

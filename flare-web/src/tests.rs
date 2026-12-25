@@ -220,6 +220,7 @@ fn first_logits_eos_reset_and_compatibility_alias() {
 fn streaming_utf8_flush_and_reset() {
     let mut e = engine();
     e.gguf_vocab = Some(GgufVocab {
+        nanbeige: None,
         id_to_token: vec![
             "<0xE2>".into(),
             "<0x82>".into(),

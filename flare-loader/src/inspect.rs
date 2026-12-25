@@ -440,6 +440,18 @@ fn tensor_elements(t: &TensorInfo) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Key/value sets the engine keeps, or `None` when the file has no usable
+/// configuration. One per layer, times the loops of a model such as Nanbeige
+/// that runs its layers more than once.
+pub fn kv_layers(gguf: &GgufFile) -> Option<u64> {
+    let config = gguf.to_model_config().ok()?;
+    let layers = match config.architecture {
+        Architecture::Nanbeige => crate::arch::nanbeige::kv_layers(gguf).ok()?,
+        _ => config.num_layers,
+    };
+    Some(layers as u64)
+}
+
 fn build_report(
     gguf: &GgufFile,
     file_size: Option<u64>,
@@ -630,6 +642,23 @@ fn build_report(
         }
     }
 
+    // A model with its own graph also keeps its embedding and output layer
+    // packed, on every target, and copies nothing for a tied output.
+    if let Ok(Some(packed)) = crate::arch::packed_tensors(gguf) {
+        (resident_raw_bytes, f32_bytes) = (0, 0);
+        for t in &gguf.tensors {
+            let (total, bytes) = if !packed.contains(&t.name) {
+                (&mut f32_bytes, tensor_elements(t).saturating_mul(4))
+            } else if crate::gguf::has_cpu_kernel(t.dtype) {
+                (&mut resident_raw_bytes, tensor_bytes(t).unwrap_or(0))
+            } else {
+                let q8_0 = (tensor_elements(t) / 32).saturating_mul(34);
+                (&mut resident_raw_bytes, q8_0)
+            };
+            *total = total.saturating_add(bytes);
+        }
+    }
+
     // Architecture and engine config.
     let architecture = gguf.architecture().map(str::to_string);
     let prefix = architecture.as_deref().unwrap_or("").to_lowercase();
@@ -670,6 +699,18 @@ fn build_report(
                 SupportLevel::Unsupported,
                 "Granite WebGPU execution is unsupported; select backend: cpu (resident decode does not apply its attention scale)",
             );
+        }
+        if config.architecture == Architecture::Nanbeige {
+            webgpu.downgrade(
+                SupportLevel::Unsupported,
+                "Nanbeige WebGPU execution is unsupported; select backend: cpu",
+            );
+            if browser {
+                cpu.downgrade(
+                    SupportLevel::Experimental,
+                    "Nanbeige is not covered by browser tests",
+                );
+            }
         }
         if config.moe {
             cpu.downgrade(
@@ -718,7 +759,12 @@ fn build_report(
         .as_ref()
         .map_or(trained_context.unwrap_or(2048), |c| {
             let ctx = c.max_seq_len as u64;
-            if browser && matches!(c.architecture, Architecture::Qwen3 | Architecture::Granite) {
+            if browser
+                && matches!(
+                    c.architecture,
+                    Architecture::Qwen3 | Architecture::Granite | Architecture::Nanbeige
+                )
+            {
                 ctx.min(512)
             } else {
                 ctx
@@ -769,7 +815,7 @@ fn build_report(
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
             shape: ModelShape {
-                num_layers: dims.layers,
+                num_layers: kv_layers(gguf).unwrap_or(dims.layers),
                 num_heads: dims.heads,
                 num_kv_heads: dims.kv_heads,
                 head_dim: dims.head_dim,

@@ -16,12 +16,13 @@
 // `is_multiple_of` needs Rust 1.87; the MSRV is 1.85.
 #![allow(unknown_lints, clippy::manual_is_multiple_of)]
 
+use super::ArchGraph;
 use crate::attention::{causal_attention, AttentionShape};
 use crate::chat::{ChatMessage, Role};
 use crate::error::ModelError;
 use crate::model::{
-    init_rayon_pool_once, matvec_q8_0_dequant, raw_weight_cpu_dispatchable, rmsnorm_into,
-    silu_mul_into, ComputeBackend, CpuBackend, RawWeight, WeightFormat,
+    matvec_q8_0_dequant, raw_weight_cpu_dispatchable, rmsnorm_into, silu_mul_into, ComputeBackend,
+    CpuBackend, RawWeight, WeightFormat,
 };
 
 /// Most (loop, layer) pairs accepted, llama.cpp's `LLAMA_MAX_LAYERS`.
@@ -43,7 +44,7 @@ pub struct NanbeigeConfig {
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
-    /// Longest context this instance accepts.
+    /// Trained context.
     pub max_seq_len: usize,
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
@@ -88,6 +89,9 @@ impl NanbeigeConfig {
                 self.num_layers, self.num_loops
             )));
         }
+        if u32::try_from(self.max_seq_len).is_err() {
+            return Err(invalid("context length exceeds 32 bits"));
+        }
         if self.num_heads % self.num_kv_heads != 0 {
             return Err(invalid("heads must be a multiple of key/value heads"));
         }
@@ -107,9 +111,9 @@ impl NanbeigeConfig {
             .num_heads
             .checked_mul(self.head_dim)
             .map(|q| q.max(self.hidden_dim).max(self.intermediate_dim));
-        // The largest buffers: a scratch batch and one layer's keys.
+        // The largest scratch buffer.
         if widest
-            .and_then(|w| w.checked_mul(MAX_BATCH.max(self.max_seq_len)))
+            .and_then(|w| w.checked_mul(MAX_BATCH))
             .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
             .is_none()
         {
@@ -121,20 +125,6 @@ impl NanbeigeConfig {
     /// Key/value sets: one per layer and loop.
     pub fn kv_layers(&self) -> usize {
         self.num_layers.saturating_mul(self.num_loops)
-    }
-
-    /// Bytes of f32 keys and values for `context` tokens, over all loops.
-    pub fn kv_bytes(&self, context: usize) -> u64 {
-        [
-            self.num_loops,
-            2,
-            self.num_kv_heads,
-            self.head_dim,
-            context,
-            std::mem::size_of::<f32>(),
-        ]
-        .iter()
-        .fold(self.num_layers as u64, |n, &x| n.saturating_mul(x as u64))
     }
 }
 
@@ -217,6 +207,7 @@ pub struct NanbeigeWeights {
 }
 
 /// Keys and values of one (loop, layer) pair, `cached tokens * kv_dim` each.
+#[derive(Default)]
 struct KeyValues {
     keys: Vec<f32>,
     values: Vec<f32>,
@@ -226,22 +217,26 @@ struct KeyValues {
 pub struct NanbeigeModel {
     config: NanbeigeConfig,
     weights: NanbeigeWeights,
-    /// Indexed by `loop * num_layers + layer`.
+    /// Indexed by `loop * num_layers + layer`. Position `p` is in row
+    /// `p % capacity`, so a full context replaces its oldest token.
     kv: Vec<KeyValues>,
     inv_freq: Vec<f64>,
-    len: usize,
+    /// Positions the context can hold.
+    capacity: usize,
+    /// Tokens processed since the last reset: the next position.
+    position: usize,
 }
 
 impl NanbeigeModel {
-    /// Check the weights against `config` and reserve the context.
+    /// Check the weights against `config`. [`ArchGraph::allocate`] sets the
+    /// context length before the first token.
     ///
     /// # Errors
     ///
     /// Returns [`ModelError::InvalidConfig`] when the configuration or a
-    /// tensor size is wrong, or when the context does not fit in memory.
+    /// tensor size is wrong.
     pub fn new(config: NanbeigeConfig, weights: NanbeigeWeights) -> Result<Self, ModelError> {
         config.validate()?;
-        init_rayon_pool_once();
         let c = &config;
         let (dim, ffn) = (c.hidden_dim, c.intermediate_dim);
         let (q_dim, kv_dim) = (c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
@@ -277,135 +272,40 @@ impl NanbeigeModel {
             return Err(invalid(format!("norms must have {dim} values")));
         }
 
-        // Reserve the context now, so that a context that is too long fails
-        // here. Pages are only touched as tokens arrive.
-        let mut kv = Vec::with_capacity(c.kv_layers());
-        for _ in 0..c.kv_layers() {
-            let mut set = KeyValues {
-                keys: Vec::new(),
-                values: Vec::new(),
-            };
-            for buffer in [&mut set.keys, &mut set.values] {
-                buffer
-                    .try_reserve_exact(c.max_seq_len * kv_dim)
-                    .map_err(|_| {
-                        invalid(format!(
-                            "no memory for a {}-token context ({} bytes over {} loops)",
-                            c.max_seq_len,
-                            c.kv_bytes(c.max_seq_len),
-                            c.num_loops
-                        ))
-                    })?;
-            }
-            kv.push(set);
-        }
         let inv_freq = (0..c.head_dim / 2)
             .map(|i| f64::from(c.rope_theta).powf(-2.0 * i as f64 / c.head_dim as f64))
             .collect();
+        let kv = (0..c.kv_layers()).map(|_| KeyValues::default()).collect();
         Ok(Self {
             config,
             weights,
             kv,
             inv_freq,
-            len: 0,
+            capacity: 0,
+            position: 0,
         })
     }
 
-    pub fn config(&self) -> &NanbeigeConfig {
-        &self.config
-    }
-
     /// Tokens in the context.
-    pub fn len(&self) -> usize {
-        self.len
+    fn len(&self) -> usize {
+        self.position.min(self.capacity)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Drop the context.
-    pub fn reset(&mut self) {
-        self.keep_prefix(0);
-    }
-
-    /// Keep the first `tokens` tokens of the context and drop the rest, in
-    /// every loop. Returns how many were kept.
-    pub fn keep_prefix(&mut self, tokens: usize) -> usize {
-        self.len = self.len.min(tokens);
-        let values = self.len * self.config.num_kv_heads * self.config.head_dim;
-        for set in &mut self.kv {
-            set.keys.truncate(values);
-            set.values.truncate(values);
-        }
-        self.len
-    }
-
-    /// Bytes reserved for the keys and values of all loops.
-    pub fn state_bytes(&self) -> u64 {
-        self.config.kv_bytes(self.config.max_seq_len)
-    }
-
-    /// Run `tokens`, which start at position `start`, and return the logits
-    /// after the last one.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error, and leaves the context unchanged, when `tokens` is
-    /// empty, holds an ID outside the vocabulary, does not continue the
-    /// context, or does not fit in it.
-    pub fn forward(&mut self, tokens: &[u32], start: usize) -> Result<Vec<f32>, ModelError> {
-        if tokens.is_empty() {
-            return Err(invalid("at least one token is required"));
-        }
-        if start != self.len {
-            return Err(invalid(format!(
-                "tokens start at position {start}, but the context holds {}",
-                self.len
-            )));
-        }
-        let end = start.saturating_add(tokens.len());
-        if end > self.config.max_seq_len {
-            return Err(ModelError::ContextLengthExceeded {
-                current: end,
-                max: self.config.max_seq_len,
-            });
-        }
-        if let Some(token) = tokens
-            .iter()
-            .find(|&&t| t as usize >= self.config.vocab_size)
-        {
-            return Err(invalid(format!(
-                "token {token} is outside the {}-entry vocabulary",
-                self.config.vocab_size
-            )));
-        }
-        let mut hidden = Vec::new();
-        for batch in tokens.chunks(MAX_BATCH) {
-            hidden = self.run_layers(batch);
-            self.len += batch.len();
-        }
-        let dim = self.config.hidden_dim;
-        let last = &hidden[hidden.len() - dim..];
-        // `run_layers` normalizes after every loop unless told to skip it.
-        let last = if self.config.skip_loop_final_norm {
-            self.normalize(last, &self.weights.output_norm)
-        } else {
-            last.to_vec()
-        };
+    /// Logits for one normalized hidden row.
+    fn logits(&self, hidden: &[f32]) -> Vec<f32> {
+        let (rows, dim) = (self.config.vocab_size, self.config.hidden_dim);
         let output = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.token_embedding);
-        let rows = self.config.vocab_size;
-        Ok(match output {
+        match output {
             // As in `Model`, a Q8_0 output layer keeps its input in f32.
             Matrix::Packed(raw) if raw.format == WeightFormat::Q8_0 => {
-                matvec_q8_0_dequant(&raw.data, &last, rows, dim)
+                matvec_q8_0_dequant(&raw.data, hidden, rows, dim)
             }
-            _ => output.apply(&last, rows, dim, 1),
-        })
+            _ => output.apply(hidden, rows, dim, 1),
+        }
     }
 
     /// RMSNorm of every `hidden_dim`-sized row.
@@ -419,7 +319,8 @@ impl NanbeigeModel {
     }
 
     /// All loops over one batch of tokens at the end of the context. Returns
-    /// one hidden row per token and appends to every key/value set.
+    /// one hidden row per token and stores its keys and values in every set.
+    /// The batch must fit in the context, or be a single token.
     fn run_layers(&mut self, tokens: &[u32]) -> Vec<f32> {
         let c = self.config.clone();
         let (dim, ffn, n) = (c.hidden_dim, c.intermediate_dim, tokens.len());
@@ -427,7 +328,7 @@ impl NanbeigeModel {
         let rotations = self.rotations(n);
         let shape = AttentionShape {
             n_q: n,
-            n_kv: self.len + n,
+            n_kv: (self.position + n).min(self.capacity),
             num_heads: c.num_heads,
             num_kv_heads: c.num_kv_heads,
             head_dim: c.head_dim,
@@ -447,8 +348,9 @@ impl NanbeigeModel {
                 rotate(&mut q, q_dim, c.head_dim, &rotations);
                 rotate(&mut k, kv_dim, c.head_dim, &rotations);
                 let set = &mut self.kv[loop_index * c.num_layers + i];
-                set.keys.extend_from_slice(&k);
-                set.values.extend_from_slice(&v);
+                let row = self.position % self.capacity * kv_dim;
+                store(&mut set.keys, row, &k);
+                store(&mut set.values, row, &v);
                 let mut attended = vec![0.0; n * q_dim];
                 causal_attention(&q, &set.keys, &set.values, shape, &mut attended);
                 add(&mut x, &layer.wo.apply(&attended, dim, q_dim, n));
@@ -469,7 +371,7 @@ impl NanbeigeModel {
 
     /// (cos, sin) of every rotary pair for the next `count` positions.
     fn rotations(&self, count: usize) -> Vec<(f32, f32)> {
-        (self.len..self.len + count)
+        (self.position..self.position + count)
             .flat_map(|position| {
                 self.inv_freq.iter().map(move |freq| {
                     let (sin, cos) = (position as f64 * freq).sin_cos();
@@ -477,6 +379,88 @@ impl NanbeigeModel {
                 })
             })
             .collect()
+    }
+}
+
+impl ArchGraph for NanbeigeModel {
+    fn allocate(&mut self, max_seq_len: usize) {
+        self.reset();
+        self.capacity = max_seq_len.max(1);
+        let values = self
+            .capacity
+            .saturating_mul(self.config.num_kv_heads * self.config.head_dim);
+        for set in &mut self.kv {
+            for buffer in [&mut set.keys, &mut set.values] {
+                *buffer = Vec::new();
+                // If this much cannot be reserved (a trained context of
+                // 524,288 tokens needs 184 GB), the buffer grows on demand.
+                let _ = buffer.try_reserve_exact(values);
+            }
+        }
+    }
+
+    fn forward(&mut self, tokens: &[u32], start: usize) -> Vec<f32> {
+        debug_assert_eq!(start, self.position, "chunks must continue the context");
+        let mut hidden = Vec::new();
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            // Once the context is full, every token drops the oldest one.
+            let free = self.capacity.saturating_sub(self.position).max(1);
+            let (batch, after) = rest.split_at(rest.len().min(free).min(MAX_BATCH));
+            hidden = self.run_layers(batch);
+            self.position += batch.len();
+            rest = after;
+        }
+        let last = &hidden[hidden.len() - self.config.hidden_dim..];
+        // `run_layers` normalizes after every loop unless told to skip it.
+        if self.config.skip_loop_final_norm {
+            self.logits(&self.normalize(last, &self.weights.output_norm))
+        } else {
+            self.logits(last)
+        }
+    }
+
+    fn reset(&mut self) {
+        self.position = 0;
+        for set in &mut self.kv {
+            set.keys.clear();
+            set.values.clear();
+        }
+    }
+
+    fn keep_prefix(&mut self, len: usize) -> usize {
+        if len >= self.len() {
+            return self.len();
+        }
+        if self.position > self.capacity {
+            // The first tokens are gone, so no shorter prefix is left.
+            self.reset();
+            return 0;
+        }
+        self.position = len;
+        let values = len * self.config.num_kv_heads * self.config.head_dim;
+        for set in &mut self.kv {
+            set.keys.truncate(values);
+            set.values.truncate(values);
+        }
+        len
+    }
+
+    fn state_bytes(&self) -> u64 {
+        self.kv
+            .iter()
+            .map(|set| (set.keys.capacity() + set.values.capacity()) as u64)
+            .sum::<u64>()
+            * std::mem::size_of::<f32>() as u64
+    }
+}
+
+/// Write `rows` at `offset`: at the end of `buffer`, or over older rows.
+fn store(buffer: &mut Vec<f32>, offset: usize, rows: &[f32]) {
+    if offset == buffer.len() {
+        buffer.extend_from_slice(rows);
+    } else {
+        buffer[offset..offset + rows.len()].copy_from_slice(rows);
     }
 }
 
@@ -633,47 +617,79 @@ mod tests {
         assert!(NanbeigeModel::new(c, w).is_err());
     }
 
-    #[test]
-    fn a_context_that_cannot_be_allocated_is_an_error() {
-        let mut c = config();
-        c.max_seq_len = usize::MAX / 1024;
-        let w = weights(&c);
-        assert!(NanbeigeModel::new(c, w).is_err());
-    }
-
-    #[test]
-    fn invalid_calls_leave_the_context_unchanged() {
+    fn model(context: usize) -> NanbeigeModel {
         let c = config();
         let mut model = NanbeigeModel::new(c.clone(), weights(&c)).unwrap();
-        model.forward(&[1, 2, 3], 0).unwrap();
-        assert!(model.forward(&[], 3).is_err());
-        assert!(model.forward(&[1], 2).is_err());
-        assert!(model.forward(&[1, 16], 3).is_err());
-        assert!(matches!(
-            model.forward(&[1; 10], 3),
-            Err(ModelError::ContextLengthExceeded {
-                current: 13,
-                max: 12
-            })
-        ));
-        assert_eq!(model.len(), 3);
-        let after = model.forward(&[4], 3).unwrap();
-        model.reset();
-        assert_eq!(model.len(), 0);
-        let fresh = model.forward(&[1, 2, 3, 4], 0).unwrap();
-        for (a, b) in after.iter().zip(&fresh) {
+        model.allocate(context);
+        model
+    }
+
+    fn assert_close(a: &[f32], b: &[f32]) {
+        for (a, b) in a.iter().zip(b) {
             assert!((a - b).abs() < 1e-4, "{a} vs {b}");
         }
     }
 
     #[test]
+    fn a_context_too_long_to_reserve_grows_on_demand() {
+        let mut huge = model(usize::MAX);
+        assert_eq!(huge.state_bytes(), 0);
+        assert_close(&huge.forward(&[1, 2], 0), &model(12).forward(&[1, 2], 0));
+        assert!(huge.state_bytes() > 0);
+    }
+
+    /// Attention sees the newest `context` tokens at their own positions,
+    /// however the tokens were split.
+    #[test]
+    fn a_full_context_drops_the_oldest_token() {
+        let tokens: Vec<u32> = (0..15).map(|i| (i * 5 + 2) % 16).collect();
+        let mut whole = model(6);
+        let expected = whole.forward(&tokens, 0);
+        let mut single = model(6);
+        let mut last = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            last = single.forward(&[*token], i);
+        }
+        assert_close(&expected, &last);
+        let mut unbounded = model(20);
+        let all = unbounded.forward(&tokens, 0);
+        assert!(all.iter().zip(&last).any(|(a, b)| (a - b).abs() > 1e-3));
+        assert!(single.kv.iter().all(|set| set.keys.len() == 6 * 8));
+
+        // One layer and loop: only the window can influence the last token.
+        let c = NanbeigeConfig {
+            num_layers: 1,
+            num_loops: 1,
+            ..config()
+        };
+        let run = |tokens: &[u32]| {
+            let mut model = NanbeigeModel::new(c.clone(), weights(&c)).unwrap();
+            model.allocate(6);
+            model.forward(tokens, 0)
+        };
+        let mut old = tokens.clone();
+        old[8] = 0; // the last token sees positions 9 to 14
+        assert_close(&run(&tokens), &run(&old));
+        old[9] = 1;
+        let changed = run(&old);
+        assert!(run(&tokens)
+            .iter()
+            .zip(&changed)
+            .any(|(a, b)| (a - b).abs() > 1e-3));
+
+        // Its length can be kept; an earlier prefix is gone.
+        assert_eq!(single.keep_prefix(6), 6);
+        assert_eq!(single.keep_prefix(5), 0);
+        assert_close(&single.forward(&[1, 2], 0), &model(6).forward(&[1, 2], 0));
+    }
+
+    #[test]
     fn every_loop_has_its_own_keys_and_values() {
-        let c = config();
         // 2 layers x 2 loops x (keys + values) x 2 heads x 4 x f32.
-        assert_eq!(c.kv_bytes(1), 2 * 2 * 2 * 2 * 4 * 4);
-        let mut model = NanbeigeModel::new(c.clone(), weights(&c)).unwrap();
-        assert_eq!(model.state_bytes(), c.kv_bytes(12));
-        model.forward(&[1, 2, 3], 0).unwrap();
+        assert_eq!(config().kv_layers(), 4);
+        let mut model = model(12);
+        assert_eq!(model.state_bytes(), 12 * 2 * 2 * 2 * 2 * 4 * 4);
+        model.forward(&[1, 2, 3], 0);
         assert_eq!(model.kv.len(), 4);
         assert!(model.kv.iter().all(|set| set.keys.len() == 3 * 8));
         assert_ne!(model.kv[0].keys, model.kv[2].keys);

@@ -42,6 +42,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
 | Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: per-op ¹⁵ | Tested, fixture only ¹⁵ | Unsupported: rejected ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
+| Nanbeige 4.3 3B (Q4_K_M) | Tested, fixture only ¹⁸ | Unsupported: runs on CPU ¹⁸ | Unsupported: too large ¹⁸ | Unsupported: rejected ¹⁸ |
 | Mistral, Phi-3 | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ | Experimental ⁷ |
 | Gemma 2 | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ | Experimental ⁷ | Experimental: soft-cap on CPU ⁸ |
 | MoE (Mixtral-style GGUF) | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ | Experimental ⁹ |
@@ -154,6 +155,15 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     Q4_K_M are opt-in native tests (`QWEN3_Q4_GGUF`) that compare greedy text with
     llama.cpp. 1.7B is the limit of `NativeEngine`. No 4-bit Qwen3 has been run in a
     browser: preflight accepts Q4_K_M and refuses Q4_0 ¹⁴.
+18. `flare-loader/tests/nanbeige.rs` checks two untrained Nanbeige-convention
+    fixtures, one with Q8_0 layers and one with the official Q4_K_M type mix,
+    against pinned llama.cpp logits and greedy tokens on native CPU in CI. Token
+    IDs are checked against Hugging Face, including non-ASCII text. **The real
+    model's weights have not been run**: only its header and vocabulary were
+    checked. An opt-in test (`NANBEIGE_GGUF`) is ready for them. The official Q4_K_M
+    file needs an estimated 5.4 GiB of WASM memory at 512 tokens, so the SDK
+    refuses it before the download. See
+    [the fixture README](flare-loader/tests/fixtures/nanbeige/README.md).
 
 ### Browsers and platforms
 
@@ -239,7 +249,7 @@ Each item states its level of verification. See the [support matrix](#support-ma
   Native hosts can also build it from GGUF metadata when the model declares
   `tokenizer.ggml.model = "gpt2"` (SmolLM2, Qwen, Llama 3). Unsupported tokenizer types fail at load.
   The browser SDK still needs `tokenizerUrl` for these models.
-- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
+- Chat templates: Llama3, ChatML, Qwen2.5 (default system prompt), Qwen3 non-thinking, Granite 4.2 non-thinking, Nanbeige 4.3 non-thinking, Phi3, Gemma, Alpaca, Raw. No arbitrary Jinja.
 - [Constrained JSON generation](JSON.md): schema-subset logit masking in core, the browser SDK (`jsonSchema`) and the server (`response_format`).
 - [Tool calling](TOOLS.md): OpenAI-shaped `tools` / `tool_choice` / `tool_calls` in core, the browser SDK and the server.
   Tool names and arguments are constrained to the declared tools' schemas. Qwen3 and Llama 3.x use their official
@@ -329,7 +339,7 @@ the tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
-  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 after 0.4.0)
+  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 from 0.5.0)
   cache: true,                          // persist model bytes (OPFS, else Cache Storage)
   tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
   onProgress: (loaded, total) => console.log(loaded, total),
@@ -572,6 +582,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Llama-family Q4_K_M on native CPU, matching llama.cpp, with prefill at 80–90% of the Q8_0 speed on an M1 Max ([#441](../../issues/441), #577, #582)
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
 - [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
+- [x] Nanbeige 4.3 architecture on native CPU, fixture-tested against llama.cpp; the real weights are not verified ([survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
 - [x] Native server with an OpenAI-compatible API
 - [x] Apple Accelerate, NEON `sdot` and AVX2 CPU paths

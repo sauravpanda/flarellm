@@ -27,6 +27,10 @@ impl Builder {
         self.key(key, 4).extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn f32(mut self, key: &str, v: f32) -> Self {
+        self.key(key, 6).extend_from_slice(&v.to_le_bytes());
+        self
+    }
     fn string(mut self, key: &str, v: &str) -> Self {
         put_str(self.key(key, 8), v);
         self
@@ -379,6 +383,94 @@ fn over_budget_recommends_context_then_quantization() {
     let r = complete(&header, Some(size), &options);
     let rec = r.recommendation.expect("recommendation");
     assert!(rec.quantization.is_none() && rec.context_length.is_none());
+}
+
+/// The header of Nanbeige 4.3 3B (22 layers, run twice) with Q4_K layers.
+fn nanbeige_3b(loops: u32) -> Builder {
+    const Q6_K: u32 = 14;
+    let mut b = Builder::new()
+        .string("general.architecture", "nanbeige")
+        .u32("nanbeige.block_count", 22)
+        .u32("nanbeige.num_loops", loops)
+        .u32("nanbeige.context_length", 524_288)
+        .u32("nanbeige.embedding_length", 3072)
+        .u32("nanbeige.feed_forward_length", 10752)
+        .u32("nanbeige.attention.head_count", 48)
+        .u32("nanbeige.attention.head_count_kv", 8)
+        .u32("nanbeige.attention.key_length", 128)
+        .f32("nanbeige.rope.freq_base", 1.2e8)
+        .f32("nanbeige.attention.layer_norm_rms_epsilon", 1e-5)
+        .strings("tokenizer.ggml.tokens", &["a"])
+        .string("tokenizer.ggml.model", "llama")
+        .tensor("token_embd.weight", &[3072, 166_144], Q4_K)
+        .tensor("output.weight", &[3072, 166_144], Q6_K)
+        .tensor("output_norm.weight", &[3072], F32);
+    for i in 0..22 {
+        for (name, dims, ty) in [
+            ("attn_norm", vec![3072], F32),
+            ("attn_q", vec![3072, 6144], Q4_K),
+            ("attn_k", vec![3072, 1024], Q4_K),
+            ("attn_v", vec![3072, 1024], Q4_K),
+            ("attn_output", vec![6144, 3072], Q4_K),
+            ("ffn_norm", vec![3072], F32),
+            ("ffn_gate", vec![3072, 10752], Q4_K),
+            ("ffn_up", vec![3072, 10752], Q4_K),
+            ("ffn_down", vec![10752, 3072], Q4_K),
+        ] {
+            b = b.tensor(&format!("blk.{i}.{name}.weight"), &dims, ty);
+        }
+    }
+    b
+}
+
+#[test]
+fn nanbeige_counts_every_loop_and_does_not_fit_in_a_browser() {
+    let (header, size) = nanbeige_3b(2).build();
+    let options = InspectOptions::default();
+    let r = complete(&header, Some(size), &options);
+    assert_eq!(r.dimensions.map(|d| d.layers), Some(22));
+    assert_eq!(r.context.engine_default, 512);
+    assert_eq!(r.compatibility.webgpu.status, SupportLevel::Unsupported);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Experimental);
+    let memory = r.memory.expect("memory");
+    // 352 KiB per token: 22 layers x 2 loops x (keys + values) x 8 x 128 x f32.
+    assert_eq!(memory.kv_cache_bytes, 512 * 352 * 1024);
+    // Every tensor is held as stored, once: no f32 embedding or output layer.
+    assert!(memory.weights_bytes.abs_diff(size - header.len() as u64) < 32 * 250);
+    assert!(!memory.fits && memory.wasm_peak_bytes > memory.wasm_limit_bytes);
+
+    // Not even the smallest context fits, so the SDK can suggest none.
+    let smallest = InspectOptions {
+        context_length: Some(1),
+        ..options.clone()
+    };
+    let r = complete(&header, Some(size), &smallest);
+    let memory = r.memory.expect("memory");
+    assert!(memory.wasm_peak_bytes > memory.wasm_limit_bytes);
+
+    let (header, size) = nanbeige_3b(1).build();
+    let once = complete(&header, Some(size), &options);
+    let once = once.memory.expect("memory");
+    assert_eq!(once.kv_cache_bytes, 512 * 176 * 1024);
+
+    let native = InspectOptions {
+        target: Target::Native,
+        context_length: Some(4096),
+        // The estimate applies the WASM limit to native targets too.
+        wasm_limit_bytes: Some(u64::MAX),
+        ..Default::default()
+    };
+    let (header, size) = nanbeige_3b(2).build();
+    let r = complete(&header, Some(size), &native);
+    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+    assert!(r.memory.expect("memory").fits);
+
+    // Loops outside the supported range are refused, not estimated.
+    for loops in [0, 24, u32::MAX] {
+        let (header, size) = nanbeige_3b(loops).build();
+        let r = complete(&header, Some(size), &options);
+        assert!(!r.loadable && r.memory.is_none(), "{loops}");
+    }
 }
 
 #[test]

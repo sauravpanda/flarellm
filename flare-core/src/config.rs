@@ -76,6 +76,9 @@ pub enum Architecture {
     /// attention scale. Embedding/residual/logit multipliers other than 1 are
     /// rejected at load time.
     Granite,
+    /// Nanbeige 4.x, whose layers run more than once
+    /// ([`crate::arch::nanbeige`]).
+    Nanbeige,
 }
 
 impl ModelConfig {

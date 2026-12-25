@@ -45,7 +45,7 @@ impl NanbeigeTokenizer {
     /// it asks for another way of adding the word-start marker.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         let invalid = |message: &str| GgufError::InvalidFormat(format!("tokenizer: {message}"));
-        let vocab = GgufVocab::from_gguf(gguf)?;
+        let vocab = GgufVocab::read(gguf)?;
         if vocab.scores.len() != vocab.vocab_size || vocab.token_types.len() != vocab.vocab_size {
             return Err(invalid("tokens, scores and token types differ in length"));
         }
@@ -117,6 +117,32 @@ impl NanbeigeTokenizer {
             bos: vocab.bos_id,
             eos: vocab.eos_id,
         })
+    }
+
+    /// Encode `text`, matching added tokens such as `<|im_start|>` whole. No
+    /// BOS is added: the chat template already starts with it.
+    pub fn ids(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while from < text.len() {
+            let found = self.next_added(text, from);
+            let end = found.map_or(text.len(), |(start, _, _)| start);
+            if end > from {
+                let mut part = text[from..end].replace(' ', "\u{2581}");
+                if from == 0 && self.prefix && !part.starts_with(SPACE) {
+                    part.insert(0, SPACE);
+                }
+                self.merge(&part, &mut out);
+            }
+            match found {
+                Some((_, after, id)) => {
+                    out.push(id);
+                    from = after;
+                }
+                None => break,
+            }
+        }
+        out
     }
 
     /// Bytes of `tokens`, for streaming: a character may be split between
@@ -249,33 +275,11 @@ impl PartialEq for Merge {
 impl Eq for Merge {}
 
 impl Tokenizer for NanbeigeTokenizer {
-    /// Encode `text`, matching added tokens such as `<|im_start|>` whole. No
-    /// BOS is added: the chat template already starts with it.
     fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
-        let mut out = Vec::new();
-        let mut from = 0;
-        while from < text.len() {
-            let found = self.next_added(text, from);
-            let end = found.map_or(text.len(), |(start, _, _)| start);
-            if end > from {
-                let mut part = text[from..end].replace(' ', "\u{2581}");
-                if from == 0 && self.prefix && !part.starts_with(SPACE) {
-                    part.insert(0, SPACE);
-                }
-                self.merge(&part, &mut out);
-            }
-            match found {
-                Some((_, after, id)) => {
-                    out.push(id);
-                    from = after;
-                }
-                None => break,
-            }
-        }
-        Ok(out)
+        Ok(self.ids(text))
     }
 
-    /// Decode `tokens`, dropping the one leading space that [`Self::encode`]
+    /// Decode `tokens`, dropping the one leading space that [`Self::ids`]
     /// adds, as the original tokenizer does.
     fn decode(&self, tokens: &[u32]) -> Result<String, TokenizerError> {
         let bytes = self.decode_bytes(tokens)?;

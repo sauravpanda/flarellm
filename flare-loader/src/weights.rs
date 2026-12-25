@@ -37,6 +37,9 @@ where
     F: Fn(usize, usize),
 {
     let mut tensors = gguf.load_all_tensors(reader)?;
+    if let Some(weights) = crate::arch::assemble(gguf, &mut tensors, &mut HashMap::new())? {
+        return Ok(weights);
+    }
     crate::rope_layout::normalize_maps(gguf, &mut tensors, &mut HashMap::new())?;
     let config = gguf.to_model_config()?;
 
@@ -68,6 +71,7 @@ where
         output_norm,
         output_weight,
         rope_factors: rope_factors(&tensors, &config)?,
+        graph: None,
     })
 }
 
@@ -89,6 +93,9 @@ pub fn attach_quantized_output_weight<R: Read + Seek>(
     reader: &mut R,
     model: &mut Model,
 ) -> Result<bool, GgufError> {
+    if model.has_own_graph() {
+        return Ok(false); // the graph holds its own output layer
+    }
     for name in ["output.weight", "lm_head.weight"] {
         if let Some(rw) = gguf.read_raw_weight(reader, name)? {
             if matches!(rw.format, WeightFormat::Q8_0 | WeightFormat::Q4K) {
@@ -166,7 +173,9 @@ pub fn load_model_weights_with_raw_opt<R: Read + Seek>(
     reader: &mut R,
     skip_f32_for_matmul: bool,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
-    let (tensors, raw_map) = if skip_f32_for_matmul {
+    // A model with its own graph never needs f32 copies of packed matrices.
+    let own_graph = crate::arch::packed_tensors(gguf)?.is_some();
+    let (tensors, raw_map) = if skip_f32_for_matmul || own_graph {
         let skip = matmul_skip_set(gguf)?;
         if skip.is_empty() {
             return Ok((load_model_weights(gguf, reader)?, None));
@@ -318,6 +327,9 @@ const MATMUL_TENSORS: [&str; 7] = [
 /// (F32, F16, BF16): decoding uses packed weights for every layer or for none,
 /// so then all of them need their f32 data.
 pub fn matmul_skip_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    if let Some(packed) = crate::arch::packed_tensors(gguf)? {
+        return Ok(packed);
+    }
     let mut skip: HashSet<String> = HashSet::new();
     for i in 0..gguf.to_model_config()?.num_layers {
         for suffix in MATMUL_TENSORS {
@@ -353,6 +365,9 @@ fn assemble_weights(
     mut tensors: HashMap<String, flare_core::tensor::Tensor>,
     raw_map: &mut HashMap<String, RawWeight>,
 ) -> Result<(ModelWeights, Option<Vec<RawLayerWeights>>), GgufError> {
+    if let Some(weights) = crate::arch::assemble(gguf, &mut tensors, raw_map)? {
+        return Ok((weights, None));
+    }
     crate::rope_layout::normalize_maps(gguf, &mut tensors, raw_map)?;
     let config = gguf.to_model_config()?;
 
@@ -388,6 +403,7 @@ fn assemble_weights(
         output_norm,
         output_weight,
         rope_factors: rope_factors(&tensors, &config)?,
+        graph: None,
     };
     Ok((weights, raw_layers))
 }
@@ -915,6 +931,7 @@ pub fn load_model_weights_from_safetensors<R: Read + Seek>(
             output_norm,
             output_weight,
             rope_factors: None,
+            graph: None,
         },
         config,
     ))

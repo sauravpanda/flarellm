@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use flare_core::tokenizer::{BpeTokenizer, GgufBpeVocab};
 
+pub use crate::arch::nanbeige_tokenizer::NanbeigeTokenizer;
 use crate::gguf::{GgufError, GgufFile, MetadataValue};
 
 /// `tokenizer.ggml.model`, if present (`"llama"` = SentencePiece,
@@ -142,6 +143,9 @@ pub struct GgufVocab {
     pub eos_id: Option<u32>,
     /// Vocabulary size
     pub vocab_size: usize,
+    /// Nanbeige's own rules, checked against the original tokenizer. When set,
+    /// [`Self::encode`] and [`Self::decode`] use them.
+    pub nanbeige: Option<Box<NanbeigeTokenizer>>,
 }
 
 impl GgufVocab {
@@ -151,6 +155,15 @@ impl GgufVocab {
     /// GGUF (`tokenizer.ggml.model == "gpt2"`) or any other explicit model is
     /// rejected: use [`GgufTokenizer::from_gguf`] / [`bpe_tokenizer_from_gguf`].
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
+        let mut vocab = Self::read(gguf)?;
+        if gguf.architecture() == Some(crate::arch::nanbeige::ARCHITECTURE) {
+            vocab.nanbeige = Some(Box::new(NanbeigeTokenizer::from_gguf(gguf)?));
+        }
+        Ok(vocab)
+    }
+
+    /// The vocabulary arrays, without model-specific rules.
+    pub(crate) fn read(gguf: &GgufFile) -> Result<Self, GgufError> {
         match gguf_tokenizer_model(gguf) {
             None | Some("llama") => {}
             Some(other) => {
@@ -222,6 +235,7 @@ impl GgufVocab {
             bos_id,
             eos_id,
             vocab_size,
+            nanbeige: None,
         })
     }
 
@@ -232,6 +246,15 @@ impl GgufVocab {
 
     /// Decode a sequence of token IDs.
     pub fn decode(&self, ids: &[u32]) -> String {
+        if let Some(tokenizer) = &self.nanbeige {
+            // Unknown IDs are left out, as below.
+            let bytes: Vec<u8> = ids
+                .iter()
+                .filter_map(|&id| tokenizer.decode_bytes(&[id]).ok())
+                .flatten()
+                .collect();
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
         let mut result = String::new();
         for &id in ids {
             if let Some(token) = self.decode_token(id) {
@@ -271,6 +294,9 @@ impl GgufVocab {
     pub fn encode(&self, text: &str) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
+        }
+        if let Some(tokenizer) = &self.nanbeige {
+            return tokenizer.ids(text);
         }
 
         // Step 1: normalize — prepend ▁ and replace spaces with ▁
@@ -490,6 +516,7 @@ mod tests {
             token_to_id.insert(t.clone(), i as u32);
         }
         GgufVocab {
+            nanbeige: None,
             id_to_token: tokens,
             token_to_id,
             scores,
@@ -532,6 +559,7 @@ mod tests {
             token_to_id.insert(t.clone(), i as u32);
         }
         let vocab = GgufVocab {
+            nanbeige: None,
             id_to_token: tokens,
             token_to_id,
             scores: vec![0.0; vocab_size],

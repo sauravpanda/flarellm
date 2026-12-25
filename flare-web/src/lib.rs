@@ -3949,7 +3949,9 @@ mod tests;
 fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
     if matches!(
         config.architecture,
-        flare_core::config::Architecture::Qwen3 | flare_core::config::Architecture::Granite
+        flare_core::config::Architecture::Qwen3
+            | flare_core::config::Architecture::Granite
+            | flare_core::config::Architecture::Nanbeige
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

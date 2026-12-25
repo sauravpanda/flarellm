@@ -5,22 +5,20 @@
 //! `f3f1a8f2760f28325a5ec20c05b171e5b7c83a29`. Anything the forward pass does
 //! not implement is an error, never ignored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use flare_core::arch::nanbeige::{
     Matrix, NanbeigeConfig, NanbeigeLayer, NanbeigeModel, NanbeigeWeights,
 };
-use flare_core::model::RawWeight;
-use flare_core::weight_bytes::{ByteSource, WeightBytes};
+use flare_core::config::{Architecture, ModelConfig};
+use flare_core::model::{ModelWeights, RawWeight};
+use flare_core::tensor::Tensor;
 
-use crate::gguf::{
-    can_pack_for_cpu, dequantize_tensor, has_cpu_kernel, pack_for_cpu, quant_to_weight_format,
-    GgufError, GgufFile, MetadataValue, TensorInfo,
-};
+use crate::gguf::{can_pack_for_cpu, GgufError, GgufFile, MetadataValue, TensorInfo};
 use crate::quantize::QuantFormat;
 
 /// `general.architecture` of these files.
-pub const ARCHITECTURE: &str = "nanbeige";
+pub(crate) const ARCHITECTURE: &str = "nanbeige";
 
 const LAYER_TENSORS: [&str; 9] = [
     "attn_norm",
@@ -78,15 +76,15 @@ fn float(gguf: &GgufFile, key: &str) -> Result<f32, GgufError> {
 /// header alone.
 ///
 /// `max_seq_len` is the trained context (524,288 tokens for Nanbeige 4.3).
-/// Lower it before loading: the key/value memory of all loops is reserved for
-/// that many tokens.
+/// Lower it before creating the model: key/value memory for that many tokens is
+/// reserved in every loop.
 ///
 /// # Errors
 ///
 /// Returns an error for missing, mistyped or inconsistent metadata, for
 /// missing, duplicate, unknown or misshapen tensors, and for features the
 /// forward pass does not implement.
-pub fn config_from_gguf(gguf: &GgufFile) -> Result<NanbeigeConfig, GgufError> {
+pub(crate) fn config_from_gguf(gguf: &GgufFile) -> Result<NanbeigeConfig, GgufError> {
     if gguf.architecture() != Some(ARCHITECTURE) {
         return Err(invalid("not a nanbeige file"));
     }
@@ -242,115 +240,89 @@ fn check_shape(
     Ok(())
 }
 
-/// Load a model from `source`, the complete GGUF file (a memory map or bytes
-/// in memory), with room for `context` tokens.
-///
-/// Matrices with a CPU kernel (Q8_0, Q4_0, Q4_1, Q4_K, Q6_K) are borrowed
-/// from `source`; other quantized ones are converted to Q8_0, and F16 and
-/// BF16 ones to f32. Each is held once, however many loops use it.
-///
-/// # Errors
-///
-/// As [`config_from_gguf`], and when a tensor lies outside `source`, when
-/// `context` is zero or exceeds the trained context, or when the key/value
-/// memory cannot be reserved.
-pub fn load(
+/// Configuration for the shared code. `num_layers` counts stored layers; see
+/// [`kv_layers`] for the key/value sets.
+pub(crate) fn config(gguf: &GgufFile) -> Result<ModelConfig, GgufError> {
+    let c = config_from_gguf(gguf)?;
+    Ok(ModelConfig {
+        architecture: Architecture::Nanbeige,
+        vocab_size: c.vocab_size,
+        hidden_dim: c.hidden_dim,
+        intermediate_dim: c.intermediate_dim,
+        num_layers: c.num_layers,
+        num_heads: c.num_heads,
+        num_kv_heads: c.num_kv_heads,
+        head_dim: c.head_dim,
+        max_seq_len: c.max_seq_len,
+        rope_theta: c.rope_theta,
+        rms_norm_eps: c.rms_norm_eps,
+        ..ModelConfig::default()
+    })
+}
+
+/// Key/value sets the model keeps: one per layer and loop.
+pub(crate) fn kv_layers(gguf: &GgufFile) -> Result<usize, GgufError> {
+    Ok(config_from_gguf(gguf)?.kv_layers())
+}
+
+/// Every quantized matrix, the embedding and output layer included.
+pub(crate) fn packed_tensors(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
+    config_from_gguf(gguf)?;
+    Ok(gguf
+        .tensors
+        .iter()
+        .filter(|info| can_pack_for_cpu(info))
+        .map(|info| info.name.clone())
+        .collect())
+}
+
+/// Build the graph. Each matrix is held once, however many loops use it.
+pub(crate) fn assemble(
     gguf: &GgufFile,
-    source: ByteSource,
-    context: usize,
-) -> Result<NanbeigeModel, GgufError> {
-    let mut config = config_from_gguf(gguf)?;
-    if context == 0 || context > config.max_seq_len {
-        return Err(invalid(format!(
-            "context {context} is not between 1 and the trained {}",
-            config.max_seq_len
-        )));
-    }
-    config.max_seq_len = context;
-    let tensors: HashMap<&str, &TensorInfo> =
-        gguf.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
-    let reader = Reader {
-        gguf,
-        tensors,
-        source,
+    dense: &mut HashMap<String, Tensor>,
+    packed: &mut HashMap<String, RawWeight>,
+) -> Result<ModelWeights, GgufError> {
+    let config = config_from_gguf(gguf)?;
+    let mut values = |name: &str| {
+        dense
+            .remove(name)
+            .map(|tensor| tensor.data().to_vec())
+            .ok_or_else(|| GgufError::TensorNotFound(name.into()))
     };
+    let mut matrix = |name: &str| match packed.remove(name) {
+        Some(raw) => Ok(Matrix::Packed(raw)),
+        None => values(name).map(Matrix::Dense),
+    };
+    let token_embedding = matrix("token_embd.weight")?;
+    let output = gguf
+        .find_tensor("output.weight")
+        .map(|info| matrix(&info.name))
+        .transpose()?;
     let mut layers = Vec::with_capacity(config.num_layers);
     for layer in 0..config.num_layers {
         let name = |tensor: &str| format!("blk.{layer}.{tensor}.weight");
         layers.push(NanbeigeLayer {
-            attn_norm: reader.values(&name("attn_norm"))?,
-            wq: reader.matrix(&name("attn_q"))?,
-            wk: reader.matrix(&name("attn_k"))?,
-            wv: reader.matrix(&name("attn_v"))?,
-            wo: reader.matrix(&name("attn_output"))?,
-            ffn_norm: reader.values(&name("ffn_norm"))?,
-            w_gate: reader.matrix(&name("ffn_gate"))?,
-            w_up: reader.matrix(&name("ffn_up"))?,
-            w_down: reader.matrix(&name("ffn_down"))?,
+            wq: matrix(&name("attn_q"))?,
+            wk: matrix(&name("attn_k"))?,
+            wv: matrix(&name("attn_v"))?,
+            wo: matrix(&name("attn_output"))?,
+            w_gate: matrix(&name("ffn_gate"))?,
+            w_up: matrix(&name("ffn_up"))?,
+            w_down: matrix(&name("ffn_down"))?,
+            attn_norm: Vec::new(),
+            ffn_norm: Vec::new(),
         });
     }
-    let output = if gguf.find_tensor("output.weight").is_some() {
-        Some(reader.matrix("output.weight")?)
-    } else {
-        None
-    };
+    for (i, layer) in layers.iter_mut().enumerate() {
+        layer.attn_norm = values(&format!("blk.{i}.attn_norm.weight"))?;
+        layer.ffn_norm = values(&format!("blk.{i}.ffn_norm.weight"))?;
+    }
     let weights = NanbeigeWeights {
-        token_embedding: reader.matrix("token_embd.weight")?,
+        token_embedding,
         layers,
-        output_norm: reader.values("output_norm.weight")?,
+        output_norm: values("output_norm.weight")?,
         output,
     };
-    NanbeigeModel::new(config, weights).map_err(invalid)
-}
-
-/// Reads tensors whose shapes [`config_from_gguf`] has checked.
-struct Reader<'a> {
-    gguf: &'a GgufFile,
-    tensors: HashMap<&'a str, &'a TensorInfo>,
-    source: ByteSource,
-}
-
-impl Reader<'_> {
-    fn locate(&self, name: &str) -> Result<(&TensorInfo, usize, usize), GgufError> {
-        let info = *self
-            .tensors
-            .get(name)
-            .ok_or_else(|| GgufError::TensorNotFound(name.into()))?;
-        let file_len = (*self.source).as_ref().len() as u64;
-        let bytes = (info.numel() / info.dtype.block_size().max(1) as u64)
-            .checked_mul(info.dtype.block_bytes() as u64);
-        self.gguf
-            .tensor_data_offset
-            .checked_add(info.offset)
-            .and_then(|start| Some((start, start.checked_add(bytes?)?)))
-            .filter(|&(_, end)| end <= file_len)
-            .map(|(start, end)| (info, start as usize, end as usize))
-            .ok_or_else(|| invalid(format!("tensor {name} lies outside the file")))
-    }
-
-    fn values(&self, name: &str) -> Result<Vec<f32>, GgufError> {
-        let (info, start, end) = self.locate(name)?;
-        let bytes = &(*self.source).as_ref()[start..end];
-        dequantize_tensor(bytes, info.dtype, info.numel() as usize)
-    }
-
-    fn matrix(&self, name: &str) -> Result<Matrix, GgufError> {
-        let (info, start, end) = self.locate(name)?;
-        if !can_pack_for_cpu(info) {
-            return Ok(Matrix::Dense(self.values(name)?));
-        }
-        let format = quant_to_weight_format(info.dtype).filter(|_| has_cpu_kernel(info.dtype));
-        let Some(format) = format else {
-            let bytes = (*self.source).as_ref()[start..end].to_vec();
-            return pack_for_cpu(info, bytes).map(Matrix::Packed);
-        };
-        let data = WeightBytes::shared(self.source.clone(), start, end - start)
-            .ok_or_else(|| invalid(format!("tensor {name} lies outside the file")))?;
-        Ok(Matrix::Packed(RawWeight {
-            data,
-            format,
-            num_rows: info.dimensions[1] as usize,
-            blocks_per_row: info.dimensions[0] as usize / format.weights_per_block(),
-        }))
-    }
+    let model = NanbeigeModel::new(config, weights).map_err(invalid)?;
+    Ok(ModelWeights::from_graph(Box::new(model)))
 }

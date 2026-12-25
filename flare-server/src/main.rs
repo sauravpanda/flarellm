@@ -758,24 +758,26 @@ struct TextStream {
 impl TextStream {
     /// Decode one token, returning any newly completed text.
     fn push(&mut self, token_id: u32, tokenizer: &TokenizerState) -> Option<String> {
-        match tokenizer {
-            TokenizerState::Bpe(bpe) => {
-                self.pending.extend(bpe.decode_bytes(&[token_id]).ok()?);
-                let valid = match std::str::from_utf8(&self.pending) {
-                    Ok(_) => self.pending.len(),
-                    // Invalid (not merely incomplete) bytes: flush lossily.
-                    Err(e) if e.error_len().is_some() => self.pending.len(),
-                    Err(e) => e.valid_up_to(),
-                };
-                if valid == 0 {
-                    return None;
-                }
-                let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                Some(text)
-            }
-            TokenizerState::Gguf(vocab) => Some(vocab.decode(&[token_id])),
+        let bytes = match tokenizer {
+            TokenizerState::Bpe(bpe) => bpe.decode_bytes(&[token_id]),
+            TokenizerState::Gguf(vocab) => match &vocab.nanbeige {
+                Some(nanbeige) => nanbeige.decode_bytes(&[token_id]),
+                None => return Some(vocab.decode(&[token_id])),
+            },
+        };
+        self.pending.extend(bytes.ok()?);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            // Invalid (not merely incomplete) bytes: flush lossily.
+            Err(e) if e.error_len().is_some() => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid == 0 {
+            return None;
         }
+        let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+        self.pending.drain(..valid);
+        Some(text)
     }
 }
 
@@ -1038,6 +1040,7 @@ mod tests {
         }
         let id_to_token: Vec<String> = (0..128u8).map(|b| (b as char).to_string()).collect();
         let vocab = GgufVocab {
+            nanbeige: None,
             token_to_id: id_to_token.iter().cloned().zip(0..).collect(),
             scores: vec![0.0; id_to_token.len()],
             token_types: vec![flare_loader::tokenizer::TokenType::Normal; id_to_token.len()],

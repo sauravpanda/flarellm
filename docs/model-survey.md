@@ -36,7 +36,7 @@ code but no reference tests.
 | Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also a tensor type 30 that Flare cannot dequantize) | New ops |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
 | Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | New ops, restrictive license |
-| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop |
+| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop. **Implemented for native CPU, see below** |
 | Microsoft Aion 1.0 Instruct (no official GGUF) | 2026-11 | 2.3B | MIT | (custom `aion_instruct`) | Mixed sliding (2048) and full attention, YaRN on global layers only, 200k vocabulary | Not inspected (no GGUF) | New ops (sliding window, YaRN) |
 | AllenAI olmicro (base only) | 2026-11 | 2.7B | Apache-2.0 | (custom `olmicro`) | Linear-attention layers 4:1, embedding norm | Not inspected (no GGUF) | New ops |
 | SmolLM3 (`ggml-org/SmolLM3-3B-GGUF`) | 2025-07 (baseline) | 3B | Apache-2.0 | `smollm3` | Llama graph with NoPE every fourth layer, `/think` template | Unsupported | Small changes |
@@ -71,8 +71,49 @@ available to evaluate.
    significant CPU and WGSL project. Track it as its own issue.
 4. **Defer:** Gemma 4 E2B/E4B (per-layer embeddings and KV sharing; E2B's Q8_0
    is 5 GB), LFM3 (convolution layers and a revenue-limited license),
-   Nanbeige 4.3 (layer looping is feasible, but 3B with a 166k vocabulary is
-   native-only), Aion and olmicro (no GGUF yet).
+   Aion and olmicro (no GGUF yet).
+
+## Nanbeige 4.3: what was verified
+
+Nanbeige 4.3 3B is implemented for native CPU (`flare-core/src/arch/nanbeige.rs`).
+The 22 stored layers run twice with the same weights and separate keys and
+values, and the output norm is applied after each loop.
+
+Verified:
+
+- Logits and greedy tokens match the pinned llama.cpp on two small untrained
+  models, one with Q8_0 layers and one with the official Q4_K_M type mix. This
+  covers one, two and three loops and `skip_loop_final_norm`.
+- Whole, chunked and one-token prompts agree, and a reused context equals a
+  fresh one.
+- Token IDs match Hugging Face for 24 texts, including non-ASCII ones, and for
+  5 chat prompts. The real header and full vocabulary were checked locally.
+
+Not verified:
+
+- **The real weights.** The 2.8 GB file was not downloaded. An opt-in test
+  compares it with llama.cpp when it is available
+  ([instructions](../flare-loader/tests/fixtures/nanbeige/README.md)).
+- Speed, thinking mode and tool calls.
+
+Memory for the official Q4_K_M file (2,793,675,360 bytes), estimated by
+preflight from its real header:
+
+| | Size |
+|---|---|
+| Weights in memory (Q5_K layers become Q8_0) | 2.87 GB |
+| Keys and values, both loops | 352 KiB per token: 185 MB at 512 tokens, 1.48 GB at 4,096 |
+| Browser WASM peak at 512 tokens, with the file's copy | 5.85 GB (5.4 GiB) |
+
+The browser peak exceeds the 4 GiB WASM limit at any context length, so
+`Flare.load` rejects with `MODEL_TOO_LARGE` before the download. WebGPU is
+refused as well. The trained context is 524,288 tokens, which would need 189 GB
+for keys and values. The native CLI and server have no context option yet: they
+reserve address space for all of it, and use memory as tokens arrive.
+
+The pinned llama.cpp ignores `tokenizer.ggml.metaspace.prepend_scheme` and gives
+other token IDs for chat prompts than the original tokenizer. Flare follows the
+original.
 
 ## Findings while implementing Granite
 

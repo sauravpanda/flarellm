@@ -2,13 +2,18 @@
 //! See `fixtures/nanbeige/README.md`.
 use std::sync::Arc;
 
-use flare_core::arch::nanbeige::NanbeigeModel;
 use flare_core::chat::{ChatMessage, ChatTemplate};
+use flare_core::config::{Architecture, ModelConfig};
+use flare_core::model::{Model, ModelWeights};
 use flare_core::tokenizer::Tokenizer;
-use flare_loader::arch::nanbeige::{config_from_gguf, load};
-use flare_loader::arch::nanbeige_tokenizer::NanbeigeTokenizer;
-use flare_loader::gguf::{GgufFile, MetadataValue, TensorInfo};
+use flare_core::weight_bytes::ByteSource;
+use flare_loader::gguf::{GgufError, GgufFile, MetadataValue, TensorInfo};
+use flare_loader::inspect::kv_layers;
 use flare_loader::quantize::QuantFormat;
+use flare_loader::tokenizer::{GgufTokenizer, GgufVocab, NanbeigeTokenizer};
+use flare_loader::weights::{
+    load_model_weights, load_model_weights_with_raw, load_model_weights_zero_copy,
+};
 use serde_json::Value;
 
 const GQA: &[u8] = include_bytes!("fixtures/nanbeige/gqa.gguf");
@@ -22,11 +27,33 @@ fn set(gguf: &mut GgufFile, key: &str, value: MetadataValue) {
     gguf.metadata.insert(format!("nanbeige.{key}"), value);
 }
 
-fn model(bytes: &'static [u8], loops: u32, skip: bool) -> NanbeigeModel {
+fn load(gguf: &GgufFile, source: ByteSource) -> Result<ModelWeights, GgufError> {
+    load_model_weights_zero_copy(gguf, source).map(|loaded| loaded.weights)
+}
+
+fn start(gguf: &GgufFile, weights: ModelWeights, context: usize) -> Model {
+    let config = ModelConfig {
+        max_seq_len: context,
+        ..gguf.to_model_config().unwrap()
+    };
+    Model::new(config, weights)
+}
+
+fn model(bytes: &'static [u8], loops: u32, skip: bool) -> Model {
     let mut gguf = header(bytes);
     set(&mut gguf, "num_loops", MetadataValue::Uint32(loops));
     set(&mut gguf, "skip_loop_final_norm", MetadataValue::Bool(skip));
-    load(&gguf, Arc::new(bytes), 64).unwrap()
+    let weights = load(&gguf, Arc::new(bytes)).unwrap();
+    start(&gguf, weights, 64)
+}
+
+/// Continue the context with `tokens`.
+fn run(model: &mut Model, tokens: &[u32]) -> Vec<f32> {
+    model.forward_prefill_chunk(tokens).unwrap().data().to_vec()
+}
+
+fn state_bytes(model: &Model) -> u64 {
+    model.weights().graph.as_ref().unwrap().state_bytes()
 }
 
 fn argmax(values: &[f32]) -> u32 {
@@ -49,7 +76,7 @@ struct Comparison {
 }
 
 /// Feed the reference's own tokens and compare every decision and logit.
-fn compare(model: &mut NanbeigeModel, case: &Value, tolerance: &Value) -> Comparison {
+fn compare(model: &mut Model, case: &Value, tolerance: &Value) -> Comparison {
     let bound = |key: &str| tolerance[key].as_f64().unwrap() as f32;
     let (absolute, relative) = (bound("absolute"), bound("relative"));
     let prompt = ids(&case["promptIds"]);
@@ -59,7 +86,7 @@ fn compare(model: &mut NanbeigeModel, case: &Value, tolerance: &Value) -> Compar
         tokens_wrong: 0,
     };
     model.reset();
-    let mut logits = model.forward(&prompt, 0).unwrap();
+    let mut logits = run(model, &prompt);
     for step in case["steps"].as_array().unwrap() {
         let token = step["token"].as_u64().unwrap() as u32;
         result.tokens_wrong += usize::from(argmax(&logits) != token);
@@ -76,7 +103,8 @@ fn compare(model: &mut NanbeigeModel, case: &Value, tolerance: &Value) -> Compar
                 result.logits_outside += usize::from(error > absolute + relative * value.abs());
             }
         }
-        logits = model.forward(&[token], model.len()).unwrap();
+        let position = model.kv_cache().len();
+        logits = model.forward(token, position).data().to_vec();
     }
     result
 }
@@ -141,7 +169,7 @@ fn assert_close(a: &[f32], b: &[f32], bound: f32, label: &str) {
 }
 
 /// The same model with every matrix stored as f32.
-fn dense(bytes: &'static [u8]) -> NanbeigeModel {
+fn dense(bytes: &'static [u8]) -> Model {
     let mut gguf = header(bytes);
     let tensors = gguf
         .load_all_tensors(&mut std::io::Cursor::new(bytes))
@@ -158,7 +186,8 @@ fn dense(bytes: &'static [u8]) -> NanbeigeModel {
         );
     }
     gguf.tensor_data_offset = 0;
-    load(&gguf, Arc::new(data), 64).unwrap()
+    let weights = load(&gguf, Arc::new(data)).unwrap();
+    start(&gguf, weights, 64)
 }
 
 /// Splitting a prompt must not change the result.
@@ -176,16 +205,16 @@ fn whole_chunked_and_single_token_prompts_agree() {
         ("q4km as f32", dense(Q4KM), 1e-4),
         ("q4km", model(Q4KM, 2, false), 0.05),
     ] {
-        let whole = model.forward(&prompt, 0).unwrap();
-        let next_whole = model.forward(&[5], 40).unwrap();
+        let whole = run(&mut model, &prompt);
+        let next_whole = model.forward(5, 40).data().to_vec();
         for size in [1, 3, 4, 17] {
             model.reset();
             let mut last = Vec::new();
             for chunk in prompt.chunks(size) {
-                last = model.forward(chunk, model.len()).unwrap();
+                last = run(&mut model, chunk);
             }
             assert_close(&whole, &last, bound, &format!("{name}, chunks of {size}"));
-            let next = model.forward(&[5], 40).unwrap();
+            let next = model.forward(5, 40).data().to_vec();
             assert_close(&next_whole, &next, bound, &format!("{name}, after {size}"));
         }
     }
@@ -196,20 +225,34 @@ fn reusing_a_prefix_equals_a_fresh_context() {
     for bytes in [GQA, Q4KM] {
         let mut model = model(bytes, 2, false);
         let first: Vec<u32> = (0..30).map(|i| (i * 11 + 5) % 128).collect();
-        model.forward(&first, 0).unwrap();
+        run(&mut model, &first);
         // Keep 12 tokens and continue with others: nothing of the dropped
         // ones may remain in either loop.
-        assert_eq!(model.keep_prefix(12), 12);
-        let tail = [9, 100, 3, 77];
-        let reused = model.forward(&tail, 12).unwrap();
-        model.reset();
+        let tail = [10, 100, 3, 77];
         let fresh = [&first[..12], &tail].concat();
-        assert_close(
-            &reused,
-            &model.forward(&fresh, 0).unwrap(),
-            0.05,
-            "reused context",
-        );
+        assert_eq!(model.retain_kv_prefix(&fresh), 12);
+        let reused = run(&mut model, &tail);
+        model.reset();
+        let whole = run(&mut model, &fresh);
+        assert_close(&reused, &whole, 0.05, "reused context");
+    }
+}
+
+/// The CLI and server read packed copies, other callers plain f32.
+#[test]
+fn every_loader_gives_the_same_model() {
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 128).collect();
+    for bytes in [GQA, Q4KM] {
+        let gguf = header(bytes);
+        let mut mapped = model(bytes, 2, false);
+        let expected = run(&mut mapped, &prompt);
+        let mut file = std::io::Cursor::new(bytes);
+        let (weights, raw_layers) = load_model_weights_with_raw(&gguf, &mut file).unwrap();
+        assert!(raw_layers.is_none());
+        assert_eq!(run(&mut start(&gguf, weights, 64), &prompt), expected);
+        let weights = load_model_weights(&gguf, &mut file).unwrap();
+        let plain = run(&mut start(&gguf, weights, 64), &prompt);
+        assert_eq!(plain, run(&mut dense(bytes), &prompt));
     }
 }
 
@@ -218,10 +261,10 @@ fn weights_are_borrowed_and_only_the_context_grows_with_loops() {
     let two = model(GQA, 2, false);
     let four = model(GQA, 4, false);
     // 2 layers x loops x (keys + values) x 2 heads x 32 x 64 tokens x f32.
-    assert_eq!(two.state_bytes(), 2 * 2 * 2 * 2 * 32 * 64 * 4);
-    assert_eq!(four.state_bytes(), 2 * two.state_bytes());
-    let source: flare_core::weight_bytes::ByteSource = Arc::new(GQA);
-    let _model = load(&header(GQA), source.clone(), 8).unwrap();
+    assert_eq!(state_bytes(&two), 2 * 2 * 2 * 2 * 32 * 64 * 4);
+    assert_eq!(state_bytes(&four), 2 * state_bytes(&two));
+    let source: ByteSource = Arc::new(GQA);
+    let _weights = load(&header(GQA), source.clone()).unwrap();
     // 14 Q8_0 matrices for 2 layers and 2 loops: one view each, no copies.
     assert_eq!(Arc::strong_count(&source), 1 + 14);
 }
@@ -230,8 +273,9 @@ fn weights_are_borrowed_and_only_the_context_grows_with_loops() {
 fn malformed_files_are_errors() {
     use MetadataValue::*;
     let good = header(GQA);
-    let config = config_from_gguf(&good).unwrap();
-    assert_eq!((config.num_layers, config.num_loops), (2, 2));
+    let config = good.to_model_config().unwrap();
+    assert_eq!((config.num_layers, kv_layers(&good)), (2, Some(4)));
+    assert_eq!(config.architecture, Architecture::Nanbeige);
     assert_eq!((config.hidden_dim, config.num_heads), (64, 4));
     assert_eq!((config.head_dim, config.rope_theta), (32, 1.2e8));
     for (key, value) in [
@@ -272,8 +316,8 @@ fn malformed_files_are_errors() {
         let mut gguf = header(GQA);
         let label = format!("{key} = {value:?}");
         set(&mut gguf, key, value);
-        assert!(config_from_gguf(&gguf).is_err(), "{label}");
-        assert!(load(&gguf, Arc::new(GQA), 64).is_err(), "{label}");
+        assert!(gguf.to_model_config().is_err(), "{label}");
+        assert!(load(&gguf, Arc::new(GQA)).is_err(), "{label}");
     }
     for key in [
         "embedding_length",
@@ -287,7 +331,7 @@ fn malformed_files_are_errors() {
     ] {
         let mut gguf = header(GQA);
         gguf.metadata.remove(&format!("nanbeige.{key}"));
-        assert!(config_from_gguf(&gguf).is_err(), "without {key}");
+        assert!(gguf.to_model_config().is_err(), "without {key}");
     }
     for name in [
         "blk.0.attn_q.bias",
@@ -301,7 +345,7 @@ fn malformed_files_are_errors() {
             dtype: QuantFormat::F32,
             offset: 0,
         });
-        let error = config_from_gguf(&gguf).unwrap_err().to_string();
+        let error = gguf.to_model_config().unwrap_err().to_string();
         assert!(error.contains(name), "{error}");
     }
     for index in 0..good.tensors.len() {
@@ -323,19 +367,17 @@ fn malformed_files_are_errors() {
             edit(&mut gguf, index);
             // Without an output layer the embedding is used for it.
             if case == 0 && name == "output.weight" {
-                assert!(load(&gguf, Arc::new(GQA), 64).is_ok());
+                assert!(load(&gguf, Arc::new(GQA)).is_ok());
                 continue;
             }
-            assert!(config_from_gguf(&gguf).is_err(), "{name} edit {case}");
+            assert!(gguf.to_model_config().is_err(), "{name} edit {case}");
         }
         let mut gguf = header(GQA);
         gguf.tensors[index].offset = u64::MAX - 8;
-        assert!(load(&gguf, Arc::new(GQA), 64).is_err());
+        assert!(load(&gguf, Arc::new(GQA)).is_err());
     }
-    // A truncated file, and a context the model was not trained for.
-    assert!(load(&good, Arc::new(&GQA[..GQA.len() - 64]), 64).is_err());
-    assert!(load(&good, Arc::new(GQA), 0).is_err());
-    assert!(load(&good, Arc::new(GQA), 257).is_err());
+    // A truncated file.
+    assert!(load(&good, Arc::new(&GQA[..GQA.len() - 64])).is_err());
 }
 
 // Tokenizer and chat prompts.
@@ -406,7 +448,18 @@ fn check_tokenizer(tokenizer: &NanbeigeTokenizer) {
 
 #[test]
 fn tokenizer_matches_hugging_face_ids() {
-    check_tokenizer(&NanbeigeTokenizer::from_gguf(&vocabulary()).unwrap());
+    let gguf = vocabulary();
+    check_tokenizer(&NanbeigeTokenizer::from_gguf(&gguf).unwrap());
+    // The CLI, server and browser use it through `GgufVocab`.
+    let Ok(GgufTokenizer::SentencePiece(vocab)) = GgufTokenizer::from_gguf(&gguf) else {
+        panic!("expected a SentencePiece vocabulary");
+    };
+    for conversation in prompts()["conversations"].as_array().unwrap() {
+        let prompt = conversation["prompt"].as_str().unwrap();
+        let expected = ids(&conversation["ids"]);
+        assert_eq!(vocab.encode(prompt), expected);
+        assert_eq!(vocab.decode(&expected), prompt);
+    }
 }
 
 #[test]
@@ -424,7 +477,7 @@ fn malformed_vocabularies_are_errors() {
     ] {
         let mut gguf = vocabulary();
         gguf.metadata.insert(format!("tokenizer.ggml.{key}"), value);
-        assert!(NanbeigeTokenizer::from_gguf(&gguf).is_err(), "{key}");
+        assert!(GgufVocab::from_gguf(&gguf).is_err(), "{key}");
     }
     let tokenizer = NanbeigeTokenizer::from_gguf(&vocabulary()).unwrap();
     assert!(tokenizer.decode(&[166144]).is_err());
@@ -452,15 +505,12 @@ fn real_header_and_vocabulary() {
     let path = std::env::var("NANBEIGE_HEADER").expect("NANBEIGE_HEADER");
     let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let config = config_from_gguf(&gguf).unwrap();
-    assert_eq!((config.num_layers, config.num_loops), (22, 2));
+    let config = gguf.to_model_config().unwrap();
+    assert_eq!((config.num_layers, kv_layers(&gguf)), (22, Some(44)));
     assert_eq!((config.hidden_dim, config.intermediate_dim), (3072, 10752));
     assert_eq!((config.num_heads, config.num_kv_heads), (48, 8));
     assert_eq!((config.head_dim, config.vocab_size), (128, 166144));
     assert_eq!((config.max_seq_len, config.rope_theta), (524288, 1.2e8));
-    assert!(!config.skip_loop_final_norm);
-    // 352 KiB per token: 44 sets of 2 x 8 x 128 f32 values.
-    assert_eq!(config.kv_bytes(1), 44 * 2 * 8 * 128 * 4);
     check_tokenizer(&NanbeigeTokenizer::from_gguf(&gguf).unwrap());
 }
 
@@ -471,7 +521,8 @@ fn real_model_matches_llama_cpp() {
     // Directory with the real-*.json files `export_reference.py` writes.
     let references = std::env::var("NANBEIGE_REFERENCE").expect("NANBEIGE_REFERENCE");
     let (gguf, source) = flare_loader::mmap::open_gguf(path).unwrap();
-    let mut model = load(&gguf, source, 256).unwrap();
+    let weights = load(&gguf, source).unwrap();
+    let mut model = start(&gguf, weights, 256);
     for index in 0..3 {
         let file = std::path::Path::new(&references).join(format!("real-{index}.json"));
         let reference: Value =
