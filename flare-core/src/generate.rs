@@ -591,6 +591,7 @@ impl<'a> Generator<'a> {
     /// The callback receives (token_id, step_number) and returns true to continue.
     /// Even with a zero budget, the prompt is prefilled and its logits remain
     /// available to `step`. Reset the model before starting a new conversation.
+    /// Stops early if the model fails: see [`Model::take_error`].
     pub fn generate<F>(
         &mut self,
         prompt_tokens: &[u32],
@@ -604,6 +605,9 @@ impl<'a> Generator<'a> {
     {
         // Prefill
         self.prefill(prompt_tokens);
+        if self.model.has_error() {
+            return Vec::new();
+        }
 
         let initial_tokens = self.tokens.len();
         let initial_position = self.position;
@@ -686,6 +690,10 @@ impl<'a> Generator<'a> {
                     break;
                 }
             };
+            if self.model.has_error() {
+                self.tokens.pop();
+                break;
+            }
             generated.push(result.token_id);
 
             // Check EOS

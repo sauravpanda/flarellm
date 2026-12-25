@@ -28,6 +28,9 @@ pub use packed::{matvec_argmax_packed_q8, matvec_packed_q8_into};
 pub enum ComputeError {
     #[error("GPU decode failed: {0}")]
     Gpu(String),
+    /// See [`ModelError::WeightRead`].
+    #[error("{0}")]
+    WeightRead(String),
 }
 
 /// Prompt tokens for a GPU-resident prefill
@@ -1675,6 +1678,8 @@ pub struct Model {
     /// Tokens the backend has processed for a model with its own graph, not
     /// counting evictions; 0 when the context is empty or on the CPU.
     graph_gpu_len: usize,
+    /// See [`Self::take_error`].
+    graph_error: Option<ModelError>,
     /// The backend was replaced mid-conversation, so its KV cache lacks the
     /// entries cached before that.
     gpu_kv_incomplete: bool,
@@ -1823,6 +1828,7 @@ impl Model {
             kv_tokens: Some(Vec::new()),
             gpu_only_from: None,
             graph_gpu_len: 0,
+            graph_error: None,
             gpu_kv_incomplete: false,
             backend,
             forward_buffers,
@@ -2320,13 +2326,38 @@ impl Model {
             self.graph_gpu_len == 0,
             "the context is on the GPU; continue it with the async methods in a browser"
         );
-        let logits = self.weights.graph.as_mut()?.forward(tokens, start);
+        if start == 0 {
+            self.graph_error = None;
+        } else if self.graph_error.is_some() {
+            // The context before `start` was lost with the failed pass.
+            return Some(Tensor::zeros(&[self.config.vocab_size]));
+        }
+        let graph = self.weights.graph.as_mut()?;
+        let logits = graph.forward(tokens, start);
+        if let Some(error) = graph.take_error() {
+            // Part of the chunk may be processed: keep nothing.
+            self.reset();
+            self.graph_error = Some(error);
+            return Some(Tensor::zeros(&[self.config.vocab_size]));
+        }
         for (i, &token) in tokens.iter().enumerate() {
             self.record_kv_token(token, start + i);
             self.kv_cache.advance();
         }
         let shape = [logits.len()];
         Some(Tensor::from_vec(logits, &shape).expect("one dimension holds every logit"))
+    }
+
+    /// The error of an earlier forward pass, if weights that stay in a file
+    /// could not be read. The logits since then are meaningless and the context
+    /// is empty. Only the methods that cannot return an error need this check.
+    pub fn take_error(&mut self) -> Option<ModelError> {
+        self.graph_error.take()
+    }
+
+    /// Whether [`Self::take_error`] holds an error.
+    pub fn has_error(&self) -> bool {
+        self.graph_error.is_some()
     }
 
     pub fn weights(&self) -> &ModelWeights {
@@ -2405,7 +2436,8 @@ impl Model {
     ///
     /// This pages weight data into memory, warms CPU caches, and initializes
     /// the rayon thread pool. Eliminates the 30-50% first-token latency penalty.
-    /// KV cache is reset after warmup so the model is in a clean state.
+    /// KV cache is reset after warmup so the model is in a clean state. If the
+    /// pass failed, [`Self::take_error`] says why.
     pub fn warmup(&mut self) {
         let _logits = self.forward(0, 0);
         self.reset();
@@ -2729,7 +2761,11 @@ impl Model {
         // Fall back to the sync path.  On CPU backends that's the normal
         // hot path; on GPU backends it's only reached when the async GPU
         // call returned `None` (GPU state missing).
-        Ok(self.forward(token_id, pos))
+        let logits = self.forward(token_id, pos);
+        match self.take_error() {
+            None => Ok(logits),
+            Some(error) => Err(ComputeError::WeightRead(error.to_string())),
+        }
     }
 
     /// Greedy forward pass: runs the full transformer but returns only the
@@ -3600,7 +3636,8 @@ impl Model {
                 "the cached context is only on the GPU".into(),
             ));
         }
-        Ok(self.forward_prefill_at(tokens, start))
+        let logits = self.forward_prefill_at(tokens, start);
+        self.take_error().map_or(Ok(logits), Err)
     }
 
     /// Drop a conversation whose GPU state is unknown and continue on the CPU.

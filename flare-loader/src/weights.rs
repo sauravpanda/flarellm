@@ -9,7 +9,7 @@ use flare_core::model::{
 };
 use flare_core::tensor::Tensor;
 
-use crate::gguf::{GgufError, GgufFile};
+use crate::gguf::{GgufError, GgufFile, TensorInfo};
 use crate::quantize::QuantFormat;
 use crate::safetensors::{SafeTensorInfo, SafeTensorsError, SafeTensorsFile};
 
@@ -325,6 +325,37 @@ pub fn assemble_packed_weights(
     })
 }
 
+/// Fills a buffer with the bytes at an offset of the model file, or says why it
+/// cannot. Called while the model runs.
+pub type FileReader = Box<dyn Fn(u64, &mut [u8]) -> Result<(), String> + Send + Sync>;
+
+/// The tensor that a loader working one tensor at a time must leave in the file,
+/// because it is too large for memory: Gemma 4's per-layer table. Such a model
+/// is built with [`assemble_file_backed_weights`] and keeps reading the file.
+pub fn file_backed_tensor(gguf: &GgufFile) -> Option<&TensorInfo> {
+    crate::arch::file_backed_tensor(gguf)
+}
+
+/// [`assemble_packed_weights`] for a model with a [`file_backed_tensor`]. The
+/// maps hold every other tensor, and `read` returns parts of the file. If a read
+/// fails, so does the forward pass that needed it
+/// ([`flare_core::model::Model::take_error`]).
+pub fn assemble_file_backed_weights(
+    gguf: &GgufFile,
+    mut tensors: HashMap<String, Tensor>,
+    mut raw_map: HashMap<String, RawWeight>,
+    read: FileReader,
+) -> Result<ZeroCopyWeights, GgufError> {
+    let weights = crate::arch::assemble_file_backed(gguf, &mut tensors, &mut raw_map, read)?
+        .ok_or_else(|| GgufError::InvalidFormat("no tensor stays in the file".into()))?;
+    Ok(ZeroCopyWeights {
+        weights,
+        raw_layers: None,
+        token_embedding: None,
+        output: None,
+    })
+}
+
 /// A second handle to the same packed bytes.
 fn share_weight(weight: &RawWeight) -> RawWeight {
     RawWeight {
@@ -338,8 +369,11 @@ fn share_weight(weight: &RawWeight) -> RawWeight {
 /// Names of the tensors a memory-constrained loader keeps packed: the layer
 /// matrices ([`matmul_skip_set`]) and, where the CPU reads their format, the
 /// token embedding and output projection.
+///
+/// A model with a [`file_backed_tensor`] must have a layout that
+/// [`assemble_file_backed_weights`] accepts.
 pub fn packed_tensor_set(gguf: &GgufFile) -> Result<HashSet<String>, GgufError> {
-    crate::arch::check_streamable(gguf)?;
+    crate::arch::check_streamed_layout(gguf)?;
     if let Some(packed) = crate::arch::packed_tensors(gguf)? {
         return Ok(packed);
     }

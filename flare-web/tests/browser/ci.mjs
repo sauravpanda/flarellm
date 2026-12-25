@@ -106,6 +106,7 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Q4_K_M (Q4_K + Q6_K) logits, RoPE factors, load paths and SDK generation', await ropeRun(gpu, false, false, false, false, true));
     record('independent LFM3 logits, sliding window, prompt chunks and load paths', await cpuOnlyReference('lfm3', gpu));
     record('independent Nanbeige logits, looped layers, prompt chunks and load paths', await cpuOnlyReference('nanbeige', gpu));
+    record('independent Gemma 4 logits, per-layer table read from the stored file, and refusals', await cpuOnlyReference('gemma4', gpu));
     record('independent Qwen3.5 logits, recurrent and gated layers and load paths', await ropeRun(gpu, false, false, false, false, false, true));
     if (!gpu) record('F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats());
     record('CPU logits do not depend on the prompt chunk size', {

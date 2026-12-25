@@ -34,6 +34,8 @@ try {
   await cp(join(source, '../flare-loader/tests/fixtures/lfm3'), join(consumer, 'lfm3-reference'), { recursive: true });
   await cp(join(source, 'tests/browser/nanbeige-reference.mjs'), join(consumer, 'nanbeige-reference.mjs'));
   await cp(join(source, '../flare-loader/tests/fixtures/nanbeige'), join(consumer, 'nanbeige-reference'), { recursive: true });
+  await cp(join(source, 'tests/browser/gemma4-reference.mjs'), join(consumer, 'gemma4-reference.mjs'));
+  await cp(join(source, '../flare-loader/tests/fixtures/gemma4'), join(consumer, 'gemma4-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/rope'), join(consumer, 'rope-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/qwen3'), join(consumer, 'qwen3-reference'), { recursive: true });
   await cp(join(source, '../flare-loader/tests/fixtures/granite'), join(consumer, 'granite-reference'), { recursive: true });

@@ -90,23 +90,20 @@ pub enum Architecture {
 }
 
 impl ModelConfig {
-    /// The end-of-text token that official Qwen3 and Qwen3.5 configurations use
-    /// besides the end-of-turn token named in GGUF files.
-    pub fn secondary_eos_token(&self) -> Option<u32> {
+    /// End tokens that official configurations use besides the one named in GGUF
+    /// files. Gemma 4 files name one of three, so all of them are listed.
+    pub fn secondary_eos_tokens(&self) -> &'static [u32] {
         match self.architecture {
-            Architecture::Qwen3 => Some(151643),
-            Architecture::Qwen35 => Some(248044),
-            _ => None,
+            Architecture::Qwen3 => &[151643],
+            Architecture::Qwen35 => &[248044],
+            Architecture::Gemma4 => &crate::arch::gemma4::GEMMA4_END_TOKENS,
+            _ => &[],
         }
     }
 
-    /// Recognize the configured EOS plus [`Self::secondary_eos_token`]. Gemma 4
-    /// files name one of three end tokens.
+    /// Recognize the configured EOS plus [`Self::secondary_eos_tokens`].
     pub fn is_eos_token(&self, token: u32, configured_eos: Option<u32>) -> bool {
-        configured_eos == Some(token)
-            || self.secondary_eos_token() == Some(token)
-            || (self.architecture == Architecture::Gemma4
-                && crate::arch::gemma4::GEMMA4_END_TOKENS.contains(&token))
+        configured_eos == Some(token) || self.secondary_eos_tokens().contains(&token)
     }
 
     /// Factor applied to query vectors so that the standard

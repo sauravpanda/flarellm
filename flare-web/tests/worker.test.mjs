@@ -225,6 +225,49 @@ test('a model the browser will not store still loads, verified, and reports why'
     assert.equal(loads.length, 1);
   }
 });
+test('a model that reads its file while it runs needs that file in OPFS', async () => {
+  const url = 'https://x.test/m.gguf', header = report({ requiresStoredFile: true });
+  const start = estimate => {
+    const { w } = fullStorage({ model: !estimate }, { estimate: estimate ?? none, files });
+    w.context.inspect_gguf_header = () => JSON.stringify(header);
+    w.context.FileReaderSync = class { constructor() { this.readAsArrayBuffer = blob => { w.calls.push(['read', blob.size]); return new ArrayBuffer(blob.size); }; } };
+    const begin = w.context.FlareEngine.begin_load_with_context;
+    w.context.FlareEngine.begin_load_with_context = bytes => ({ ...begin(bytes), file_backed_tensor: 1,
+      load_tensor: i => w.calls.push(['tensor', i]),
+      finalize: () => assert.fail('the file was not passed on'),
+      finalize_with_file: read => { w.calls.push(['bytes', read(1, 2).length]); return w.engine; } });
+    return w;
+  };
+  const whole = w => w.calls.filter(c => c[0] === 'fetch').length;
+  const stored = start(roomy);
+  await stored.send('init'); await stored.send('load', { modelUrl: url, cache: true });
+  assert.equal(stored.messages.at(-1).type, 'result', JSON.stringify(stored.messages.at(-1)));
+  // The tensor in the file is skipped; its reader returns parts of the file.
+  assert.deepEqual(stored.calls.filter(c => c[0] !== 'fetch'), [['tensor', 0], ['tensor', 2], ['read', 2], ['bytes', 2]]);
+
+  const refuse = async (w, args, message) => {
+    await w.send('init'); await w.send('load', { modelUrl: url, ...args });
+    const { type, code, reason, message: actual } = w.messages.at(-1);
+    assert.deepEqual([type, code, reason], ['error', 'LOAD', 'UNSUPPORTED_MODEL'], actual);
+    assert.match(actual, message);
+    assert.ok(!w.messages.some(m => m.type === 'progress' && m.asset === 'model'), 'nothing is downloaded');
+  };
+  await refuse(start(roomy), {}, /set cache: true/);
+  const without = start(roomy);
+  without.context.opfsAvailable = () => false;
+  await refuse(without, { cache: true }, /not available here/);
+  const old = start(roomy);
+  delete old.context.FileReaderSync;
+  await refuse(old, { cache: true }, /not available here/);
+  // No second download into memory, where the model could not run.
+  const full = start();
+  await refuse(full, { cache: true }, /no room/);
+  assert.ok(whole(full) <= 2, `${whole(full)} requests`);
+  // Without preflight the loader still refuses a file that is only in memory.
+  const unchecked = start(roomy);
+  await unchecked.send('init'); await unchecked.send('load', { modelUrl: url, preflight: false });
+  assert.match(unchecked.messages.at(-1).message, /only in memory/);
+});
 test('a tokenizer the browser will not store is used from memory', async () => {
   const { w } = fullStorage({ assets: true }, { estimate: roomy, files });
   await w.send('init');

@@ -17,6 +17,8 @@ pub mod lfm3;
 pub mod nanbeige;
 pub mod qwen35;
 
+use crate::error::ModelError;
+
 /// A complete model graph: embedding to logits, plus its state.
 pub trait ArchGraph: Send + Sync {
     /// Allocate state for `max_seq_len` positions. `Model::new` calls this once,
@@ -32,8 +34,15 @@ pub trait ArchGraph: Send + Sync {
     /// conversation is longer than `max_seq_len`, attention drops the oldest
     /// position for each new one.
     ///
-    /// Validate weights and shapes while loading: this cannot fail.
+    /// Validate weights and shapes while loading. Only weights that stay in a
+    /// file can still fail here: see [`Self::take_error`].
     fn forward(&mut self, tokens: &[u32], start: usize) -> Vec<f32>;
+
+    /// Why the last [`Self::forward`] failed. Its logits are then meaningless
+    /// and [`crate::model::Model`] resets the graph.
+    fn take_error(&mut self) -> Option<ModelError> {
+        None
+    }
 
     /// Forget all processed tokens.
     fn reset(&mut self);

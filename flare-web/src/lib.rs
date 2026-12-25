@@ -22,24 +22,28 @@
 //! const tokens = engine.generate_tokens(ids, 50);
 //! ```
 
+mod file_reader;
+
 use std::collections::HashMap;
 use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flare_core::arch::gemma4::Gemma4Tokenizer;
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
 use flare_core::error::ModelError;
 use flare_core::generate::Generator;
 use flare_core::json_constraint::{ConstraintError, JsonConstraint, JsonSchema, TokenBytes};
-use flare_core::model::Model;
+use flare_core::model::{ComputeError, Model};
 use flare_core::sampling::{self, SamplingParams};
 use flare_core::tensor::Tensor;
-use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
+use flare_core::tokenizer::{BpeTokenizer, Tokenizer, TokenizerError};
 use flare_gpu::WebGpuBackend;
 use flare_loader::gguf::{GgufFile, MetadataValue};
 use flare_loader::tokenizer::GgufVocab;
 use flare_loader::weights::{
-    assemble_packed_weights, load_model_weights_with_progress, matmul_skip_set, packed_tensor_set,
+    assemble_file_backed_weights, assemble_packed_weights, file_backed_tensor,
+    load_model_weights_with_progress, matmul_skip_set, packed_tensor_set,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -501,6 +505,8 @@ pub struct FlareEngine {
     json_error: Option<String>,
     /// Token bytes from the GGUF vocabulary, built on first use.
     json_vocab: Option<std::sync::Arc<TokenBytes>>,
+    /// See [`FlareEngine::read_error`].
+    read_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +588,16 @@ impl FlareLoader {
         self.gguf.tensors[i as usize].name.clone()
     }
 
+    /// The tensor that must stay in the file because it is too large for WASM
+    /// memory, if the model has one (Gemma 4). Do not load it; finish with
+    /// [`Self::finalize_with_file`].
+    #[wasm_bindgen(getter)]
+    pub fn file_backed_tensor(&self) -> Option<u32> {
+        let name = &file_backed_tensor(&self.gguf)?.name;
+        let index = self.gguf.tensors.iter().position(|t| t.name == *name)?;
+        Some(index as u32)
+    }
+
     /// Load tensor `i` from the caller-provided byte slice, which must be
     /// exactly `tensor_byte_length(i)` bytes and positioned at
     /// `tensor_byte_offset(i)` within the original GGUF.
@@ -595,6 +611,12 @@ impl FlareLoader {
             )));
         }
         let info = &self.gguf.tensors[idx];
+        if self.file_backed_tensor() == Some(i) {
+            return Err(JsError::new(&format!(
+                "{} stays in the file; finish with finalize_with_file",
+                info.name
+            )));
+        }
         let expected = info.byte_size() as usize;
         if tensor_bytes.len() != expected {
             return Err(JsError::new(&format!(
@@ -623,6 +645,22 @@ impl FlareLoader {
     /// others keep them packed.
     #[wasm_bindgen]
     pub fn finalize(self) -> Result<FlareEngine, JsError> {
+        self.finalize_inner(None)
+    }
+
+    /// [`Self::finalize`] for a model with a [`Self::file_backed_tensor`].
+    ///
+    /// `read(offset, length)` returns that part of the GGUF file as a
+    /// `Uint8Array`, synchronously, for as long as the engine lives: in a
+    /// worker, `FileReaderSync` can read a file of the origin-private file
+    /// system. If it throws, the engine call that needed the bytes fails.
+    #[wasm_bindgen]
+    pub fn finalize_with_file(self, read: js_sys::Function) -> Result<FlareEngine, JsError> {
+        self.finalize_inner(Some(read))
+    }
+
+    fn finalize_inner(self, read: Option<js_sys::Function>) -> Result<FlareEngine, JsError> {
+        let read = read.filter(|_| self.file_backed_tensor().is_some());
         let FlareLoader {
             gguf,
             skip_names: _,
@@ -640,8 +678,13 @@ impl FlareLoader {
             config,
         } = self;
 
-        let weights = assemble_packed_weights(&gguf, tensor_map, raw_map)
-            .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
+        let weights = match read {
+            Some(read) => {
+                assemble_file_backed_weights(&gguf, tensor_map, raw_map, file_reader::from_js(read))
+            }
+            None => assemble_packed_weights(&gguf, tensor_map, raw_map),
+        }
+        .map_err(|e| JsError::new(&format!("Weight load error: {e}")))?;
         if weights.raw_layers.is_none() && weights.weights.graph.is_none() {
             web_sys::console::log_1(
                 &"flare: raw quantized weights not available, using f32 path".into(),
@@ -654,6 +697,9 @@ impl FlareLoader {
         // down by cold code (without this, SmolLM2's first replies ran at about
         // half speed).
         model.warmup();
+        if let Some(error) = model.take_error() {
+            return Err(JsError::new(&error.to_string()));
+        }
 
         let gguf_vocab = GgufVocab::from_gguf(&gguf).ok();
         Ok(FlareEngine {
@@ -697,6 +743,7 @@ impl FlareLoader {
             json_constraint: None,
             json_error: None,
             json_vocab: None,
+            read_error: None,
         })
     }
 }
@@ -814,6 +861,11 @@ impl FlareEngine {
 
     fn load_inner(gguf_bytes: &[u8], max_context: Option<usize>) -> Result<FlareEngine, JsError> {
         let mut loader = Self::begin_load_inner(gguf_bytes, max_context)?;
+        if loader.file_backed_tensor().is_some() {
+            return Err(JsError::new(
+                "this model is too large for WASM memory: use begin_load and finalize_with_file",
+            ));
+        }
         for i in 0..loader.gguf.tensors.len() {
             let info = &loader.gguf.tensors[i];
             let bytes = loader
@@ -1048,7 +1100,7 @@ impl FlareEngine {
     /// The KV cache is reset after the warmup so the engine is in a clean state.
     ///
     /// Returns `true` if the warmup forward pass ran without error, `false` if
-    /// the model has not been loaded.
+    /// the model has not been loaded or [`Self::read_error`] is set.
     ///
     /// # JS example
     /// ```javascript
@@ -1063,6 +1115,9 @@ impl FlareEngine {
         // A single forward pass at position 0 with token 0 is enough to
         // compile all pipelines the model will use during inference.
         let _logits = self.model.forward(0, 0);
+        if self.take_read_error().is_err() {
+            return false;
+        }
         // Restore clean KV state so the engine is ready for real inference.
         self.model.reset();
         self.stream_pending_logits = None;
@@ -1196,6 +1251,7 @@ impl FlareEngine {
         self.utf8_byte_buf.clear();
         self.json_constraint = None;
         self.json_error = None;
+        self.read_error = None;
     }
 
     /// Experimental text-only bounded decision. Runs exactly one CPU prefill,
@@ -1211,7 +1267,10 @@ impl FlareEngine {
         let result = (|| {
             let request = serde_json::from_str(request_json)
                 .map_err(|e| JsError::new(&format!("invalid decision input: {e}")))?;
-            let result = flare_core::decision::decide(&mut self.model, &tokenizer.inner, &request)
+            let JsonTokenizer::Bpe(tokenizer) = &tokenizer.inner else {
+                return Err(JsError::new("decisions need a Qwen3 tokenizer"));
+            };
+            let result = flare_core::decision::decide(&mut self.model, tokenizer, &request)
                 .map_err(|e| JsError::new(&e.to_string()))?;
             serde_json::to_string(&result).map_err(|e| JsError::new(&e.to_string()))
         })();
@@ -1285,6 +1344,7 @@ impl FlareEngine {
         let markers = flare_core::tools::marker_tokens(grammar.style(), |m| {
             tokenizer
                 .inner
+                .common()
                 .encode(m)
                 .ok()
                 .filter(|ids| ids.len() == 1)
@@ -1391,6 +1451,12 @@ impl FlareEngine {
                     .gguf_vocab
                     .as_ref()
                     .ok_or_else(|| JsError::new("JSON constraints need a tokenizer vocabulary"))?;
+                if let Some(tokenizer) = &gguf.gemma4 {
+                    let table = tokenizer.token_bytes_table(self.model.config().vocab_size);
+                    let vocab = std::sync::Arc::new(TokenBytes::new(table));
+                    self.json_vocab = Some(vocab.clone());
+                    return Ok(vocab);
+                }
                 let byte_level = serde_json::from_str::<serde_json::Value>(&self.metadata_json)
                     .ok()
                     .and_then(|m| {
@@ -1454,6 +1520,14 @@ impl FlareEngine {
         self.json_constraint
             .as_ref()
             .is_some_and(|c| c.is_complete())
+    }
+
+    /// Why the last operation failed to read weights that stay in the model
+    /// file, if it did. The context is then empty and `stream_stop_reason` is
+    /// `"error"`. Methods that can throw also throw this.
+    #[wasm_bindgen(getter)]
+    pub fn read_error(&self) -> Option<String> {
+        self.read_error.clone()
     }
 
     /// The error that stopped constrained decoding, if any.
@@ -1878,10 +1952,10 @@ impl FlareEngine {
     /// output.textContent = response;
     /// ```
     #[wasm_bindgen]
-    pub fn generate_text(&mut self, prompt: &str, max_tokens: u32) -> String {
+    pub fn generate_text(&mut self, prompt: &str, max_tokens: u32) -> Result<String, JsError> {
         let raw_tokens = match &self.gguf_vocab {
             Some(vocab) => vocab.encode(prompt),
-            None => return String::new(),
+            None => return Ok(String::new()),
         };
         let prompt_tokens = self.with_bos(&raw_tokens);
         let params = SamplingParams {
@@ -1918,10 +1992,11 @@ impl FlareEngine {
         self.last_decode_ms = 0.0;
         self.last_tokens_generated = generated.len() as u32;
         self.kv_pos = gen.position();
-        match &self.gguf_vocab {
+        self.take_read_error().map_err(|e| JsError::new(&e))?;
+        Ok(match &self.gguf_vocab {
             Some(vocab) => vocab.decode(&generated),
             None => String::new(),
-        }
+        })
     }
 
     /// Full text-in / text-out generation with explicit sampling parameters.
@@ -1956,10 +2031,10 @@ impl FlareEngine {
         top_k: u32,
         repeat_penalty: f32,
         min_p: f32,
-    ) -> String {
+    ) -> Result<String, JsError> {
         let raw_tokens = match &self.gguf_vocab {
             Some(vocab) => vocab.encode(prompt),
-            None => return String::new(),
+            None => return Ok(String::new()),
         };
         let token_ids = self.generate_with_params(
             &raw_tokens,
@@ -1969,11 +2044,11 @@ impl FlareEngine {
             top_k,
             repeat_penalty,
             min_p,
-        );
-        match &self.gguf_vocab {
+        )?;
+        Ok(match &self.gguf_vocab {
             Some(vocab) => vocab.decode(&token_ids),
             None => String::new(),
-        }
+        })
     }
 
     /// Streaming text-in / text-out generation with a per-token JS callback.
@@ -2005,11 +2080,11 @@ impl FlareEngine {
         prompt: &str,
         max_tokens: u32,
         on_token: &js_sys::Function,
-    ) -> u32 {
+    ) -> Result<u32, JsError> {
         // Encode and generate first, then decode per-token for callbacks.
         let raw_tokens = match &self.gguf_vocab {
             Some(vocab) => vocab.encode(prompt),
-            None => return 0,
+            None => return Ok(0),
         };
         let prompt_tokens = self.with_bos(&raw_tokens);
         let params = SamplingParams {
@@ -2031,6 +2106,7 @@ impl FlareEngine {
             self.kv_pos = gen.position();
             result
         };
+        self.take_read_error().map_err(|e| JsError::new(&e))?;
         let mut count = 0u32;
         if let Some(vocab) = &self.gguf_vocab {
             for id in &generated {
@@ -2039,7 +2115,7 @@ impl FlareEngine {
                 count += 1;
             }
         }
-        count
+        Ok(count)
     }
 
     /// Streaming text-in / text-out with explicit sampling parameters.
@@ -2081,10 +2157,10 @@ impl FlareEngine {
         repeat_penalty: f32,
         min_p: f32,
         on_token: &js_sys::Function,
-    ) -> u32 {
+    ) -> Result<u32, JsError> {
         let raw_tokens = match &self.gguf_vocab {
             Some(vocab) => vocab.encode(prompt),
-            None => return 0,
+            None => return Ok(0),
         };
         self.begin_stream_with_params(
             &raw_tokens,
@@ -2103,7 +2179,10 @@ impl FlareEngine {
             }
             count += 1;
         }
-        count
+        match &self.read_error {
+            Some(error) => Err(JsError::new(error)),
+            None => Ok(count),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2347,7 +2426,8 @@ impl FlareEngine {
         let t0 = now_ms();
         let chunk = &state.tokens[state.offset..end];
         let logits = if state.offset == 0 {
-            Ok(self.model.forward_prefill(chunk))
+            let logits = self.model.forward_prefill(chunk);
+            self.model.take_error().map_or(Ok(logits), Err)
         } else {
             self.model.forward_prefill_chunk(chunk)
         };
@@ -2368,7 +2448,8 @@ impl FlareEngine {
         let t0 = now_ms();
         let chunk = &state.tokens[state.offset..end];
         let logits = if state.offset == 0 {
-            Ok(self.model.forward_prefill_async(chunk).await)
+            let logits = self.model.forward_prefill_async(chunk).await;
+            self.model.take_error().map_or(Ok(logits), Err)
         } else {
             self.model.forward_prefill_chunk_async(chunk).await
         };
@@ -2460,6 +2541,9 @@ impl FlareEngine {
         } else {
             Some(self.model.forward_prefill(&effective).data().to_vec())
         };
+        if self.take_read_error().is_err() {
+            return;
+        }
         self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
     }
 
@@ -2489,7 +2573,13 @@ impl FlareEngine {
                 self.stream_prefill = Some(state);
                 return Ok(false);
             }
-            Err(error) => return Err(JsError::new(&error.to_string())),
+            Err(error) => {
+                let message = error.to_string();
+                if matches!(error, ModelError::WeightRead(_)) {
+                    self.fail_read(message.clone());
+                }
+                return Err(JsError::new(&message));
+            }
         };
         state.offset = end;
         if end < state.tokens.len() {
@@ -2544,6 +2634,7 @@ impl FlareEngine {
             constraint.reset();
         }
         self.json_error = None;
+        self.read_error = None;
     }
 
     /// Choose the next streaming token from raw logits: repetition penalty,
@@ -2586,10 +2677,29 @@ impl FlareEngine {
         }
     }
 
+    /// End the stream if the model could not read its file, and say why.
+    fn take_read_error(&mut self) -> Result<(), String> {
+        let Some(error) = self.model.take_error() else {
+            return Ok(());
+        };
+        let message = error.to_string();
+        self.fail_read(message.clone());
+        Err(message)
+    }
+
+    fn fail_read(&mut self, message: String) {
+        self.reset();
+        self.stream_stop_reason = "error".into();
+        self.read_error = Some(message);
+    }
+
     fn json_eos_tokens(&self) -> Vec<u32> {
         let mut eos: Vec<u32> = self.eos_token_id.into_iter().collect();
-        let secondary = self.model.config().secondary_eos_token();
-        eos.extend(secondary.filter(|id| !eos.contains(id)));
+        for &id in self.model.config().secondary_eos_tokens() {
+            if !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
         eos
     }
 
@@ -2619,6 +2729,9 @@ impl FlareEngine {
             let logits = self.model.forward_prefill_async(&effective).await;
             Some(logits.data().to_vec())
         };
+        if self.take_read_error().is_err() {
+            return;
+        }
         self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
     }
 
@@ -2654,6 +2767,9 @@ impl FlareEngine {
             logits
         } else {
             let output = self.model.forward(self.stream_last_token, self.stream_pos);
+            if self.take_read_error().is_err() {
+                return None;
+            }
             self.stream_pos += 1;
             output.data().to_vec()
         };
@@ -2741,8 +2857,10 @@ impl FlareEngine {
     /// EOS handling as `next_token`.  Safe to use on CPU backends too —
     /// the async path falls through to the sync fast path there.
     ///
-    /// Rejects on GPU execution/readback failure without sampling invalid logits.
-    /// The failed stream and KV context are cleared and the backend becomes CPU;
+    /// Rejects if weights cannot be read from the model file ([`Self::read_error`]),
+    /// and on GPU execution/readback failure, without sampling invalid logits.
+    /// The failed stream and KV context are cleared; after a GPU failure the
+    /// backend becomes CPU;
     /// start a new generation (which prefills the prompt) before continuing.
     #[wasm_bindgen]
     pub async fn next_token_async(&mut self) -> Result<Option<u32>, JsValue> {
@@ -2767,6 +2885,10 @@ impl FlareEngine {
                 .await;
             let output = match output {
                 Ok(output) => output,
+                Err(ComputeError::WeightRead(message)) => {
+                    self.fail_read(message.clone());
+                    return Err(js_sys::Error::new(&message).into());
+                }
                 Err(error) => {
                     self.reset();
                     self.stream_stop_reason = "error".into();
@@ -2957,7 +3079,11 @@ impl FlareEngine {
     /// Generate `max_tokens` tokens starting from `prompt_tokens` (greedy).
     /// Stops early at EOS. Returns a Uint32Array of generated token IDs.
     #[wasm_bindgen]
-    pub fn generate_tokens(&mut self, prompt_tokens: &[u32], max_tokens: u32) -> Vec<u32> {
+    pub fn generate_tokens(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: u32,
+    ) -> Result<Vec<u32>, JsError> {
         let effective = self.with_bos(prompt_tokens);
         let params = SamplingParams {
             temperature: 0.0,
@@ -2992,7 +3118,8 @@ impl FlareEngine {
         self.last_decode_ms = 0.0;
         self.last_tokens_generated = result.len() as u32;
         self.kv_pos = gen.position();
-        result
+        self.take_read_error().map_err(|e| JsError::new(&e))?;
+        Ok(result)
     }
 
     /// Generate a batch of tokens with explicit sampling parameters.
@@ -3015,7 +3142,7 @@ impl FlareEngine {
         top_k: u32,
         repeat_penalty: f32,
         min_p: f32,
-    ) -> Vec<u32> {
+    ) -> Result<Vec<u32>, JsError> {
         let effective = self.with_bos(prompt_tokens);
         let params = SamplingParams {
             temperature,
@@ -3060,7 +3187,8 @@ impl FlareEngine {
         self.last_decode_ms = 0.0;
         self.last_tokens_generated = result.len() as u32;
         self.kv_pos = gen.position();
-        result
+        self.take_read_error().map_err(|e| JsError::new(&e))?;
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -3085,14 +3213,14 @@ impl FlareEngine {
     /// console.log("Perplexity:", ppl);
     /// ```
     #[wasm_bindgen]
-    pub fn compute_perplexity(&mut self, text: &str) -> f32 {
+    pub fn compute_perplexity(&mut self, text: &str) -> Result<f32, JsError> {
         let raw_tokens = match &self.gguf_vocab {
             Some(vocab) => vocab.encode(text),
-            None => return f32::INFINITY,
+            None => return Ok(f32::INFINITY),
         };
         let tokens = self.with_bos(&raw_tokens);
         if tokens.len() < 2 {
-            return f32::INFINITY;
+            return Ok(f32::INFINITY);
         }
 
         // Reset before evaluation to start from a clean KV state.
@@ -3108,6 +3236,7 @@ impl FlareEngine {
             let input_token = tokens[i];
             let target_token = tokens[i + 1] as usize;
             let logits_tensor = self.model.forward(input_token, i);
+            self.take_read_error().map_err(|e| JsError::new(&e))?;
             let logits = logits_tensor.data();
             // Numerically-stable log-softmax at target_token.
             let max_l = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -3125,7 +3254,7 @@ impl FlareEngine {
         self.stream_done = true;
 
         let nll = -total_log_prob / (n - 1) as f64;
-        nll.exp() as f32
+        Ok(nll.exp() as f32)
     }
 
     // -----------------------------------------------------------------------
@@ -3556,7 +3685,47 @@ impl FlareProgressiveLoader {
             json_constraint: None,
             json_error: None,
             json_vocab: None,
+            read_error: None,
         })
+    }
+}
+
+/// The tokenizer a `tokenizer.json` describes.
+enum JsonTokenizer {
+    Bpe(Box<BpeTokenizer>),
+    Gemma4(Box<Gemma4Tokenizer>),
+}
+
+impl JsonTokenizer {
+    fn from_json(json: &str) -> Result<Self, TokenizerError> {
+        // Older Gemma files have the same structure, but not this token.
+        if json.contains("\"<|turn>\"") {
+            if let Ok(tokenizer) = Gemma4Tokenizer::from_json(json) {
+                return Ok(Self::Gemma4(Box::new(tokenizer)));
+            }
+        }
+        BpeTokenizer::from_json(json).map(|tokenizer| Self::Bpe(Box::new(tokenizer)))
+    }
+
+    fn common(&self) -> &dyn Tokenizer {
+        match self {
+            Self::Bpe(tokenizer) => tokenizer.as_ref(),
+            Self::Gemma4(tokenizer) => tokenizer.as_ref(),
+        }
+    }
+
+    fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        match self {
+            Self::Bpe(tokenizer) => tokenizer.decode_bytes(tokens),
+            Self::Gemma4(tokenizer) => tokenizer.decode_bytes(tokens),
+        }
+    }
+
+    fn token_bytes_table(&self, len: usize) -> Vec<Option<Vec<u8>>> {
+        match self {
+            Self::Bpe(tokenizer) => tokenizer.token_bytes_table(len),
+            Self::Gemma4(tokenizer) => tokenizer.token_bytes_table(len),
+        }
     }
 }
 
@@ -3579,7 +3748,7 @@ impl FlareProgressiveLoader {
 /// ```
 #[wasm_bindgen]
 pub struct FlareTokenizer {
-    inner: BpeTokenizer,
+    inner: JsonTokenizer,
     /// Token bytes for constrained decoding, built on first use.
     json_vocab: std::cell::RefCell<Option<std::sync::Arc<TokenBytes>>>,
 }
@@ -3601,7 +3770,7 @@ impl FlareTokenizer {
     /// Load a tokenizer from the text of a HuggingFace `tokenizer.json` file.
     #[wasm_bindgen]
     pub fn from_json(json: &str) -> Result<FlareTokenizer, JsError> {
-        let inner = BpeTokenizer::from_json(json)
+        let inner = JsonTokenizer::from_json(json)
             .map_err(|e| JsError::new(&format!("tokenizer load error: {e}")))?;
         Ok(FlareTokenizer {
             inner,
@@ -3613,6 +3782,7 @@ impl FlareTokenizer {
     #[wasm_bindgen]
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, JsError> {
         self.inner
+            .common()
             .encode(text)
             .map_err(|e| JsError::new(&format!("encode error: {e}")))
     }
@@ -3621,6 +3791,7 @@ impl FlareTokenizer {
     #[wasm_bindgen]
     pub fn decode(&self, tokens: &[u32]) -> Result<String, JsError> {
         self.inner
+            .common()
             .decode(tokens)
             .map_err(|e| JsError::new(&format!("decode error: {e}")))
     }
@@ -3637,6 +3808,7 @@ impl FlareTokenizer {
     #[wasm_bindgen]
     pub fn decode_one(&self, token_id: u32) -> Result<String, JsError> {
         self.inner
+            .common()
             .decode(&[token_id])
             .map_err(|e| JsError::new(&format!("decode error: {e}")))
     }
@@ -3644,19 +3816,19 @@ impl FlareTokenizer {
     /// BOS (beginning of sequence) token ID, if defined.
     #[wasm_bindgen(getter)]
     pub fn bos_token_id(&self) -> Option<u32> {
-        self.inner.bos_token_id()
+        self.inner.common().bos_token_id()
     }
 
     /// EOS (end of sequence) token ID, if defined.
     #[wasm_bindgen(getter)]
     pub fn eos_token_id(&self) -> Option<u32> {
-        self.inner.eos_token_id()
+        self.inner.common().eos_token_id()
     }
 
     /// Vocabulary size.
     #[wasm_bindgen(getter)]
     pub fn vocab_size(&self) -> u32 {
-        self.inner.vocab_size() as u32
+        self.inner.common().vocab_size() as u32
     }
 }
 
@@ -3866,6 +4038,7 @@ fn limit_browser_context(config: &mut flare_core::config::ModelConfig) {
             | flare_core::config::Architecture::Granite
             | flare_core::config::Architecture::Lfm3
             | flare_core::config::Architecture::Nanbeige
+            | flare_core::config::Architecture::Gemma4
     ) {
         config.max_seq_len = config.max_seq_len.min(512);
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::weights::file_backed_tensor;
 
 const QWEN3_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/qwen3/gqa.gguf");
 
@@ -763,7 +764,7 @@ fn report_serializes_with_camel_case_keys() {
 }
 
 #[test]
-fn gemma4_is_native_only() {
+fn gemma4_runs_in_browsers_from_the_official_layout() {
     let model = include_bytes!("../../tests/fixtures/gemma4/e2b-q4_0.gguf");
     let size = Some(model.len() as u64);
     let native = InspectOptions {
@@ -796,22 +797,40 @@ fn gemma4_is_native_only() {
         })
         .sum();
     assert_eq!(memory.weights_bytes, expected);
+    assert_eq!((memory.gpu_upload_bytes, memory.gpu_fits), (None, None));
     // The file is mapped, not copied.
     assert_eq!(memory.js_staging_bytes, 0);
 
+    assert!(!native.requires_stored_file);
+
     let browser = InspectOptions::default();
     let report = complete(model, size, &browser);
-    assert!(!report.loadable);
-    let reasons = report.compatibility.cpu.reasons.join("; ");
-    assert!(reasons.contains("memory-mapped"), "{reasons}");
+    assert!(report.loadable && report.requires_stored_file);
+    assert_eq!(report.compatibility.cpu.status, SupportLevel::Experimental);
+    assert_eq!(
+        report.compatibility.webgpu.status,
+        SupportLevel::Unsupported
+    );
+    assert_eq!(report.context.engine_default, 512);
+    // The per-layer table stays in the file; everything else is loaded.
+    let table = file_backed_tensor(&gguf).unwrap().byte_size();
+    let memory = report.memory.unwrap();
+    assert_eq!(memory.weights_bytes, expected - table);
+    assert_eq!((memory.gpu_upload_bytes, memory.gpu_fits), (None, None));
+    assert_eq!(memory.js_staging_bytes, 0);
+
+    // Only the official formats are checked in browsers.
+    let model = include_bytes!("../../tests/fixtures/gemma4/e2b-f32.gguf");
     let limited = InspectOptions {
         wasm_limit_bytes: Some(1 << 18),
         ..browser
     };
-    let report = complete(model, size, &limited);
+    let report = complete(model, Some(model.len() as u64), &limited);
+    assert!(!report.loadable);
     let reasons = report.compatibility.cpu.reasons.join("; ");
+    assert!(reasons.contains("official E2B Q4_0"), "{reasons}");
     // No advice about formats or contexts: none would make it load.
-    assert!(!reasons.contains("Q4_0"), "{reasons}");
+    assert!(!reasons.contains("Q8_0 or Q4_K_M"), "{reasons}");
     assert!(report.recommendation.is_none());
 }
 

@@ -5,7 +5,7 @@ use flare_core::{
     chat::{ChatMessage, ChatTemplate},
     tokenizer::Tokenizer,
 };
-use flare_loader::tokenizer::GgufTokenizer;
+use flare_loader::tokenizer::{GgufTokenizer, GgufVocab};
 
 fn reference() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/gemma4/tokenizer-ids.json")).unwrap()
@@ -62,6 +62,14 @@ fn embedded_vocabulary_matches_hf_ids_and_header_is_accepted() {
         GgufTokenizer::Gemma4(tokenizer) => check(&tokenizer),
         _ => panic!("not a Gemma 4 vocabulary"),
     }
+    // The browser engine's vocabulary uses the same tokenizer.
+    check(
+        GgufVocab::from_gguf(&gguf)
+            .unwrap()
+            .gemma4
+            .as_ref()
+            .unwrap(),
+    );
     let config = gguf.to_model_config().unwrap();
     assert_eq!((config.num_layers, config.hidden_dim), (35, 1536));
     assert_eq!(config.max_seq_len, 4096);

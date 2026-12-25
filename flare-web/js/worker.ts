@@ -51,6 +51,18 @@ const checkpoint = async () => {
   if (active?.cancelled) throw new FlareError('ABORTED', 'Operation cancelled');
 };
 
+/** Worker API that TypeScript's DOM library leaves out. */
+declare const FileReaderSync: { new(): { readAsArrayBuffer(blob: Blob): ArrayBuffer } };
+/** Synchronous reads for a tensor that stays in the file. They fail once the
+ * stored file is deleted or replaced. */
+const readStored = (file: Blob) => {
+  const reader = new FileReaderSync();
+  return (offset: number, length: number) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + length)));
+};
+/** For a model that keeps reading its file and cannot be used from memory. */
+const needsStoredFile = (why: string) => new FlareError('UNSUPPORTED_MODEL',
+  `This model reads part of its file while it runs, so the file must be stored in the browser (OPFS): ${why}`);
+
 /** Load a GGUF one tensor at a time, so that WASM memory (which never shrinks)
  * holds the weights once and never the whole file. */
 async function loadEngine(file: Blob | Uint8Array<ArrayBuffer>, contextLength?: number): Promise<FlareEngine> {
@@ -62,13 +74,16 @@ async function loadEngine(file: Blob | Uint8Array<ArrayBuffer>, contextLength?: 
     .then(report => report.bytesRead, () => Math.min(size, 64 << 20));
   const header = await read(0, headerBytes);
   const loader = contextLength ? FlareEngine.begin_load_with_context(header, contextLength) : FlareEngine.begin_load(header);
+  const inFile = loader.file_backed_tensor;
   try {
+    if (inFile !== undefined && file instanceof Uint8Array) throw needsStoredFile('it is only in memory');
     for (let i = 0; i < loader.total_tensors; i++) {
+      if (i === inFile) continue;
       const start = loader.tensor_byte_offset(i);
       loader.load_tensor(i, await read(start, start + loader.tensor_byte_length(i)));
     }
   } catch (error) { loader.free(); throw error; }
-  return loader.finalize();
+  return inFile !== undefined ? loader.finalize_with_file(readStored(file as Blob)) : loader.finalize();
 }
 
 /** Bytes of a small asset (WASM binary, tokenizer JSON). With `cache`, the
@@ -209,11 +224,17 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         // Preflight reads only the header (from the cache when present) and
         // refuses models the selected backend cannot run before downloading.
         // Legacy Cache API entries were validated when they were stored.
+        let storedOnly = false;
         if (args.preflight !== false && !response) {
           const cachedBlob = await manager?.get(args.modelUrl, args.manifest);
           const report = await inspectGguf(cachedBlob ?? args.modelUrl, inspect_gguf_header,
             { fetch: fetcher, contextLength: args.contextLength, webgpuAvailable: gpuPresent() });
           assertLoadable(report, args.backend ?? 'cpu');
+          storedOnly = report.requiresStoredFile;
+          if (storedOnly && !useCache) throw needsStoredFile('set cache: true');
+          if (storedOnly && (!manager || typeof FileReaderSync === 'undefined')) {
+            throw needsStoredFile('it is not available here, for example in some private windows');
+          }
         }
         const progress = (loaded: number, total: number, info: { source: ProgressSource }) =>
           post({ id, type: 'progress', loaded, total, asset: 'model', source: info.source });
@@ -231,6 +252,8 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
             if (!isQuotaError(error)) throw error;
             notStored(error);
             await manager.delete(args.modelUrl).catch(() => {});
+            // Downloading it again into memory would not help.
+            if (storedOnly) throw needsStoredFile(`there is no room (${cacheError})`);
           }
         }
         const bytes = file ? undefined : await readModel(args.modelUrl, response ?? await fetcher(args.modelUrl).catch(error => { throw networkError(error, args.modelUrl); }),
@@ -255,7 +278,9 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
           const architecture = JSON.parse(engine.metadata_json)['general.architecture'];
           throw new Error(architecture === 'qwen2'
             ? 'Qwen2 WebGPU execution is unsupported; select backend: cpu for its Q/K/V biases'
-            : 'WebGPU initialization failed');
+            : architecture === 'gemma4'
+              ? 'Gemma 4 WebGPU execution is unsupported; select backend: cpu'
+              : 'WebGPU initialization failed');
         }
         // Cache only successfully parsed models. Failures other than lack of room surface to callers.
         if (cache && bytes && source === 'network') {
