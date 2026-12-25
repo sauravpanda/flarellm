@@ -101,7 +101,7 @@ impl NanbeigeTokenizer {
         if byte_ids.contains(&NO_ID) {
             return Err(invalid("a byte token is missing"));
         }
-        added.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        added.sort_by_key(|a: &(String, u32)| std::cmp::Reverse(a.0.len()));
         Ok(Self {
             bytes,
             pieces,
