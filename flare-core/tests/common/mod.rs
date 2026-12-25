@@ -60,6 +60,7 @@ pub fn make_model() -> Model {
         output_norm: Tensor::from_vec(vec![1.0; dim], &[dim]).unwrap(),
         output_weight: Tensor::from_vec(w(vocab * dim), &[vocab * dim]).unwrap(),
         rope_factors: None,
+        graph: None,
     };
 
     Model::new(config, weights)
