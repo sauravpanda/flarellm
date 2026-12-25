@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.5.0]
+
+Prompts and Qwen3 now run on the GPU, 4-bit models are faster in WASM, and
+generation on the GPU is faster. The existing SDK calls are unchanged. When
+upgrading from 0.4.0, note that `Flare.load` now rejects with `MODEL_TOO_LARGE`
+before downloading a model it estimates will not fit in WASM memory;
+`preflight: false` skips that check. Speeds below were measured on one busy M1 Max.
+
 ### Added
 - Prompts run on the GPU (#510). With WebGPU active, the SDK, `begin_stream_with_params_async` and the new `prefill_step_async` keep the whole prompt on the GPU and read back only the final logits; browsers used to process prompts on the CPU. This covers the models that decode on the GPU, in every weight format, with faster kernels for Q8_0, Q4_K and Q6_K. If the GPU fails during a prompt, the prompt is processed again on the CPU. Provisional times are in [BENCHMARKS.md](BENCHMARKS.md). `ComputeBackend` gains `forward_prefill_gpu` and `forward_prefill_gpu_async`, `Model` gains `forward_prefill_chunk_async`, and `ModelError` gains `GpuContextLost`.
 - The SDK refuses a model before downloading it when its estimated memory at the chosen `contextLength` exceeds the 4 GiB WASM limit (`MODEL_TOO_LARGE`), and names a context length that fits. Before, loading trapped after the whole download. `preflight: false` skips the check.
