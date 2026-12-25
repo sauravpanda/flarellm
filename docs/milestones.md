@@ -1,6 +1,6 @@
 # Milestones
 
-Approved by the owner. Audited against `main` on 2026-12-24, after #581.
+Approved by the owner. Audited against `main` on 2026-12-24, after #582.
 Nothing here changes an issue or creates a GitHub milestone.
 Sizes are relative (S/M/L), not dates. "Done" means code and tests on `main`,
 not a ticked box or a closed issue.
@@ -54,7 +54,8 @@ before download, on every backend.
   - [ ] For each format that preflight calls supported, a browser test loads it.
         F16, Q5_0 and mixed files are tested natively and were run by hand in
         the WASM build (#580); browser CI does not cover them yet.
-  - [ ] Q4_K_M prefill is no longer about 4× slower than Q8_0 on native CPU.
+  - [x] Q4_K_M prefill is no longer about 4× slower than Q8_0 on native CPU:
+        #582 reaches 80–90% of its speed on an M1 Max.
   - [ ] Q4_0 passes the same browser test, or stays refused by owner decision.
 - **Depends on:** nothing. The 4-bit block layouts (#568, #571) and tensor type
   IDs (#578) are fixed.
@@ -137,7 +138,7 @@ llama.cpp comparison shows that a gap remains.
 | [#507] duplicate prefill | Not started | `forward_prefill_at` and `forward_prefill_async` are separate bodies in `flare-core/src/model.rs`. Only tests call the async one |
 | [#449] gallery | Not started | The demo has one Qwen3 preset button. Caching and preflight exist in `ModelManager` and `inspectModel` |
 | [#447] npm package | Partly done | Workflow, tarball checks and OIDC publishing exist (#556, #564). npm still serves 0.2.21. The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
-| [#441] Q4_K | Mostly done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality. Remaining: prefill is about 4× slower than Q8_0, and the speed run was provisional |
+| [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
 | [#436] AMX | Not started | Only Accelerate `cblas_sgemv` is used |
 | [#529] browser Q4_0 (external) | Needs owner's decision | Preflight still refuses it. A requantized SmolLM2-135M loaded and generated in the WASM build under Node; browser behaviour and speed are untested |
 | [#517] (external) | No work requested | A thank-you note |
@@ -163,19 +164,13 @@ No issue by the owner covers these.
 
 ## Next work items
 
-Items that share files must not run at the same time.
-
 | Rank | Item | Issue | Size | Touches |
 |---|---|---|---|---|
 | 1 | Publish a new npm version from `main` after the owner's setup | [#447] | S | `flare-web/package.json`, `CHANGELOG.md` |
-| 2 | Speed up Q4_K_M prefill on ARM CPUs | [#441] | M | `flare-core/src/{model,gemm}.rs`, `BENCHMARKS.md` |
-| 3 | Update the matrix and guides for 4-bit and Qwen3-1.7B | [#522] | S | `README.md`, `QWEN3.md`, `docs/release-status.md`, `apple/README.md` |
-| 4 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
-| 5 | GPU prefill with one readback, one prefill body | [#510], [#507] | L | `flare-gpu/src/backend.rs`, `flare-gpu/shaders/`, `flare-core/src/model.rs` |
-| 6 | Model gallery | [#449] | S | `flare-web/demo/` |
-
-Items 2 and 5 both edit `flare-core/src/model.rs`; items 2 and 4 both edit
-`BENCHMARKS.md`.
+| 2 | Update the matrix and guides for 4-bit and Qwen3-1.7B | [#522] | S | `README.md`, `QWEN3.md`, `docs/release-status.md`, `apple/README.md` |
+| 3 | Record the clean baseline on an idle machine | [#532] | S | `benchmarks/`, `BENCHMARKS.md` |
+| 4 | GPU prefill with one readback, one prefill body | [#510], [#507] | L | `flare-gpu/src/backend.rs`, `flare-gpu/shaders/`, `flare-core/src/model.rs` |
+| 5 | Model gallery | [#449] | S | `flare-web/demo/` |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441
