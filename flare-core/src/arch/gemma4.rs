@@ -765,6 +765,8 @@ fn for_each_chunk(
 }
 
 /// Dot product in eight lanes, which compilers turn into SIMD.
+// `as_chunks` needs Rust 1.88; the MSRV is 1.85.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0.0f32; 8];
     let (a_blocks, b_blocks) = (a.chunks_exact(8), b.chunks_exact(8));
