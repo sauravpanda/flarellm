@@ -1,7 +1,7 @@
 // LFM3 on WASM CPU against llama.cpp, in a disposable worker. The fixture has
 // its own reference layout: see flare-loader/tests/fixtures/lfm3/README.md.
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
-import init, { FlareEngine, FlareProgressiveLoader } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
+import init, { FlareEngine, FlareProgressiveLoader, FlareTokenizer } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 
 const assert = (value, message) => { if (!value) throw new Error(message); };
 // As in flare-loader/tests/lfm3.rs.
@@ -63,7 +63,15 @@ self.onmessage = async ({ data: { gpu } }) => {
         } finally { engine.free(); }
       }
     }
-    // The public SDK: preflight, a CPU load, and a clear refusal of WebGPU.
+    // The public SDK: preflight, a CPU load tensor by tensor in its worker with
+    // the same tokens as above, and a clear refusal of WebGPU.
+    const tokenizer = FlareTokenizer.from_json(await (await fetch('/tokenizer.json')).text());
+    const promptIds = tokenizer.encode('Hel');
+    tokenizer.free();
+    const engine = FlareEngine.load(new Uint8Array(await (await fetch('/lfm3-reference/q8_0.gguf')).arrayBuffer()));
+    engine.begin_stream_with_params(promptIds, 6, 0, 1, 0, 1, 0);
+    const expected = Array.from({ length: 6 }, () => engine.next_token());
+    engine.free();
     const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
     try {
       const { compatibility } = await flare.inspectModel('/lfm3-reference/q8_0.gguf');
@@ -71,6 +79,8 @@ self.onmessage = async ({ data: { gpu } }) => {
         `Preflight ${JSON.stringify(compatibility)}`);
       const { contextLength } = await flare.loadModel('/lfm3-reference/q8_0.gguf');
       assert(contextLength === 256, `Context ${contextLength}`);
+      const { tokenIds } = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
+      assert(tokenIds.length && JSON.stringify(tokenIds) === JSON.stringify(expected), `SDK tokens ${tokenIds} != ${expected}`);
     } finally { flare.dispose(); }
     if (gpu) {
       // Refused by preflight before the download, and by the worker without it.

@@ -317,8 +317,15 @@ fn preflight_accepts_the_cpu_and_refuses_webgpu() {
         assert_eq!(report.context.engine_default, context);
         assert_eq!(report.quantization.dominant, "Q8_0");
         let memory = report.memory.unwrap();
-        // Everything but the norms, kernels and frequencies stays packed.
-        assert!(memory.weights_bytes < Q8_0.len() as u64);
+        // Each tensor counts once: packed as stored, everything else as f32.
+        let gguf = header(Q8_0);
+        let packed = matmul_skip_set(&gguf).unwrap();
+        assert!(packed.contains("token_embd.weight"));
+        let bytes = gguf.tensors.iter().map(|t| match packed.contains(&t.name) {
+            true => t.byte_size(),
+            false => 4 * t.numel(),
+        });
+        assert_eq!(memory.weights_bytes, bytes.sum::<u64>());
         // Four attention layers of 256 tokens; four convolutions round up to one.
         assert_eq!(memory.kv_cache_bytes, 5 * 256 * 256);
         assert_eq!(memory.gpu_upload_bytes, None);

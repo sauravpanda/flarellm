@@ -2010,7 +2010,7 @@ impl Model {
     ///
     /// Each lookup dequantizes one row, producing exactly the values of the
     /// f32 table, so `weights.token_embedding` may then be an empty
-    /// placeholder. CPU only: GPU-resident upload is skipped while set.
+    /// placeholder. GPU-resident decoding looks rows up the same way.
     pub fn set_quantized_token_embedding(&mut self, rw: RawWeight) -> Result<(), ModelError> {
         self.check_vocab_matrix(&rw, "token embedding")?;
         self.quantized_embedding = Some(rw);
@@ -2021,7 +2021,8 @@ impl Model {
     /// f32 activations, bit-identical to the dequantized f32 path, so
     /// `weights.output_weight` may then be an empty placeholder. For tied
     /// models, pass a clone of the embedding weight: clones share bytes.
-    /// CPU only: GPU-resident upload is skipped while set.
+    /// GPU-resident upload also needs [`Self::set_raw_output_weight`] or
+    /// [`Self::ensure_quantized_output_weight`].
     pub fn set_quantized_output_weight(&mut self, rw: RawWeight) -> Result<(), ModelError> {
         self.check_vocab_matrix(&rw, "output projection")?;
         self.quantized_output = Some(rw);
@@ -2103,8 +2104,9 @@ impl Model {
                 return;
             }
         }
-        if self.has_quantized_vocab_weights() {
-            log::warn!("GPU upload skipped: packed embedding/output weights are CPU-only");
+        // Embeddings are looked up on the CPU, so theirs may be packed.
+        if self.quantized_output.is_some() && self.raw_output_weight.is_none() {
+            log::warn!("GPU upload skipped: the packed output projection has no logits kernel");
             return;
         }
         let raw = match &self.raw_weights {

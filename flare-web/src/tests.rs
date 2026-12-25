@@ -258,7 +258,8 @@ fn qwen3_fixture_model() -> Model {
         "../../flare-loader/tests/fixtures/qwen3/gqa.gguf"
     ));
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, true).unwrap();
     let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
     model.set_raw_weights(raw.unwrap());
     model
@@ -326,7 +327,8 @@ fn granite_fixture_model() -> Model {
     let mut config = gguf.to_model_config().unwrap();
     limit_browser_context(&mut config);
     assert!(config.max_seq_len <= 512);
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
     let mut model = Model::new(config, weights);
     model.set_raw_weights(raw.unwrap());
     model
@@ -420,7 +422,8 @@ fn qwen2_fixture_model() -> Model {
         "../../flare-loader/tests/fixtures/qwen2/gqa.gguf"
     ));
     let gguf = GgufFile::parse_header(&mut reader).unwrap();
-    let (weights, raw) = load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
+    let (weights, raw) =
+        flare_loader::weights::load_model_weights_with_raw_opt(&gguf, &mut reader, false).unwrap();
     let mut model = Model::new(gguf.to_model_config().unwrap(), weights);
     model.set_raw_weights(raw.unwrap());
     model

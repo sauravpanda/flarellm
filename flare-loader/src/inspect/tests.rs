@@ -301,6 +301,35 @@ fn browser_estimates_f16_layers_as_f32_and_refuses_undecodable_formats() {
 }
 
 #[test]
+fn browser_estimate_keeps_vocabulary_tables_packed() {
+    let report = |embedding, output: Option<u32>| {
+        let mut b = llama(Q8_0);
+        b.tensors[0].2 = embedding; // token_embd.weight
+        if let Some(kind) = output {
+            b = b.tensor("output.weight", &[64, 32], kind);
+        }
+        let (header, size) = b.build();
+        complete(&header, Some(size), &InspectOptions::default())
+            .memory
+            .unwrap()
+    };
+    let elements = 64 * 32u64;
+    let (f32_tied, q8_tied) = (report(F32, None), report(Q8_0, None));
+    // A tied Q8_0 table is stored once; an f32 one twice.
+    assert_eq!(
+        f32_tied.weights_bytes - q8_tied.weights_bytes,
+        elements * 8 - elements / 32 * 34
+    );
+    let q8_untied = report(Q8_0, Some(Q8_0));
+    assert_eq!(
+        q8_untied.weights_bytes - q8_tied.weights_bytes,
+        elements / 32 * 34
+    );
+    // The file never sits in WASM memory whole.
+    assert!(q8_tied.wasm_peak_bytes < f32_tied.wasm_peak_bytes);
+}
+
+#[test]
 fn byte_level_bpe_requires_tokenizer_json() {
     let (header, size) = llama(Q8_0).string("tokenizer.ggml.model", "gpt2").build();
     let r = complete(&header, Some(size), &InspectOptions::default());

@@ -464,6 +464,7 @@ fn build_report(
     let mut raw_bytes = 0u64;
     let mut f32_bytes = 0u64;
     let mut largest_raw = 0u64;
+    let mut largest_tensor = 0u64;
     let mut embedding_f32 = 0u64;
     let mut has_output = false;
     let mut cpu = BackendSupport::new();
@@ -486,6 +487,7 @@ fn build_report(
                 GgufError::InvalidFormat(format!("tensor {} offset overflows", t.name))
             })?;
         data_end = data_end.max(end);
+        largest_tensor = largest_tensor.max(bytes);
         let elements = tensor_elements(t);
         parameters = parameters.saturating_add(elements);
         let label = format_name(t.dtype);
@@ -633,6 +635,38 @@ fn build_report(
                     converted.join(", ")
                 ));
             }
+        }
+    }
+
+    // A graph's own packed tensors, its embedding included, are counted above.
+    if browser && own_packed.is_none() {
+        // `ZeroCopyWeights::into_model`: packed tables, and a Q8_0 or Q4_K head
+        // that shares the bytes of a tied embedding when the format allows.
+        let packed = |name: &str| {
+            gguf.find_tensor(name)
+                .filter(|t| crate::gguf::can_keep_vocab_packed(t))
+        };
+        let fast_head = |t: &TensorInfo| matches!(t.dtype, QuantFormat::Q8_0 | QuantFormat::Q4K);
+        let as_q8_0 = |t: &TensorInfo| (tensor_elements(t) / 32).saturating_mul(34);
+        let as_f32 = |t: &TensorInfo| tensor_elements(t).saturating_mul(4);
+        if let Some(embedding) = packed("token_embd.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+            resident_raw_bytes =
+                resident_raw_bytes.saturating_add(tensor_bytes(embedding).unwrap_or(0));
+            if !has_output {
+                f32_bytes = f32_bytes.saturating_sub(as_f32(embedding));
+                if !fast_head(embedding) {
+                    resident_raw_bytes = resident_raw_bytes.saturating_add(as_q8_0(embedding));
+                }
+            }
+        }
+        if let Some(output) = packed("output.weight") {
+            f32_bytes = f32_bytes.saturating_sub(as_f32(output));
+            resident_raw_bytes = resident_raw_bytes.saturating_add(if fast_head(output) {
+                tensor_bytes(output).unwrap_or(0)
+            } else {
+                as_q8_0(output)
+            });
         }
     }
 
@@ -810,6 +844,11 @@ fn build_report(
             file_bytes,
             resident_raw_bytes,
             resident_f32_bytes: f32_bytes,
+            load_bytes: if browser {
+                largest_tensor.saturating_add(gguf.tensor_data_offset)
+            } else {
+                file_bytes
+            },
             shape,
             context_len: estimated,
             kv_dtype,
@@ -818,16 +857,7 @@ fn build_report(
             wasm_limit_bytes: options.wasm_limit_bytes.unwrap_or(4 << 30),
             gpu,
         };
-        let mut estimate = estimate_peak_memory(&input);
-        if own_packed.is_some() {
-            estimate
-                .assumptions
-                .retain(|a| !a.starts_with("Layer matrices"));
-            estimate.assumptions.push(
-                "Quantized matrices, the embedding included, stay quantized; other tensors are f32"
-                    .into(),
-            );
-        }
+        let estimate = estimate_peak_memory(&input);
         if estimate.gpu_fits == Some(false) {
             webgpu.downgrade(
                 SupportLevel::Experimental,

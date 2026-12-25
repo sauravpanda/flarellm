@@ -58,7 +58,7 @@ a difference.
   thinking. Tools and thinking mode are not implemented.
 - **Browser:** the context is 512 tokens unless `contextLength` asks for more.
   For the official Q4_K_M file at 512 tokens, preflight estimates a WASM peak of
-  2.1 GiB, and 3.5 GiB for Q8_0, below the 4 GiB limit. With the copy that the page
+  1.2 GiB, and 2.0 GiB for Q8_0, below the 4 GiB limit. With the copy that the page
   holds while loading, both exceed the default 2 GiB budget, so `memory.fits` is
   false. Neither file was loaded in a browser.
 - **WebGPU:** `init_gpu()` returns false and the SDK rejects
