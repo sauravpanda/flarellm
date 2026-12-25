@@ -311,7 +311,7 @@ self.onmessage = async ({ data: { id, type, args } }: MessageEvent<WorkerRequest
         let chunk = 16;
         for (;;) {
           const stepStart = now();
-          if (engine.prefill_step(chunk)) break;
+          if (await engine.prefill_step_async(chunk)) break;
           chunk = Math.min(512, Math.max(4, Math.round(chunk * PREFILL_SLICE_MS / Math.max(1, now() - stepStart))));
           await checkpoint();
         }

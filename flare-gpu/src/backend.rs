@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use flare_core::model::{ComputeBackend, ComputeError, RawWeight, WeightFormat};
+use flare_core::model::{ComputeBackend, ComputeError, GpuPrefillInput, RawWeight, WeightFormat};
 use flare_core::tensor::Tensor;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -10,6 +10,8 @@ use wgpu::util::DeviceExt;
 use crate::buffers::{self, BufferPool, UniformArena};
 use crate::kv_cache::GpuKvCache;
 use crate::pipeline::{try_create_wgpu_cache, CachedPipeline, PipelineCache};
+
+mod prefill;
 
 #[derive(Debug, Error)]
 pub enum GpuError {
@@ -4175,6 +4177,20 @@ impl WebGpuBackend {
         let validation = validation_scope.pop();
         let internal = internal_scope.pop();
         let oom = oom_scope.pop();
+        self.read_logits_checked(staging, [validation, internal, oom])
+            .await
+    }
+
+    /// Wait for a submitted forward pass and copy its logits out of `staging`.
+    /// `errors` are the popped error scopes that covered the submission.
+    async fn read_logits_checked<F>(
+        &self,
+        staging: wgpu::Buffer,
+        [validation, internal, oom]: [F; 3],
+    ) -> Result<Vec<f32>, GpuError>
+    where
+        F: std::future::Future<Output = Option<wgpu::Error>>,
+    {
         #[cfg(not(target_arch = "wasm32"))]
         self.wait_for_gpu();
         let errors = [validation.await, internal.await, oom.await];
@@ -4271,7 +4287,6 @@ impl WebGpuBackend {
         let up_buf = &fwd.up;
         let silu_buf = &fwd.silu;
         let ffn_out_buf = &fwd.ffn_out;
-        let final_normed_buf = &fwd.final_normed;
         let logits_buf = &fwd.logits;
 
         // Upload token embedding to the x buffer
@@ -4530,83 +4545,8 @@ impl WebGpuBackend {
             }
         }
 
-        // --- Final output (merged into one pass) ---
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("final_output"),
-                timestamp_writes: None,
-            });
-
-            // 15. Final RMSNorm
-            self.dispatch_rmsnorm(
-                &mut pass,
-                &mut arena,
-                x_buf,
-                &weights.output_norm,
-                final_normed_buf,
-                dim,
-                1,
-                rms_norm_eps,
-            );
-
-            // 16. Output logits (sharded batched_matvec)
-            for shard in &weights.output_weight_shards {
-                let shard_rows = shard.num_rows;
-                let params: [u32; 3] = [shard_rows as u32, dim as u32, 1u32];
-                let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
-
-                let logit_byte_offset = (shard.row_offset * 4) as u64;
-                let logit_byte_size = (shard_rows * 4) as u64;
-
-                let layout_entries = Self::standard_layout();
-                let (mv_name, mv_shader) = self.batched_matvec_shader_pair();
-                self.cache.with_pipeline(
-                    &self.device,
-                    mv_name,
-                    mv_shader,
-                    "batched_matvec",
-                    &layout_entries,
-                    |cached| {
-                        let bind_group =
-                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: None,
-                                layout: &cached.layout,
-                                entries: &[
-                                    wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: shard.buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 1,
-                                        resource: final_normed_buf.as_entire_binding(),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 2,
-                                        resource: wgpu::BindingResource::Buffer(
-                                            wgpu::BufferBinding {
-                                                buffer: logits_buf,
-                                                offset: logit_byte_offset,
-                                                size: Some(
-                                                    std::num::NonZeroU64::new(logit_byte_size)
-                                                        .unwrap(),
-                                                ),
-                                            },
-                                        ),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 3,
-                                        resource: arena.binding(params_slot),
-                                    },
-                                ],
-                            });
-
-                        pass.set_pipeline(&cached.pipeline);
-                        pass.set_bind_group(0, &bind_group, &[]);
-                        pass.dispatch_workgroups(shard_rows as u32, 1, 1);
-                    },
-                );
-            }
-        }
+        // --- Final output ---
+        self.record_output_head(&mut encoder, &mut arena, weights, fwd, rms_norm_eps);
 
         // 17. Readback only the logits — defer the map_async + wait to the
         // caller (sync / async wrapper).  We stage the copy here and submit
@@ -4622,6 +4562,87 @@ impl WebGpuBackend {
         self.queue.submit(Some(encoder.finish()));
 
         (staging, logits_size)
+    }
+
+    /// Record the final RMSNorm and output projection: `fwd.x` (one token) to
+    /// `fwd.logits`.
+    fn record_output_head(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        arena: &mut UniformArena,
+        weights: &GpuResidentWeights,
+        fwd: &GpuForwardBuffers,
+        rms_norm_eps: f32,
+    ) {
+        let dim = weights.dim;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("final_output"),
+            timestamp_writes: None,
+        });
+
+        // 15. Final RMSNorm
+        self.dispatch_rmsnorm(
+            &mut pass,
+            arena,
+            &fwd.x,
+            &weights.output_norm,
+            &fwd.final_normed,
+            dim,
+            1,
+            rms_norm_eps,
+        );
+
+        // 16. Output logits (sharded batched_matvec)
+        for shard in &weights.output_weight_shards {
+            let shard_rows = shard.num_rows;
+            let params: [u32; 3] = [shard_rows as u32, dim as u32, 1u32];
+            let params_slot = arena.push(&self.device, bytemuck::cast_slice(&params));
+
+            let logit_byte_offset = (shard.row_offset * 4) as u64;
+            let logit_byte_size = (shard_rows * 4) as u64;
+
+            let layout_entries = Self::standard_layout();
+            let (mv_name, mv_shader) = self.batched_matvec_shader_pair();
+            self.cache.with_pipeline(
+                &self.device,
+                mv_name,
+                mv_shader,
+                "batched_matvec",
+                &layout_entries,
+                |cached| {
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &cached.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: shard.buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: fwd.final_normed.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &fwd.logits,
+                                    offset: logit_byte_offset,
+                                    size: Some(std::num::NonZeroU64::new(logit_byte_size).unwrap()),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: arena.binding(params_slot),
+                            },
+                        ],
+                    });
+
+                    pass.set_pipeline(&cached.pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(shard_rows as u32, 1, 1);
+                },
+            );
+        }
     }
 }
 
@@ -5567,6 +5588,31 @@ impl ComputeBackend for WebGpuBackend {
 
     fn name(&self) -> &'static str {
         "webgpu"
+    }
+
+    fn forward_prefill_gpu(
+        &self,
+        input: GpuPrefillInput<'_>,
+    ) -> Result<Option<Vec<f32>>, ComputeError> {
+        // A sync readback cannot complete on wasm32; callers there use the
+        // async variant or the CPU path.
+        if cfg!(target_arch = "wasm32") {
+            return Ok(None);
+        }
+        pollster::block_on(self.forward_prefill_gpu_async(input))
+    }
+
+    fn forward_prefill_gpu_async<'a>(
+        &'a self,
+        input: GpuPrefillInput<'a>,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Option<Vec<f32>>, ComputeError>> + 'a>,
+    > {
+        Box::pin(async move {
+            self.prefill_resident(input)
+                .await
+                .map_err(|e| ComputeError::Gpu(e.to_string()))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

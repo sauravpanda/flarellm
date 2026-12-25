@@ -53,6 +53,9 @@ pub enum ModelError {
 
     #[error("out of memory: need {needed} bytes, available {available}")]
     OutOfMemory { needed: usize, available: usize },
+
+    #[error("conversation context lost: {0}; process the whole prompt again")]
+    GpuContextLost(String),
 }
 
 /// Convenience result type using FlareError.

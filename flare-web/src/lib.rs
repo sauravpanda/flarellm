@@ -28,10 +28,12 @@ use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flare_core::chat::{ChatMessage, ChatTemplate, Role};
+use flare_core::error::ModelError;
 use flare_core::generate::Generator;
 use flare_core::json_constraint::{ConstraintError, JsonConstraint, JsonSchema, TokenBytes};
 use flare_core::model::Model;
 use flare_core::sampling::{self, SamplingParams};
+use flare_core::tensor::Tensor;
 use flare_core::tokenizer::{BpeTokenizer, Tokenizer};
 use flare_gpu::WebGpuBackend;
 use flare_loader::gguf::{GgufFile, MetadataValue};
@@ -367,6 +369,13 @@ struct PendingPrefill {
     elapsed_ms: f64,
 }
 
+impl PendingPrefill {
+    /// End of the next chunk of at most `max_chunk_tokens` tokens.
+    fn chunk_end(&self, max_chunk_tokens: u32) -> usize {
+        (self.offset + max_chunk_tokens.max(1) as usize).min(self.tokens.len())
+    }
+}
+
 /// Models whose browser WebGPU path is not implemented: `init_gpu` returns
 /// false and inference stays on WASM CPU.
 fn browser_gpu_refusal(model: &Model) -> Option<&'static str> {
@@ -521,7 +530,7 @@ pub struct FlareEngine {
 pub struct FlareLoader {
     gguf: GgufFile,
     skip_names: std::collections::HashSet<String>,
-    tensor_map: HashMap<String, flare_core::tensor::Tensor>,
+    tensor_map: HashMap<String, Tensor>,
     raw_map: HashMap<String, flare_core::model::RawWeight>,
     loaded: usize,
     // Cached metadata so `finalize` doesn't re-parse.
@@ -2269,14 +2278,10 @@ impl FlareEngine {
     /// `await` the returned Promise before entering the `next_token_async`
     /// decode loop.
     ///
-    /// On wasm32 + WebGPU, the prefill currently runs through the CPU
-    /// dispatch path (which the WebGpuBackend overrides on wasm32) rather
-    /// than the GPU async-readback path.  The per-matmul `map_async`
-    /// readback overhead dominates GPU compute for the small prefill
-    /// regime (e.g. SmolLM2-135M, 32 tokens, 30 layers ≈ 180 readbacks),
-    /// making CPU prefill ~1.7× faster end-to-end.  `forward_prefill_async`
-    /// remains in flare-core for callers that want it explicitly and as
-    /// the foundation for a future batched-readback redesign.
+    /// With WebGPU active this runs the prompt on the GPU, reading back only
+    /// the final logits. The sync variants always prefill on the CPU in a
+    /// browser, because a GPU readback needs the event loop. If the GPU fails,
+    /// the prompt is processed again on the CPU and the backend becomes CPU.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen]
     pub async fn begin_stream_with_params_async(
@@ -2306,7 +2311,8 @@ impl FlareEngine {
     ///
     /// Takes the same sampling arguments as
     /// [`Self::begin_stream_with_params`] but runs no model work. Call
-    /// [`Self::prefill_step`] until it returns `true`, then decode with
+    /// [`Self::prefill_step_async`] (or, for CPU-only prefill,
+    /// [`Self::prefill_step`]) until it returns `true`, then decode with
     /// `next_token_async`. Between steps the caller can return to the event
     /// loop (for example to handle a cancel message in a Web Worker) and
     /// abandon the stream with `reset()`. The KV cache and logits equal those
@@ -2315,7 +2321,7 @@ impl FlareEngine {
     /// ```javascript
     /// engine.reset();
     /// engine.begin_stream_chunked(ids, 128, 0.7, 0.9, 0, 1.1, 0);
-    /// while (!engine.prefill_step(64)) {
+    /// while (!await engine.prefill_step_async(64)) {
     ///   await new Promise(r => setTimeout(r));   // let messages run
     ///   if (cancelled) { engine.reset(); return; }
     /// }
@@ -2406,33 +2412,39 @@ impl FlareEngine {
     /// all steps.
     #[wasm_bindgen]
     pub fn prefill_step(&mut self, max_chunk_tokens: u32) -> Result<bool, JsError> {
-        let Some(mut state) = self.stream_prefill.take() else {
+        let Some(state) = self.stream_prefill.take() else {
             return Ok(true);
         };
-        let end = (state.offset + max_chunk_tokens.max(1) as usize).min(state.tokens.len());
+        let end = state.chunk_end(max_chunk_tokens);
         let t0 = now_ms();
         let chunk = &state.tokens[state.offset..end];
         let logits = if state.offset == 0 {
-            self.model.forward_prefill(chunk)
+            Ok(self.model.forward_prefill(chunk))
         } else {
-            self.model
-                .forward_prefill_chunk(chunk)
-                .map_err(|e| JsError::new(&e.to_string()))?
+            self.model.forward_prefill_chunk(chunk)
         };
-        state.elapsed_ms += now_ms() - t0;
-        state.offset = end;
-        if end < state.tokens.len() {
-            self.stream_prefill = Some(state);
-            return Ok(false);
-        }
-        let logits = logits.data().to_vec();
-        self.finish_stream_setup(
-            &state.tokens,
-            state.max_tokens,
-            Some(logits),
-            state.elapsed_ms,
-        );
-        Ok(true)
+        self.finish_prefill_step(state, end, logits, now_ms() - t0)
+    }
+
+    /// Async variant of [`Self::prefill_step`]. In a browser with WebGPU active
+    /// this is the one that runs the prompt on the GPU.
+    ///
+    /// If the GPU fails, the backend becomes CPU and the following steps
+    /// process the prompt again from its start.
+    #[wasm_bindgen]
+    pub async fn prefill_step_async(&mut self, max_chunk_tokens: u32) -> Result<bool, JsError> {
+        let Some(state) = self.stream_prefill.take() else {
+            return Ok(true);
+        };
+        let end = state.chunk_end(max_chunk_tokens);
+        let t0 = now_ms();
+        let chunk = &state.tokens[state.offset..end];
+        let logits = if state.offset == 0 {
+            Ok(self.model.forward_prefill_async(chunk).await)
+        } else {
+            self.model.forward_prefill_chunk_async(chunk).await
+        };
+        self.finish_prefill_step(state, end, logits, now_ms() - t0)
     }
 
     /// Prompt tokens still waiting for [`Self::prefill_step`] (0 when none).
@@ -2521,6 +2533,41 @@ impl FlareEngine {
             Some(self.model.forward_prefill(&effective).data().to_vec())
         };
         self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
+    }
+
+    /// Shared tail of the prefill steps: records progress, and sets up decoding
+    /// after the last chunk. Returns `true` once the prompt is prefilled.
+    fn finish_prefill_step(
+        &mut self,
+        mut state: PendingPrefill,
+        end: usize,
+        logits: Result<Tensor, ModelError>,
+        elapsed_ms: f64,
+    ) -> Result<bool, JsError> {
+        state.elapsed_ms += elapsed_ms;
+        let logits = match logits {
+            Ok(logits) => logits,
+            Err(ModelError::GpuContextLost(_)) => {
+                // The cache is empty again: restart in chunks, so that the
+                // caller can still cancel between them.
+                state.offset = 0;
+                self.stream_prefill = Some(state);
+                return Ok(false);
+            }
+            Err(error) => return Err(JsError::new(&error.to_string())),
+        };
+        state.offset = end;
+        if end < state.tokens.len() {
+            self.stream_prefill = Some(state);
+            return Ok(false);
+        }
+        self.finish_stream_setup(
+            &state.tokens,
+            state.max_tokens,
+            Some(logits.data().to_vec()),
+            state.elapsed_ms,
+        );
+        Ok(true)
     }
 
     /// Shared tail of every stream start: records prefill results and resets
@@ -2628,13 +2675,19 @@ impl FlareEngine {
         Ok(())
     }
 
-    /// Async variant of [`Self::begin_stream_impl`].  Wraps the sync
-    /// `forward_prefill` in an async wrapper so JS callers can `await`
-    /// the returned Promise.  The prefill itself runs synchronously —
-    /// see the doc comment on `begin_stream_with_params_async` for why
-    /// the GPU async-readback path was disabled on wasm32.
+    /// Async variant of [`Self::begin_stream_impl`], which can prefill on the
+    /// GPU in a browser.
     async fn begin_stream_async_impl(&mut self, prompt_tokens: &[u32], max_tokens: u32) {
-        self.begin_stream_impl(prompt_tokens, max_tokens);
+        self.stream_prefill = None;
+        let effective = self.with_bos(prompt_tokens).into_owned();
+        let t0 = now_ms();
+        let logits = if effective.is_empty() {
+            None
+        } else {
+            let logits = self.model.forward_prefill_async(&effective).await;
+            Some(logits.data().to_vec())
+        };
+        self.finish_stream_setup(&effective, max_tokens, logits, now_ms() - t0);
     }
 
     /// Compatibility alias: ordinary streaming also processes each prompt token once.
