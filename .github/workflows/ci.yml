@@ -100,10 +100,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Test the quantized kernels inside WASM (SIMD128)
+      - name: Test the quantized kernels and size estimates inside WASM
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/.github/scripts/run_wasi_tests.mjs
-        run: cargo test -p flarellm-core --lib --target wasm32-wasip1 -- --test-threads=1 --skip rejects_invalid_shapes gemm q4 q6k q8 packed
+        run: cargo test -p flarellm-core --lib --target wasm32-wasip1 -- --test-threads=1 --skip rejects_invalid_shapes gemm q4 q6k q8 packed memory:: config::
       - name: Build and test browser SDK
         run: |
           npm ci --prefix flare-web
