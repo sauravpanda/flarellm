@@ -76,7 +76,13 @@ fn chunked_prefill_matches_batch_generation() {
                         assert!(stream.prefill_remaining() > 0);
                     }
                     let effective = stream.with_bos(&prompt).len() as u32;
-                    assert_eq!(steps, effective.div_ceil(chunk).saturating_sub(1));
+                    // With room for whole groups of four, leftover tokens get their own step.
+                    let expected_steps = if chunk < 4 {
+                        effective.div_ceil(chunk)
+                    } else {
+                        (effective / 4).min(1) + (effective % 4).min(1)
+                    };
+                    assert_eq!(steps, expected_steps.saturating_sub(1));
                     assert_eq!(stream.prefill_remaining(), 0);
                     let mut actual = Vec::new();
                     while let Some(token) = pollster::block_on(stream.next_token_async()).unwrap() {
