@@ -17,7 +17,7 @@ python3 benchmarks/experiment_stats.py
 | 2 | Is the smaller 4-bit file slower than 8-bit? | Writing replies: no clear difference. Reading prompts: it was about 4× slower, which led to experiment 1 | Strong |
 | 3 | Did reading prompts in blocks help? | Yes, **2.4× to 16×**, more for longer prompts | Strong |
 | 4 | Did our code get slower between April and October? | No sign of it | Good |
-| 5 | Does remembering the conversation speed up follow-ups? | First word about **9× sooner** in one test | Early: single runs |
+| 5 | Does remembering the conversation speed up follow-ups? | Yes: the first word needs **4.5× to 13.5×** less work, more for longer chats | Strong |
 | 6 | Does Flare give the same answers as llama.cpp? | Yes on 22 of 22 tokens, and 31 of 32 decisions | Good, small set |
 | 7 | Can a small model call tools correctly? | Right tool 16 of 16; right details only 11 of 16 | Small set |
 
@@ -156,23 +156,36 @@ versions are faster either.
 **Question.** Each chat message used to make the model read the whole conversation
 again. What if it kept what it had already read?
 
-**Test.** Qwen3-0.6B. The first two rows are the browser build running under
-Node.js; the last is the native server.
+**Test.** Qwen3-0.6B with the browser package from npm (0.4.0), running under
+Node.js. We asked a new question after a chat of one, two or four earlier
+exchanges, ten rounds each, with and without memory in turns.
 
-| Case | Prompt | Already read | With memory | Without | Ratio |
-|---|---:|---:|---:|---:|---:|
-| Second message, first token | 194 tokens | 173 | 468 ms | 3,340 ms | 7.1× |
-| Third message, first token | 238 tokens | 217 | 476 ms | 4,197 ms | 8.8× |
-| Fourth message, whole reply | 339 tokens | 284 | 245 ms | 641 ms | 2.6× |
+The computer was extremely busy, so we measured two things. *Work* is the processor
+time used, which background programs barely affect. *Wait* is time on the clock.
 
-**How sure are we?** Less sure than for the others. Each case ran **once**, so
-there is no confidence interval. The direction makes sense, because the model
-skipped about 90% of the reading in the first two cases. The numbers come from
-[pull request 581](https://github.com/sauravpanda/flarellm/pull/581).
+| Chat so far | Prompt | Already read | Less work | 95% CI | Shorter wait | 95% CI |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 exchange | 113 tokens | 90 | **4.5×** | 4.4–4.7 | 6.1× | 4.4–8.5 |
+| 2 exchanges | 207 tokens | 184 | **7.8×** | 7.5–8.0 | 9.2× | 6.6–12.7 |
+| 4 exchanges | 378 tokens | 355 | **13.5×** | 13.2–13.8 | 13.7× | 12.8–14.6 |
 
-**A side effect.** Reusing earlier work changes rounding slightly. All four server
-replies had identical text, but three tests with random tokens picked different
-words where the top choices were almost tied.
+**In seconds,** after four exchanges the first word took 0.6 s with memory and
+7.6 s without (medians, on the busy computer).
+
+**Why we believe it**
+
+- **The ranges are narrow** and far above 1×, in all 30 rounds.
+- **The pattern fits the explanation.** With memory, the wait stays near half a
+  second because only the new question is read. Without it, the wait grows with
+  the chat.
+- **The replies matched.** All 30 pairs started with the same eight tokens.
+
+**A side effect.** Reusing earlier work changes rounding slightly. In an earlier
+check, three tests with random tokens picked different words where the top choices
+were almost tied.
+
+**What we can't say.** This was one model on one computer, and not yet inside a
+browser page.
 
 ## 6. Same answers as llama.cpp
 
@@ -230,7 +243,7 @@ is needed to see whether it helps.
 
 **Limits of this method**
 
-- Three to five rounds is few. The method assumes that the rounds vary in a
+- Three to five rounds is few (experiment 5 has ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -242,7 +255,7 @@ is needed to see whether it helps.
 ## What to test next
 
 1. Record a clean baseline on an idle machine, with at least 10 rounds.
-2. Repeat experiment 5 at least 10 times, in a real browser.
+2. Repeat experiment 5 in a real browser; it ran under Node.js.
 3. Test tool calling on 100 or more harder requests.
 4. Test other hardware: newer Macs, Windows and Linux PCs, and phones.
 
@@ -254,6 +267,6 @@ is needed to see whether it helps.
 | 2 | [`2026-12-23-apple-m1-max-llama32-q4km.json`](../benchmarks/native/2026-12-23-apple-m1-max-llama32-q4km.json) |
 | 3 | [BENCHMARKS.md](../BENCHMARKS.md), "CPU prefill: blocked GEMM and tiled attention" |
 | 4 | [`2026-12-19-smollm2-apr-vs-oct.json`](../benchmarks/regression/2026-12-19-smollm2-apr-vs-oct.json) |
-| 5 | [Pull request 581](https://github.com/sauravpanda/flarellm/pull/581) |
+| 5 | [`2026-12-25-apple-m1-max-reuse-ttft.json`](../benchmarks/browser/2026-12-25-apple-m1-max-reuse-ttft.json), from [`reuse_ttft.mjs`](../benchmarks/reuse_ttft.mjs) |
 | 6 | [QWEN3.md](../QWEN3.md), "Reference results", and [BENCHMARKS.md](../BENCHMARKS.md) |
 | 7 | [TOOLS.md](../TOOLS.md#evaluation) and [`evaluations/tools/`](../evaluations/tools/) |
