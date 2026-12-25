@@ -120,11 +120,16 @@ for step in ("prefill", "decode"):
 for name in ("a", "b"):
     print(f"  {data[name]['file']}: {data[name]['wasm_heap_bytes'] / 2**30:.2f} GiB WASM memory")
 
-print("\n9. New Q6_K WASM kernels, Qwen3-0.6B Q4_K_M, new speed / old speed")
-data = load("benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-q6k-kernel.json")
-for step in ("prefill", "decode"):
-    for clock in ("cpu_ms", "wall_ms"):
-        show_ratio(f"  {step}, {clock}", [r["a"][step][clock] / r["b"][step][clock] for r in data["rounds"]])
+for title, name in (
+    ("9a. New Q6_K WASM kernels, Q4_K_M new speed / old speed", "q6k-kernel"),
+    ("9b. Then a new Q4_K WASM kernel, Q4_K_M new speed / old speed", "q4k-kernel"),
+    ("9c. With both, Q4_K_M speed / Q8_0 speed", "q4km-after"),
+):
+    print(f"\n{title}")
+    data = load(f"benchmarks/browser/2026-12-25-apple-m1-max-qwen3-wasm-{name}.json")
+    for step in ("prefill", "decode"):
+        for clock in ("cpu_ms", "wall_ms"):
+            show_ratio(f"  {step}, {clock}", [r["a"][step][clock] / r["b"][step][clock] for r in data["rounds"]])
 
 print("\n6-7. Pass rates")
 for label, passed, total in (
