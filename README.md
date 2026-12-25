@@ -55,8 +55,10 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
 | Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)) | **Unsupported**: refused at preflight ([#529](../../issues/529)) |
 | Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
-| F16, BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
-| Q4_1, Q5_0, Q8_1, Q2_K, Q3_K, Q5_K, IQ4_NL | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| F16 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
+| Q5_0 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
+| BF16 | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
+| Q4_1, Q8_1, Q2_K, Q3_K, Q5_K, IQ4_NL | Experimental ¹¹ | Experimental: kernel ¹² | Experimental: untested ¹⁴ | Experimental: untested ¹⁴ |
 | Q5_1, IQ1_S–IQ3_S, IQ4_XS | **Unsupported**: no CPU decoder | Experimental: kernel ¹² | **Unsupported**: refused at preflight | **Unsupported**: refused at preflight |
 
 Qwen3 accepts F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K layer tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
@@ -116,9 +118,10 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
 14. The browser loader keeps layer weights packed when the CPU has a kernel for
     them, converts other quantized formats to Q8_0, and runs F16/BF16 layers as
     f32 (4 bytes per weight). `flare-loader/tests/layer_formats.rs` checks Q5_0
-    and F16 on every load path against f32, natively. Only Q8_0
-    and Q4_K_M are exercised in browser CI. SDK preflight accepts F16, Q4_K and
-    Q6_K as supported, marks other decodable formats experimental, and refuses Q4_0
+    and F16 on every load path against f32, natively. Browser CI runs F32, Q8_0
+    and Q4_K_M, and in `layer-formats.mjs` F16 (against llama.cpp logits), Q5_0
+    (against the same values as f32) and mixes of each with Q8_0. SDK preflight
+    accepts these as supported, marks other decodable formats experimental, and refuses Q4_0
     before downloading because of a reported trap during CPU warmup
     ([#529](../../issues/529)). A Q4_0 SmolLM2-135M has since loaded and generated in
     the WASM build under Node, but not yet in a browser, so the refusal stays.

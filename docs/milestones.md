@@ -25,10 +25,10 @@ without a baseline we couldn't show that it worked.
 
 | # | Milestone | Issues | Size | Status |
 |---|---|---|---|---|
-| 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; clean baseline remains |
-| 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Mostly done |
+| 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; **next:** clean baseline |
+| 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Done, except the owner's decision on Q4_0 |
 | 3 | Live, fast multi-turn chat | [#519], [#525] | L | Done |
-| 5 | Easy model discovery | [#449] | S | **Next** |
+| 5 | Easy model discovery | [#449] | S | Done |
 | 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Started |
 
 4 needs the baseline from 1. 5 lists only models that load (2).
@@ -68,15 +68,14 @@ before download, on every backend.
   - [x] Llama-3.2-1B Q4_K_M matches pinned llama.cpp output on native CPU,
         and its speed and quality are recorded next to Q8_0 (#577).
   - [x] Browser CI loads and generates from a Q4_K/Q6_K fixture.
-  - [ ] For each format that preflight calls supported, a browser test loads it.
-        F16, Q5_0 and mixed files are tested natively and were run by hand in
-        the WASM build (#580); browser CI does not cover them yet.
+  - [x] For each format that preflight calls supported, a browser test loads it:
+        F32, F16, Q8_0, Q5_0, Q4_K, Q6_K and mixed files.
   - [x] Q4_K_M prefill is no longer about 4× slower than Q8_0 on native CPU:
         #582 reaches 80–90% of its speed on an M1 Max.
   - [ ] Q4_0 passes the same browser test, or stays refused by owner decision.
 - **Depends on:** nothing. The 4-bit block layouts (#568, #571) and tensor type
   IDs (#578) are fixed.
-- **Risks:** Q4_0, Q4_1 and Q6_K kernels are scalar on WASM, so they may run but
+- **Risks:** Q4_0 and Q4_1 kernels are scalar on WASM, so they may run but
   be slow. No full 4-bit model has been run on a GPU.
 - **Owner only:** decide whether [#529] (external author) is approved work.
 
@@ -130,9 +129,10 @@ reprocess the whole conversation.
   filters ([#449]).
 - **Non-goals:** accounts, search of model hubs, hosting weights.
 - **Exit criteria:**
-  - [ ] Every listed model is pinned to a revision and SHA-256, and passes preflight.
-  - [ ] Cached models are marked and load offline.
-  - [ ] The deployed page works, including its links.
+  - [x] Every listed model is pinned to a revision and SHA-256, and passes preflight.
+  - [x] Cached models are marked and load without downloading again.
+  - [x] The deployed page works, including its links (all three models answer in
+        Chromium).
 - **Depends on:** milestones 1 and 2.
 - **Risks:** the 1B models in the issue may not fit in browser memory.
 - **Owner only:** approve the model list.
@@ -153,7 +153,7 @@ llama.cpp comparison shows that a gap remains.
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
 | [#510] GPU prefill | Not started | The browser sends prefill to the CPU (`begin_stream_with_params_async`, `WebGpuBackend::batched_dequant_matmul`) |
 | [#507] duplicate prefill | Not started | `forward_prefill_at` and `forward_prefill_async` are separate bodies in `flare-core/src/model.rs`. Only tests call the async one |
-| [#449] gallery | Not started | The demo has one Qwen3 preset button. Caching and preflight exist in `ModelManager` and `inspectModel` |
+| [#449] gallery | Live | Three models with size filter, cached mark and delete ([demo](https://sauravpanda.github.io/flarellm/)). Not done: download-time estimate, Qwen2.5 and Llama models |
 | [#447] npm package | Done | 0.4.0 is on npm, published by the workflow with OIDC (#564, #586). The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
 | [#436] AMX | Not started | Only Accelerate `cblas_sgemv` is used |
@@ -183,12 +183,9 @@ No issue by the owner covers these.
 
 | Rank | Item | Issue | Size | Done when |
 |---|---|---|---|---|
-| 1 | Model gallery in the demo, small model first | [#449] | S | Milestone 5's boxes are ticked on the deployed page |
-| 2 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Browser tests for the remaining 4-bit and F16 formats | [#441] | S | Milestone 2's browser box is ticked |
-| 4 | Faster Q4_K_M in WASM (Q6_K done, Q4_K next) | [#441] | M | Decode reaches at least 0.8× of Q8_0 in ten paired rounds |
-| 5 | One prefill body instead of two | [#507] | M | Same output, no native slowdown in paired rounds |
-| 6 | GPU prefill with one readback | [#510] | L | Milestone 4's boxes are ticked |
+| 1 | Clean baseline | [#532] | S | `baseline.json` is `clean`; needs an idle machine |
+| 2 | One prefill body instead of two | [#507] | M | Same output, no native slowdown in paired rounds |
+| 3 | GPU prefill with one readback | [#510] | L | Milestone 4's boxes are ticked |
 
 ## Experiment queue
 
@@ -199,11 +196,11 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 |---|---|---|
 | Follow-up messages | How much sooner does the first word come, by conversation length? | Done: 4.5× to 13.5× less work, ten rounds each |
 | Browser 4-bit | Is Q4_K_M as fast as Q8_0 in WASM, as it nearly is natively? | Done: no, 0.31× in decode and 0.46× in prefill |
-| Q6_K in WASM | Does a SIMD kernel fix the 4-bit slowness? | Done: 1.9× faster; decode is now about 0.57× of Q8_0 |
-| Q4_K in WASM | Can a faster kernel close the rest of the gap? | Next |
+| Q6_K in WASM | Does a SIMD kernel fix the 4-bit slowness? | Done: 1.9× faster |
+| Q4_K in WASM | Can a faster kernel close the rest of the gap? | Done: decode 1.36× faster, now 0.80× of Q8_0 |
 | Harder tool calls | Does forcing a valid format help with sampling and nested details? | Queued |
-| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 5 |
-| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 6 |
+| Refactored prefill | Does merging the two prefill bodies ([#507]) cost any speed? | With item 2 |
+| GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | With item 3 |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
 [#441]: https://github.com/sauravpanda/flarellm/issues/441

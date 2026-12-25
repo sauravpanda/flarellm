@@ -380,6 +380,7 @@ fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>)
     match format {
         QuantFormat::F32
         | QuantFormat::F16
+        | QuantFormat::Q5_0
         | QuantFormat::Q8_0
         | QuantFormat::Q4K
         | QuantFormat::Q6K => (SupportLevel::Supported, None),
@@ -583,6 +584,12 @@ fn build_report(
             if let Some(reason) = reason {
                 cpu.downgrade(level, reason.clone());
                 webgpu.downgrade(level, reason);
+            }
+            if format == QuantFormat::Q5_0 {
+                webgpu.downgrade(
+                    SupportLevel::Experimental,
+                    "Q5_0 layer weights are not covered by browser GPU tests".to_string(),
+                );
             }
         } else if let QuantFormat::Unknown(_) = format {
             let reason = format!("unsupported {format}");
