@@ -174,7 +174,7 @@ fn the_official_formats_match_their_decoded_weights() {
 
 fn decode_q4_0(data: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(data.len() / 18 * 32);
-    for block in data.chunks_exact(18) {
+    for block in data.as_chunks::<18>().0 {
         let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
         let weight = |nibble: u8| scale * (f32::from(nibble) - 8.0);
         out.extend(block[2..].iter().map(|b| weight(b & 15)));

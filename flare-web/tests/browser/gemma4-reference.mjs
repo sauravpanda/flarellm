@@ -138,7 +138,7 @@ self.onmessage = async ({ data: { gpu } }) => {
     await load({ cache: false }, async (flare, downloaded) => {
       const report = await flare.inspectModel(url);
       const { cpu, webgpu } = report.compatibility;
-      assert(cpu.status === 'experimental' && webgpu.status === 'experimental' && report.requiresStoredFile,
+      assert(cpu.status === 'experimental' && (!gpu || webgpu.status === 'experimental') && report.requiresStoredFile,
         `Preflight ${JSON.stringify(report.compatibility)}`);
       const message = await failure(() => flare.loadModel(url));
       assert(/^LOAD.*set cache: true/.test(message) && !downloaded(), `Without cache: ${message}`);
