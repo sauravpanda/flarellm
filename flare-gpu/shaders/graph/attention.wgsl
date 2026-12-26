@@ -13,7 +13,7 @@
 //   binding 4: params — uniform
 //
 // Dispatch: [batch, num_heads, 1]. head_dim must be a multiple of 4 and at
-// most 256.
+// most 512: beyond 256, each lane sums up two parts of the result.
 
 @group(0) @binding(0) var<storage, read> q: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> keys: array<vec4<StateElem>>;
@@ -58,6 +58,7 @@ fn graph_attention(
     var peak = LOWEST;
     var total = 0.0;
     var acc = vec4<f32>(0.0);
+    var upper = vec4<f32>(0.0);
 
     // Softmax over blocks of 64 keys: see prefill/attention.wgsl.
     for (var block = 0u; block < count; block = block + BLOCK) {
@@ -87,6 +88,7 @@ fn graph_attention(
         peak = new_peak;
         total *= rescale;
         acc *= rescale;
+        upper *= rescale;
         let used = min(BLOCK, count - block);
         for (var i = 0u; i < used; i = i + 1u) {
             total += scores[i];
@@ -98,10 +100,20 @@ fn graph_attention(
                 acc += scores[i] * vec4<f32>(values[row * stride + kv_base + lane]);
             }
         }
+        if lane + BLOCK < width {
+            for (var i = 0u; i < used; i = i + 1u) {
+                let at = first + block + i;
+                let row = select(at, at - params.rows, at >= params.rows);
+                upper += scores[i] * vec4<f32>(values[row * stride + kv_base + BLOCK + lane]);
+            }
+        }
         workgroupBarrier();
     }
 
     if lane < width {
         output[q_base + lane] = acc / total;
+    }
+    if lane + BLOCK < width {
+        output[q_base + BLOCK + lane] = upper / total;
     }
 }

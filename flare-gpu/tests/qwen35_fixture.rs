@@ -197,7 +197,7 @@ fn error_after(backend: &WebGpuBackend, chunk: usize, change: impl Fn(&mut GpuGr
     change(&mut graph);
     assert!(backend.upload_graph(&graph));
     let run = |tokens: &[u32], start: usize| {
-        let input = arch.gpu_input(tokens);
+        let input = arch.gpu_input(tokens).unwrap();
         backend.forward_graph_gpu(&input, start).unwrap().unwrap()
     };
     let mut logits = Vec::new();
@@ -297,7 +297,7 @@ fn heads_of_128_and_256_match_the_cpu() {
         for part in [100, 30, 1, 1, 18] {
             let part = &tokens[start..start + part];
             let expected = cpu.forward(part, start);
-            let input = arch.gpu_input(part);
+            let input = arch.gpu_input(part).unwrap();
             let logits = backend.forward_graph_gpu(&input, start).unwrap().unwrap();
             let error = max_error(&logits, &expected);
             let largest = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -379,7 +379,7 @@ fn a_new_context_starts_from_zero_state() {
     assert!(backend.upload_graph(&arch.gpu_graph().unwrap()));
     let prompt = ids(40);
     let run = |tokens: &[u32], start: usize| {
-        let input = arch.gpu_input(tokens);
+        let input = arch.gpu_input(tokens).unwrap();
         backend.forward_graph_gpu(&input, start).unwrap().unwrap()
     };
     let expected = run(&prompt, 0);

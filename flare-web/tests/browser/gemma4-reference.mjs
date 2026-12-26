@@ -1,4 +1,4 @@
-// Gemma 4 on WASM CPU against llama.cpp, in a disposable worker. The fixtures
+// Gemma 4 on WASM CPU or WebGPU against llama.cpp, in a disposable worker. The fixtures
 // are described in flare-loader/tests/fixtures/gemma4/README.md. The per-layer
 // table is never loaded: the engine reads its rows from the file.
 import { Flare, ModelManager } from './node_modules/@sauravpanda/flare/dist/index.js';
@@ -24,17 +24,26 @@ function begin(bytes) {
   return loader;
 }
 
+let dispatches = 0;
+
 /** Largest logit error when every step continues the reference's own tokens. */
-function compare(engine, { promptIds, steps }, chunk) {
+async function compare(engine, { promptIds, steps }, chunk, gpu) {
   let worst = 0;
   const ids = [...promptIds];
   engine.reset();
-  steps.forEach(({ token, logits: expected }, step) => {
+  for (const [step, { token, logits: expected }] of steps.entries()) {
     engine.reset_stream();
+    dispatches = 0;
     const reused = engine.begin_stream_reusing(new Uint32Array(ids), 1, 0, 1, 0, 1, 0);
     assert(reused === (step ? ids.length - 1 : 0), `step ${step}: reused ${reused} tokens`);
-    while (!engine.prefill_step(chunk)) { /* next chunk */ }
-    engine.next_token();
+    if (gpu) {
+      while (!await engine.prefill_step_async(chunk)) { /* next chunk */ }
+      await engine.next_token_async();
+      assert(dispatches >= 8, `step ${step}: only ${dispatches} GPU dispatches`);
+    } else {
+      while (!engine.prefill_step(chunk)) { /* next chunk */ }
+      engine.next_token();
+    }
     const logits = engine.last_logits;
     assert(logits.length === expected.length, `step ${step}: ${logits.length} logits`);
     expected.forEach((value, i) => {
@@ -43,7 +52,7 @@ function compare(engine, { promptIds, steps }, chunk) {
       worst = Math.max(worst, error);
     });
     ids.push(token);
-  });
+  }
   return worst;
 }
 
@@ -54,7 +63,17 @@ const opfs = () => new Promise(resolve => {
 });
 
 self.onmessage = async ({ data: { gpu } }) => {
-  const result = { passed: false };
+  const result = { passed: false, errors: [] };
+  if (gpu) {
+    const requestDevice = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (descriptor) {
+      const device = await requestDevice.call(this, descriptor);
+      device.addEventListener('uncapturederror', ({ error }) => result.errors.push(error.message));
+      return device;
+    };
+    const dispatch = GPUComputePassEncoder.prototype.dispatchWorkgroups;
+    GPUComputePassEncoder.prototype.dispatchWorkgroups = function (...args) { dispatches++; return dispatch.apply(this, args); };
+  }
   try {
     await init();
     const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
@@ -70,10 +89,10 @@ self.onmessage = async ({ data: { gpu } }) => {
     tokenizer.free();
     let expected;
     try {
-      if (gpu) assert(!await engine.init_gpu(), 'Gemma 4 must refuse WebGPU');
+      if (gpu) assert(await engine.init_gpu(), 'Gemma 4 must run on WebGPU');
       result.maxAbsoluteError = 0;
       for (const item of reference.cases) {
-        for (const chunk of [512, 7]) result.maxAbsoluteError = Math.max(result.maxAbsoluteError, compare(engine, item, chunk));
+        for (const chunk of [512, 7]) result.maxAbsoluteError = Math.max(result.maxAbsoluteError, await compare(engine, item, chunk, gpu));
       }
       assert(reads > 0, 'The table was not read from the file');
 
@@ -89,11 +108,14 @@ self.onmessage = async ({ data: { gpu } }) => {
       await engine.next_token_async();
       broken = true;
       assert(/the file is gone/.test(await failure(() => engine.next_token_async())), 'Decoding must report the failed read');
-      assert(/the file is gone/.test(await failure(() => engine.generate_tokens(promptIds, 3))), 'Generation must report the failed read');
+      if (!gpu) assert(/the file is gone/.test(await failure(() => engine.generate_tokens(promptIds, 3))), 'Generation must report the failed read');
       broken = false;
-      engine.reset();
-      engine.begin_stream_with_params(promptIds, 6, 0, 1, 0, 1, 0);
-      expected = Array.from({ length: 6 }, () => engine.next_token());
+      start();
+      while (!await engine.prefill_step_async(16)) { /* next chunk */ }
+      expected = [];
+      while (expected.length < 6) expected.push(await engine.next_token_async());
+      const { backend } = JSON.parse(engine.backend_info());
+      assert(backend === (gpu ? 'webgpu' : 'cpu'), `Finished on ${backend}`);
     } finally { engine.free(); }
 
     // Ways to load that would copy the whole file.
@@ -109,14 +131,14 @@ self.onmessage = async ({ data: { gpu } }) => {
     const storage = await opfs();
     const load = async (config, run) => {
       let downloaded = false;
-      const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: true, ...config,
+      const flare = await Flare.init({ backend: gpu ? 'webgpu' : 'cpu', tokenizerUrl: '/tokenizer.json', cache: true, ...config,
         onProgress: (_loaded, _total, { asset }) => { downloaded ||= asset === 'model'; } });
       try { await run(flare, () => downloaded); } finally { flare.dispose(); }
     };
     await load({ cache: false }, async (flare, downloaded) => {
       const report = await flare.inspectModel(url);
       const { cpu, webgpu } = report.compatibility;
-      assert(cpu.status === 'experimental' && webgpu.status === 'unsupported' && report.requiresStoredFile,
+      assert(cpu.status === 'experimental' && (!gpu || webgpu.status === 'experimental') && report.requiresStoredFile,
         `Preflight ${JSON.stringify(report.compatibility)}`);
       const message = await failure(() => flare.loadModel(url));
       assert(/^LOAD.*set cache: true/.test(message) && !downloaded(), `Without cache: ${message}`);
@@ -148,15 +170,12 @@ self.onmessage = async ({ data: { gpu } }) => {
       });
       result.sdk = `refused before the download: ${storage.reason}`;
     }
-    if (gpu) await load({ backend: 'webgpu' }, async flare => {
-      const message = await failure(() => flare.loadModel(url));
-      assert(/^LOAD.*WebGPU execution is unsupported; select backend: cpu/.test(message), `WebGPU request: ${message}`);
-    });
     if (storage.usable) {
       // Later checks start from empty storage.
       const root = await navigator.storage.getDirectory();
       for await (const name of root.keys()) await root.removeEntry(name, { recursive: true });
     }
+    assert(!result.errors.length, `GPU errors: ${result.errors}`);
     result.passed = true;
   } catch (error) { result.failure = String(error); }
   postMessage(result);

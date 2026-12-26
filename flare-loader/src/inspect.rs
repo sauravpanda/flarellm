@@ -643,7 +643,10 @@ fn build_report(
         let untied = gguf.find_tensor("output.weight").is_some();
         (upload_bytes, largest_raw) = (0, 0);
         for t in &gguf.tensors {
-            let on_cpu = untied && t.name == "token_embd.weight";
+            // Rows of the per-layer table are looked up on the CPU.
+            let on_cpu = (untied && t.name == "token_embd.weight")
+                || (gguf.architecture() == Some("gemma4")
+                    && t.name == "per_layer_token_embd.weight");
             if on_cpu || crate::arch::is_unused(gguf, &t.name) {
                 continue;
             }
@@ -814,17 +817,20 @@ fn build_report(
             );
         }
         if let Err(error) = &streamed_layout {
-            cpu.downgrade(
-                SupportLevel::Unsupported,
-                match error {
-                    GgufError::UnsupportedArchitecture(reason) => reason.clone(),
-                    other => other.to_string(),
-                },
-            );
+            let reason = match error {
+                GgufError::UnsupportedArchitecture(reason) => reason.clone(),
+                other => other.to_string(),
+            };
+            cpu.downgrade(SupportLevel::Unsupported, reason.clone());
+            webgpu.downgrade(SupportLevel::Unsupported, reason);
         } else if gemma4 {
             cpu.downgrade(
                 SupportLevel::Experimental,
                 "Gemma 4 has run the released E2B weights only on one Mac",
+            );
+            webgpu.downgrade(
+                SupportLevel::Experimental,
+                "Gemma 4 on WebGPU has run the released E2B weights only on an Apple GPU",
             );
         }
         if config.moe {

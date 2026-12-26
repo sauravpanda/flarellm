@@ -65,8 +65,11 @@ pub trait ArchGraph: Send + Sync {
 
     /// Input rows of the GPU graph, usually the token embeddings. Required with
     /// [`Self::gpu_graph`].
-    fn gpu_input(&self, _tokens: &[u32]) -> Vec<f32> {
-        Vec::new()
+    ///
+    /// # Errors
+    /// [`ModelError::WeightRead`] if weights that stay in a file cannot be read.
+    fn gpu_input(&self, _tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        Ok(Vec::new())
     }
 }
 

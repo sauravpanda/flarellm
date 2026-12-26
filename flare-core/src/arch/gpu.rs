@@ -166,10 +166,22 @@ pub enum GpuOp {
         up: ScratchId,
         output: ScratchId,
     },
+    /// `output = gelu(gate) * up`, with the tanh approximation of GELU.
+    GeluMul {
+        gate: ScratchId,
+        up: ScratchId,
+        output: ScratchId,
+    },
     /// `data += input`.
     Add {
         input: ScratchId,
         data: ScratchId,
+    },
+    /// `data = (data + input) * scale`.
+    AddScaled {
+        input: ScratchId,
+        data: ScratchId,
+        scale: f32,
     },
     /// Gated causal depthwise convolution. A row of `input` is `[b, c, v]`;
     /// `output = c * conv(b * v)`. `kernel` is `[steps][width]`, oldest first,
@@ -191,6 +203,17 @@ pub enum GpuOp {
     },
 }
 
+/// Where a graph stops running every token. The operations before `first_op`
+/// write all of the state; those from it on matter only for the logits, so they
+/// run once per call, for its last token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuLastToken {
+    pub first_op: usize,
+    /// Buffers that the later operations read. The last token's row of the first
+    /// of each pair becomes the only row of the second.
+    pub rows: Vec<(ScratchId, ScratchId)>,
+}
+
 /// A model graph: everything but the lookup of the input rows.
 pub struct GpuGraph<'a> {
     pub matrices: Vec<GpuMatrix<'a>>,
@@ -199,6 +222,8 @@ pub struct GpuGraph<'a> {
     /// Values per token of each intermediate buffer.
     pub scratch: Vec<usize>,
     pub ops: Vec<GpuOp>,
+    /// `None` when every operation runs for every token.
+    pub last_token: Option<GpuLastToken>,
     /// Receives the rows of [`ArchGraph::gpu_input`](super::ArchGraph::gpu_input).
     pub input: ScratchId,
     /// Holds the last hidden states once all `ops` ran.
@@ -222,6 +247,7 @@ impl<'a> GpuGraph<'a> {
             state: Vec::new(),
             scratch: vec![hidden_dim],
             ops: Vec::new(),
+            last_token: None,
             input: ScratchId(0),
             hidden: ScratchId(0),
             output_norm,
@@ -392,13 +418,15 @@ impl<'a> GpuGraph<'a> {
                     let heads = scratch(gate)?;
                     gate != data && heads > 0 && scratch(data)?.is_multiple_of(heads)
                 }
-                GpuOp::SiluMul { gate, up, output } => {
+                GpuOp::SiluMul { gate, up, output } | GpuOp::GeluMul { gate, up, output } => {
                     gate != output
                         && up != output
                         && scratch(gate)? == scratch(up)?
                         && scratch(gate)? == scratch(output)?
                 }
-                GpuOp::Add { input, data } => input != data && scratch(input)? == scratch(data)?,
+                GpuOp::Add { input, data } | GpuOp::AddScaled { input, data, .. } => {
+                    input != data && scratch(input)? == scratch(data)?
+                }
                 GpuOp::ShortConv {
                     input,
                     kernel,
@@ -420,6 +448,27 @@ impl<'a> GpuGraph<'a> {
                 Ok(true) => {}
                 Ok(false) => return Err(format!("operation {i} has mismatched sizes: {op:?}")),
                 Err(what) => return Err(format!("operation {i} names an {what}: {op:?}")),
+            }
+        }
+        if let Some(last) = &self.last_token {
+            let later = self.ops.get(last.first_op..);
+            let later = later.ok_or("the last-token part starts after the operations")?;
+            let writes_state = |op: &GpuOp| {
+                matches!(
+                    op,
+                    GpuOp::Append { .. }
+                        | GpuOp::GatedDeltaNet(_)
+                        | GpuOp::ShortConv { .. }
+                        | GpuOp::CausalConv { .. }
+                )
+            };
+            if later.iter().any(writes_state) {
+                return Err("an operation for the last token only writes state".into());
+            }
+            for &(from, to) in &last.rows {
+                if from == to || scratch(from)? != scratch(to)? {
+                    return Err("a last-token row does not fit its buffer".into());
+                }
             }
         }
         let hidden = scratch(self.hidden)?;

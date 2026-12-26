@@ -804,7 +804,7 @@ fn gemma4_runs_in_browsers_from_the_official_layout() {
     assert_eq!(native.compatibility.cpu.status, SupportLevel::Experimental);
     assert_eq!(
         native.compatibility.webgpu.status,
-        SupportLevel::Unsupported
+        SupportLevel::Experimental
     );
     // The state is rounded up to whole layers of the reported shape.
     let gguf = GgufFile::parse_header(&mut std::io::Cursor::new(&model[..])).unwrap();
@@ -825,7 +825,9 @@ fn gemma4_runs_in_browsers_from_the_official_layout() {
         })
         .sum();
     assert_eq!(memory.weights_bytes, expected);
-    assert_eq!((memory.gpu_upload_bytes, memory.gpu_fits), (None, None));
+    // The GPU gets everything but the table whose rows are looked up.
+    let table = file_backed_tensor(&gguf).unwrap().byte_size();
+    assert_eq!(memory.gpu_upload_bytes, Some(expected - table));
     // The file is mapped, not copied.
     assert_eq!(memory.js_staging_bytes, 0);
 
@@ -835,16 +837,14 @@ fn gemma4_runs_in_browsers_from_the_official_layout() {
     let report = complete(model, size, &browser);
     assert!(report.loadable && report.requires_stored_file);
     assert_eq!(report.compatibility.cpu.status, SupportLevel::Experimental);
-    assert_eq!(
-        report.compatibility.webgpu.status,
-        SupportLevel::Unsupported
-    );
+    let webgpu = &report.compatibility.webgpu;
+    assert_eq!(webgpu.status, SupportLevel::Experimental);
+    assert!(webgpu.reasons[0].contains("Gemma 4 on WebGPU"));
     assert_eq!(report.context.engine_default, 512);
     // The per-layer table stays in the file; everything else is loaded.
-    let table = file_backed_tensor(&gguf).unwrap().byte_size();
     let memory = report.memory.unwrap();
     assert_eq!(memory.weights_bytes, expected - table);
-    assert_eq!((memory.gpu_upload_bytes, memory.gpu_fits), (None, None));
+    assert_eq!(memory.gpu_upload_bytes, Some(expected - table));
     assert_eq!(memory.js_staging_bytes, 0);
 
     // Only the official formats are checked in browsers.
@@ -855,8 +855,12 @@ fn gemma4_runs_in_browsers_from_the_official_layout() {
     };
     let report = complete(model, Some(model.len() as u64), &limited);
     assert!(!report.loadable);
+    for backend in [&report.compatibility.cpu, &report.compatibility.webgpu] {
+        assert_eq!(backend.status, SupportLevel::Unsupported);
+        let reasons = backend.reasons.join("; ");
+        assert!(reasons.contains("official E2B Q4_0"), "{reasons}");
+    }
     let reasons = report.compatibility.cpu.reasons.join("; ");
-    assert!(reasons.contains("official E2B Q4_0"), "{reasons}");
     // No advice about formats or contexts: none would make it load.
     assert!(!reasons.contains("Q8_0 or Q4_K_M"), "{reasons}");
     assert!(report.recommendation.is_none());

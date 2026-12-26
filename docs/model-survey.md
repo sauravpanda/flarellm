@@ -80,7 +80,7 @@ available to evaluate.
    by revenue, so the demo does not offer the model. See [LFM3.md](../LFM3.md).
 6. **Nanbeige 4.3 3B: implemented on CPU and WebGPU, official Q4_K_M verified in
    Chromium.** See below.
-7. **Gemma 4 E2B: native and WASM CPU, text only, official Q4_0 verified in
+7. **Gemma 4 E2B: implemented on CPU and WebGPU, text only, official Q4_0 verified in
    Chromium.** Also checked against llama.cpp on small untrained fixtures. The browser accepts
    only the official Q4_0 layout ([below](#gemma-4-e2b-in-the-browser)).
 
@@ -165,6 +165,11 @@ llama.cpp's CPU, and the other two are near-ties (gaps of 0.04 or less). It used
 WASM memory with a 1,024-token context, reloads from its stored file, and writes 5.3 tokens per
 second on the CPU, with 6.7 seconds to the first word of a 128-token prompt
 ([experiment 19](experiments.md#19-four-more-released-models-in-the-browser)).
+
+On WebGPU all 267 compared tokens match llama.cpp's Metal backend. It used 1.97 GB of WASM
+memory, because the weights pass through it on the way to the GPU. The GPU speed has not been
+measured properly yet; a short run on a busy machine wrote about 36 tokens per second.
+Only the per-layer table is not uploaded: its rows are read on the CPU and sent with each token.
 
 Tensor sizes below come from the headers (first 24 MiB) of the published files.
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Gemma 4 E2B on WebGPU, prompts and generation, native and browser (experimental). The
+  official Q4_0 file gives llama.cpp's answers in Chromium on an M1 Max, for all 267 tokens
+  compared. In browsers it still needs `cache: true` and OPFS, because the per-layer table
+  stays in the stored file. A failed read rejects the request, as on the CPU.
+- `GpuOp::GeluMul`, `GpuOp::AddScaled` and `GpuGraph::last_token`, operations that run only
+  for the last token of a prompt.
+
+### Changed
+- `ArchGraph::gpu_input` returns a `Result`, because reading weights can fail.
+
 ## [@sauravpanda/flare 0.6.1]
 
 Gemma 4 E2B writes about 4.4× faster in the browser. SDK calls are unchanged.

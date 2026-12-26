@@ -1,4 +1,4 @@
-use super::gpu::GpuGraph;
+use super::gpu::{GpuGraph, GpuLastToken, GpuOp};
 use super::ArchGraph;
 use crate::config::ModelConfig;
 use crate::error::ModelError;
@@ -17,6 +17,8 @@ struct Recurrent {
     len: usize,
     allocated: usize,
     gpu: bool,
+    /// A token whose input row cannot be read for the GPU.
+    unreadable: Option<u32>,
 }
 
 impl ArchGraph for Recurrent {
@@ -56,8 +58,11 @@ impl ArchGraph for Recurrent {
             .then(|| GpuGraph::new(1, &[1.0], 1e-5, GpuOutputHead::F32(&[0.0; VOCAB])))
     }
 
-    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
-        tokens.iter().map(|&t| t as f32).collect()
+    fn gpu_input(&self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        if tokens.iter().any(|&t| Some(t) == self.unreadable) {
+            return Err(ModelError::WeightRead("the file is gone".into()));
+        }
+        Ok(tokens.iter().map(|&t| t as f32).collect())
     }
 }
 
@@ -124,8 +129,13 @@ impl ComputeBackend for ToyGpu {
 
 /// A model on the toy GPU, and the GPU's side of it.
 fn gpu_model() -> (Model, Arc<Mutex<ToyGpuState>>) {
+    gpu_model_with(None)
+}
+
+fn gpu_model_with(unreadable: Option<u32>) -> (Model, Arc<Mutex<ToyGpuState>>) {
     let mut m = model_with(Recurrent {
         gpu: true,
+        unreadable,
         ..Default::default()
     });
     let state = Arc::default();
@@ -285,6 +295,85 @@ fn a_failed_gpu_loses_the_context_and_leaves_the_cpu() {
         assert_eq!(m.backend().name(), "cpu");
         assert!(m.kv_cache().is_empty());
         assert_eq!(m.forward_prefill_chunk(&PROMPT).unwrap().data(), expected);
+    }
+}
+
+#[test]
+fn a_failed_read_for_the_gpu_is_an_error_and_starts_over() {
+    let expected = model().forward_prefill(&PROMPT).data().to_vec();
+    let (mut m, gpu) = gpu_model_with(Some(7));
+    let is_read_error = |error: &ModelError| matches!(error, ModelError::WeightRead(_));
+    for fed in [0, 3] {
+        m.reset();
+        if fed > 0 {
+            m.forward_prefill_chunk(&PROMPT[..fed]).unwrap();
+        }
+        let error = m.forward_prefill_chunk(&[7]).unwrap_err();
+        assert!(is_read_error(&error), "{error}");
+        assert!(m.kv_cache().is_empty() && !m.has_error());
+        if fed > 0 {
+            m.forward_prefill_chunk(&PROMPT[..fed]).unwrap();
+        }
+        let error = ready(m.forward_prefill_chunk_async(&[7])).unwrap_err();
+        assert!(is_read_error(&error), "{error}");
+    }
+
+    // The async method for one token reports it instead of returning logits.
+    m.forward_prefill(&PROMPT);
+    let error = ready(m.try_forward_async(7, PROMPT.len())).unwrap_err();
+    assert!(matches!(error, ComputeError::WeightRead(_)), "{error}");
+    assert!(m.kv_cache().is_empty() && !m.has_error());
+
+    // Methods without an error result keep it, and do not continue without the
+    // lost context.
+    m.forward_prefill(&PROMPT);
+    let calls = gpu.lock().unwrap().calls.len();
+    m.forward(7, PROMPT.len());
+    m.forward(1, PROMPT.len() + 1);
+    assert_eq!(gpu.lock().unwrap().calls.len(), calls);
+    assert!(is_read_error(&m.take_error().unwrap()));
+
+    // The GPU is still there.
+    m.reset();
+    assert_eq!(m.forward_prefill(&PROMPT).data(), expected);
+    assert_eq!(gpu.lock().unwrap().calls.len(), calls + 1);
+    assert!(!m.has_error());
+}
+
+#[test]
+fn the_last_token_part_of_a_graph_is_checked() {
+    let check = |first_op: usize, widths: [usize; 2], append_last: bool| {
+        let mut g = GpuGraph::new(8, &[1.0; 8], 1e-5, GpuOutputHead::F32(&[0.0; 8]));
+        let [from, to] = widths.map(|width| g.scratch(width));
+        let state = g.state(4, 8, true);
+        let append = GpuOp::Append {
+            input: g.input,
+            state,
+        };
+        let add = GpuOp::AddScaled {
+            input: g.input,
+            data: g.scratch(8),
+            scale: 0.5,
+        };
+        g.ops = match append_last {
+            true => vec![add, append],
+            false => vec![append, add],
+        };
+        g.last_token = Some(GpuLastToken {
+            first_op,
+            rows: vec![(from, to)],
+        });
+        g.validate()
+    };
+    assert_eq!(check(1, [8, 8], false), Ok(()));
+    assert_eq!(check(2, [8, 8], true), Ok(()));
+    for (error, invalid) in [
+        ("writes state", check(1, [8, 8], true)),
+        ("does not fit", check(1, [8, 4], false)),
+        ("starts after", check(3, [8, 8], false)),
+    ] {
+        let message = invalid.unwrap_err();
+        assert!(message.contains(error), "{message}");
     }
 }
 

@@ -2291,12 +2291,27 @@ impl Model {
     /// Input rows and first position for the GPU version of the model's own
     /// graph, or `None` when `tokens` must run on the CPU. `start` 0 begins a new
     /// context.
-    fn graph_gpu_input(&mut self, tokens: &[u32], start: usize) -> Option<(Vec<f32>, usize)> {
+    ///
+    /// `Err` holds the meaningless logits of a pass that could not read its
+    /// weights: see [`Self::take_error`].
+    #[allow(clippy::type_complexity)]
+    fn graph_gpu_input(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+    ) -> Option<Result<(Vec<f32>, usize), Tensor>> {
         if !self.has_own_graph() || !self.backend.has_gpu_weights() {
             return None;
         }
         if start == 0 && !self.kv_cache.is_empty() {
             self.reset();
+        }
+        let failed = Tensor::zeros(&[self.config.vocab_size]);
+        if start == 0 {
+            self.graph_error = None;
+        } else if self.graph_error.is_some() {
+            // The context before `start` was lost with the failed pass.
+            return Some(Err(failed));
         }
         // Continue only a context that is on the GPU. Several tokens at once must
         // not evict: the first would need a position the last one overwrote.
@@ -2306,7 +2321,14 @@ impl Model {
         if !continues || !fits {
             return None;
         }
-        Some((self.weights.graph.as_ref()?.gpu_input(tokens), position))
+        match self.weights.graph.as_ref()?.gpu_input(tokens) {
+            Ok(input) => Some(Ok((input, position))),
+            Err(error) => {
+                self.reset();
+                self.graph_error = Some(error);
+                Some(Err(failed))
+            }
+        }
     }
 
     /// Account for tokens that the GPU version of the model's own graph ran.
@@ -2696,7 +2718,12 @@ impl Model {
         pos: usize,
     ) -> Result<Tensor, ComputeError> {
         match self.forward_resident_async(&[token_id], pos).await {
-            Ok(Some(logits)) => return Ok(logits),
+            Ok(Some(logits)) => {
+                return match self.take_error() {
+                    None => Ok(logits),
+                    Some(error) => Err(ComputeError::WeightRead(error.to_string())),
+                }
+            }
             Ok(None) => {}
             Err(error) => {
                 // As below: neither cache can be trusted any more.
@@ -3582,7 +3609,7 @@ impl Model {
     pub fn forward_prefill_chunk(&mut self, tokens: &[u32]) -> Result<Tensor, ModelError> {
         let start = self.check_prefill_chunk(tokens)?;
         match self.prefill_resident(tokens, start) {
-            Ok(Some(logits)) => Ok(logits),
+            Ok(Some(logits)) => self.take_error().map_or(Ok(logits), Err),
             Ok(None) => self.prefill_chunk_on_cpu(tokens, start),
             Err(error) if start == 0 => Ok(self.prefill_after_gpu_failure(tokens, &error)),
             Err(error) => Err(self.discard_gpu_context(&error)),
@@ -3603,7 +3630,7 @@ impl Model {
     ) -> Result<Tensor, ModelError> {
         let start = self.check_prefill_chunk(tokens)?;
         match self.prefill_resident_async(tokens, start).await {
-            Ok(Some(logits)) => Ok(logits),
+            Ok(Some(logits)) => self.take_error().map_or(Ok(logits), Err),
             Ok(None) => self.prefill_chunk_on_cpu(tokens, start),
             Err(error) if start == 0 => Ok(self.prefill_after_gpu_failure(tokens, &error)),
             Err(error) => Err(self.discard_gpu_context(&error)),
@@ -3706,7 +3733,11 @@ impl Model {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
-        if let Some((input, position)) = self.graph_gpu_input(tokens, start_pos) {
+        if let Some(input) = self.graph_gpu_input(tokens, start_pos) {
+            let (input, position) = match input {
+                Ok(input) => input,
+                Err(failed) => return Ok(Some(failed)),
+            };
             let logits = self.backend.forward_graph_gpu(&input, position)?;
             return Ok(logits.map(|l| self.finish_graph_gpu(tokens, start_pos, l)));
         }
@@ -3724,7 +3755,11 @@ impl Model {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Option<Tensor>, ComputeError> {
-        if let Some((input, position)) = self.graph_gpu_input(tokens, start_pos) {
+        if let Some(input) = self.graph_gpu_input(tokens, start_pos) {
+            let (input, position) = match input {
+                Ok(input) => input,
+                Err(failed) => return Ok(Some(failed)),
+            };
             let logits = self
                 .backend
                 .forward_graph_gpu_async(&input, position)
