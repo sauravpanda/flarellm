@@ -30,6 +30,7 @@ python3 benchmarks/experiment_stats.py
 | 15 | Does remembering the conversation help in a real page? | **Yes**: the first word comes **5.7× to 19×** sooner on the CPU and **3.3× to 9.3×** on the GPU | Strong, one Mac |
 | 16 | Why did very small models write slowly on the GPU? | It was mostly waiting. After the fix, SmolLM2 writes **1.43×** faster and Qwen3 **1.34×** (8-bit) and **1.56×** (4-bit). Right after a reply, the next first word comes a little later | Strong, one Mac |
 | 17 | Can the GPU skip repeated setup between tokens? | **Yes**: SmolLM2 writes **1.21×** faster and Qwen3 **1.13×**. SmolLM2 is now **1.31×** faster on the GPU than on the CPU | Strong, one Mac |
+| 18 | Can a 3-billion-parameter model (Granite 4.2) run well in a browser? | **Yes, on the GPU**: about 33 tokens per second, **10.7×** faster than the CPU, and the first word comes **13.6×** sooner. Answers match llama.cpp except for one near-tie | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -591,6 +592,31 @@ can change a close choice; the version before this change differed just as often
 
 **Limits.** As in experiment 16.
 
+## 18. A 3-billion-parameter model in the browser
+
+**Question.** Can the released Granite 4.2 3B (Q4_K_M, a 2.2 GB file) run in a browser,
+give the right answers, and be fast enough to use?
+
+**Test.** Chromium on the same Mac. First we compared greedy answers to five questions
+with llama.cpp, token by token. Then the CPU and GPU took turns for ten rounds, each with
+a 128-token prompt and 12 generated tokens.
+
+| Granite 4.2 3B, 128-token prompt | CPU | GPU | GPU against CPU | 95% CI |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 15.5 s | 1.0 s | **13.6× sooner** | 10.9–17.0 |
+| Writing | 3.1 tokens/s | 33.2 tokens/s | **10.7× faster** | 10.5–10.9 |
+
+**Were the answers right?** On the CPU all 147 tokens match llama.cpp. On the GPU 133 of
+the 134 compared match. The other is a near-tie between "when" and "our", and we stopped
+comparing that answer there. Both versions of the sentence make sense.
+
+**What it means.** On a strong laptop GPU the model answers faster than most people read.
+On the CPU it works, but 15 seconds before the first word is too slow for chat.
+
+**Limits.** One busy Mac and one browser. Three GPU rounds waited 1.6 to 2.0 seconds for
+the first word instead of about 0.9, which is why that range is wide. The page needs 2.8 GB
+of WASM memory plus about 1.9 GB on the GPU, so phones and small laptops may not manage it.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -603,7 +629,7 @@ can change a close choice; the version before this change differed just as often
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 17 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 18 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -639,3 +665,4 @@ can change a close choice; the version before this change differed just as often
 | 15 | [`2026-12-25-apple-m1-max-qwen3-chromium-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-qwen3-chromium-reuse.json), from [`reuse_browser.mjs`](../benchmarks/reuse_browser.mjs) |
 | 16 | [`2026-12-25-apple-m1-max-gpu-one-token-kernels.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-one-token-kernels.json), from the same tool as 11, plus a separate check of the delay |
 | 17 | [`2026-12-25-apple-m1-max-gpu-bind-group-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-bind-group-reuse.json), from [`compare_browser.mjs`](../benchmarks/compare_browser.mjs) |
+| 18 | [`2026-12-25-apple-m1-max-granite-3b-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-granite-3b-chromium.json), from [`granite_browser.mjs`](../benchmarks/granite_browser.mjs) |
