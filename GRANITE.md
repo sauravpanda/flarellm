@@ -1,9 +1,9 @@
 # Granite 4.2
 
-Flare runs the official **ibm-granite/granite-4.2-3b Q8_0 GGUF on native CPU**,
-using its original `tokenizer.json`. Greedy output matches a pinned llama.cpp
-reference. WASM and WebGPU run the same architecture code, verified on a small
-fixture. The 3B model itself has not been run in a browser (see below).
+Flare runs the official **ibm-granite/granite-4.2-3b** GGUF files: Q8_0 on native
+CPU, and Q4_K_M in Chromium on the CPU and WebGPU. Both use the original
+`tokenizer.json`. Greedy output matches llama.cpp, except for one near-tie on
+WebGPU (see [Reference results](#reference-results)).
 
 ```rust
 use flare_core::{chat::{ChatMessage, ChatTemplate, Role}, model::Model, tokenizer::{BpeTokenizer, Tokenizer}};
@@ -30,6 +30,8 @@ Pinned files:
   `c40945d71cd90f249a56985e8155551a9188dc30`, `granite-4.2-3b-Q8_0.gguf`,
   3,892,651,552 bytes, SHA-256
   `fbe986738041418e26de9e123ba740cb654931f85bf572a71bd01f9e6b85e53d`.
+- Browser model: `granite-4.2-3b-Q4_K_M.gguf` from the same repository, 2,244,011,552
+  bytes, SHA-256 `e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5`.
 - Tokenizer and chat template: `ibm-granite/granite-4.2-3b` revision
   `4e9c275e232f10211ec88644d106a1f6a1b60e06`. `tokenizer.json` SHA-256
   `883975314d58743726347caaf2c32ac89afd5ad57222cffbc4f052f2ab27b2d7`.
@@ -69,20 +71,19 @@ Granite 4.2 is Apache-2.0. No weights are in this repository or package.
   and on an Apple M1 Max.
 - **Browser:** the browser context is capped at 512 tokens, as for Qwen3.
   Q4_K_M needs about 2.6 GB of WASM memory, below the 4 GiB ceiling, so the SDK
-  accepts it. **The real 3B model has not been run in a browser yet.** Memory and
-  speed were measured in Chromium with a stand-in file that has the real header
-  and tensor sizes but filler weights, on a busy M1 Max:
+  accepts it. The official file was run in Chromium 145 on a busy M1 Max, ten rounds
+  with the CPU and GPU taking turns:
 
-  | 128-token prompt, then 24 tokens | CPU | WebGPU |
-  |---|---:|---:|
-  | First token | 15.2 s | 1.0 s |
-  | Tokens per second after that | 3.3 | 33 |
-  | WASM memory | 2.61 GB | 2.79 GB |
+  | 128-token prompt, then 12 tokens | CPU | WebGPU | WebGPU against CPU (95% CI) |
+  |---|---:|---:|---:|
+  | First token | 15.5 s | 1.0 s | 13.6× sooner (10.9–17.0) |
+  | Tokens per second after that | 3.1 | 33.2 | 10.7× faster (10.5–10.9) |
+  | WASM memory | 2.61 GB | 2.79 GB | |
 
-  These are single sessions of four runs each, without a statistical test. The
-  first GPU run took 1.7 s to the first token, because shaders are compiled then.
-  The GPU also holds its own copy of the layers. `memory.fits` stays false,
-  because it compares with a cautious 2 GiB budget.
+  The GPU also holds its own copy of the layers, about 1.9 GB. Through the SDK, a
+  second start loaded the model from the browser's storage (OPFS) in 6 to 9 seconds
+  without fetching it again. `memory.fits` stays false, because it compares with a
+  cautious 2 GiB budget. Other browsers and GPUs have not been tried with this file.
 
 ## Reference results
 
@@ -104,4 +105,20 @@ each step's reference top ten. This is a coarse cross-kernel check, not a
 precision claim. Tokenizer IDs match Hugging Face `tokenizers` 0.22.2 exactly
 for the three prompts and eight edge-case strings.
 
-Reproduce: see [flare-loader/tests/fixtures/granite/README.md](flare-loader/tests/fixtures/granite/README.md).
+### Q4_K_M in Chromium
+
+The reference is llama.cpp b8680 on CPU, with the three prompts above and two longer
+answers of 64 tokens each.
+
+| Backend | Greedy tokens that match | First difference |
+|---|---|---|
+| WASM CPU | 147 of 147 | None |
+| WebGPU | 133 of the 134 compared | "our" instead of "when" at token 51 of one answer, which was not compared further |
+
+llama.cpp's own log-probabilities for those two words differ by only 0.035. Rounding
+decides such a tie: on the CPU, reading the same prompt in two pieces also changes the
+word. For tokens the reference gives at least 5%, log-probabilities differ by at most
+0.93 (CPU) and 0.72 (WebGPU). llama.cpp uses different kernels, so this is a coarse check.
+
+Reproduce with [`benchmarks/granite_browser.mjs`](benchmarks/granite_browser.mjs).
+For the native results, see [flare-loader/tests/fixtures/granite/README.md](flare-loader/tests/fixtures/granite/README.md).

@@ -16,7 +16,7 @@ one npm package, and can trust what we say about its speed and answers.
 | **Now: launch-ready** | A demo that starts quickly on a small model, and an npm package proven in a real browser | 1, 5 | In progress |
 | **Now: evidence** | Speed claims backed by repeated tests, then a clean baseline | 1, [experiments](experiments.md) | In progress |
 | **Next: faster first word** | Prompts read on the GPU in the browser | 4 | Works; needs the clean baseline |
-| **Now: wider reach** | Newer small models, on the GPU where possible | [Next work items](#next-work-items) | Code done; real weights not run |
+| **Now: wider reach** | Newer small models, on the GPU where possible | [Next work items](#next-work-items) | Granite 4.2 3B proven in Chromium; four models still need their real weights run |
 | **Later: native engine** | Sampling, JSON and tools for apps that embed Flare | [Proposed](#proposed-needs-owner-approval) | Needs approval |
 
 **Why this order.** The demo is the first thing a new user sees, and until now its only
@@ -185,7 +185,7 @@ Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Prove the new models with their real weights | None | M | All five run in code, but four have only been tested as tiny random models, and Granite 4.2 3B has not been run in a browser. The downloads (0.8 to 2.8 GB each) need the owner's OK | Each answers in Chromium and matches llama.cpp, with memory and speed recorded. Granite 4.2 3B on the GPU goes first |
+| 1 | Prove the other new models with their real weights | None | M | Granite 4.2 3B is done. The other four have only been tested as tiny random models. The downloads (0.8 to 2.8 GB each) need the owner's OK | Each answers in Chromium and matches llama.cpp, with memory and speed recorded |
 | 2 | Release 0.6.0 | [#532] | S | npm still has 0.5.0, without the new models or the halved memory use | Published after item 1 has covered at least one new model; needs the owner's OK |
 | 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
 
@@ -193,7 +193,7 @@ Where the new models run. "Tested" means that a small test model matches llama.c
 
 | Model | Native CPU | Browser CPU | WebGPU | Real weights run |
 |---|---|---|---|---|
-| Granite 4.2 3B | Tested | Tested | Tested | Native only (Q8_0) |
+| Granite 4.2 3B | Tested | Tested | Tested | Yes: native (Q8_0) and Chromium, CPU and GPU (Q4_K_M) |
 | Qwen3.5 0.8B, 2B | Tested | Tested | Tested | No |
 | LFM3 1.7B | Tested | Tested | Tested | No |
 | Nanbeige 4.3 3B | Tested | Tested | Tested | No |

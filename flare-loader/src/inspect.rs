@@ -810,7 +810,7 @@ fn build_report(
         if config.architecture == Architecture::Granite {
             webgpu.downgrade(
                 SupportLevel::Experimental,
-                "Granite on WebGPU is checked on a small test model, not yet on the released 3B weights",
+                "Granite on WebGPU has run the released 3B weights only on an Apple GPU",
             );
         }
         if let Err(error) = &streamed_layout {

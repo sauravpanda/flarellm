@@ -47,6 +47,11 @@ does) and `enable_thinking=False`. `tokenizer-ids.json` holds Hugging Face
 different kernels, not a precision claim. It contains no model weights or
 tokenizer vocabulary.
 
+`real-q4km.json` records the official Q4_K_M file with a newer llama.cpp (b8680,
+`15f786e65`, `llama-server` on CPU): five prompts, 147 greedy tokens and the ten
+likeliest tokens at each step. `benchmarks/granite_browser.mjs` checks them in
+Chromium on WASM CPU and WebGPU. This is a manual check; CI does not download weights.
+
 ## Reproduce
 
 Build the shared `../qwen3/reference.cpp` client against the pinned llama.cpp

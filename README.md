@@ -40,7 +40,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Experimental: Q8_0 ⁶ | Tested ⁵ | Experimental: Q8_0 ⁶ |
 | Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
-| Granite 4.2 dense (Q8_0/F32) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested, fixture only ¹⁵ | Experimental: fixture only ¹⁵ |
+| Granite 4.2 dense (Q8_0/F32; Q4_K_M in browsers) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested ¹⁵ | Experimental ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ |
 | Nanbeige 4.3 3B (Q8_0, Q4_K_M mix) | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ | Tested, fixture only ¹⁹ |
@@ -66,7 +66,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 | Q5_1, IQ1_S–IQ3_S, IQ4_XS | **Unsupported**: no CPU decoder | Experimental: kernel ¹² | **Unsupported**: refused at preflight | **Unsupported**: refused at preflight |
 
 Qwen3 accepts F32, Q8_0, Q4_0, Q4_1, Q4_K and Q6_K layer tensors. Other formats are rejected ([QWEN3.md](QWEN3.md)).
-Granite follows the Llama kernels above, but only Q8_0 is reference-tested ([GRANITE.md](GRANITE.md)).
+Granite follows the Llama kernels above, but only Q8_0 (native) and Q4_K_M (browser) are reference-tested ([GRANITE.md](GRANITE.md)).
 The same holds for Qwen2.5 (`qwen2` GGUF): only Q8_0 is reference-tested.
 Recent small models and what each would need are surveyed in [docs/model-survey.md](docs/model-survey.md).
 
@@ -136,8 +136,9 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     runner on WASM CPU and WebGPU, and in `flare-gpu/tests/granite_fixture.rs` on a
     real adapter (opt-in, run on Metal). The official
     Granite 4.2 3B Q8_0 is an opt-in native test (`GRANITE_GGUF`): 19 greedy
-    decisions match llama.cpp. The real 3B model has not been run in a
-    browser; its Q4_K_M should need about 2.6 GB of WASM memory there. See [GRANITE.md](GRANITE.md).
+    decisions match llama.cpp. The official Q4_K_M was run once in Chromium on an
+    M1 Max: 147 of 147 greedy tokens match llama.cpp on WASM CPU, and on WebGPU
+    every token up to one near-tie. It needs 2.6 to 2.8 GB of WASM memory. See [GRANITE.md](GRANITE.md).
 16. `flare-loader/tests/qwen2.rs` checks a Qwen2-convention fixture (Q/K/V
     biases, tied output, split-half RoPE) against 16 steps of pinned llama.cpp
     logits on every load path, natively and in the packaged browser runner on
@@ -384,7 +385,7 @@ the tarball. Serve `dist/` and `pkg/` with their relative paths intact.
 import { Flare } from '@sauravpanda/flare';
 
 const flare = await Flare.init({
-  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 from 0.5.0)
+  backend: 'cpu',                       // or 'webgpu' (Llama family; Qwen3 from 0.5.0, Granite 4.2 from 0.6.0)
   cache: true,                          // persist model bytes (OPFS, else Cache Storage)
   tokenizerUrl: '/models/tokenizer.json', // required for GPT-2 BPE models such as SmolLM2
   onProgress: (loaded, total) => console.log(loaded, total),
@@ -627,7 +628,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [x] Qwen3 up to 1.7B with Q4_0 and Q4_K_M weights on native CPU. An opt-in test compares its text with llama.cpp (#568)
 - [x] Llama-family Q4_K_M on native CPU, matching llama.cpp, with prefill at 80–90% of the Q8_0 speed on an M1 Max ([#441](../../issues/441), #577, #582)
 - [x] Qwen2.5 on native and WASM CPU with independent references ([#448](../../issues/448)); GPU is refused because the GPU paths do not apply Q/K/V biases
-- [x] Granite 4.2 3B Q8_0 on native CPU, with the architecture fixture-tested on WASM ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
+- [x] Granite 4.2 3B: Q8_0 on native CPU, and Q4_K_M in Chromium on CPU and WebGPU ([GRANITE.md](GRANITE.md), [survey](docs/model-survey.md))
 - [x] Liquid LFM3 text architecture on CPU and WebGPU, native and browser, tested on fixtures; the official weights, which have a revenue-limited license, were not run ([LFM3.md](LFM3.md))
 - [x] Nanbeige 4.3 architecture on CPU and WebGPU, native and browser, tested on fixtures; the official 3B weights were not run ([survey](docs/model-survey.md))
 - [x] Native iOS/macOS FlareKit with model caching and Qwen3 CPU inference (#544)
