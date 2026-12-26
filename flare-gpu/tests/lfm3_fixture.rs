@@ -141,7 +141,7 @@ fn error_after(backend: &WebGpuBackend, change: impl Fn(&mut GpuGraph<'_>)) -> f
     assert!(backend.upload_graph(&graph));
     let mut logits = Vec::new();
     for (i, part) in case.prompt.chunks(7).enumerate() {
-        let input = arch.gpu_input(part);
+        let input = arch.gpu_input(part).unwrap();
         logits = backend.forward_graph_gpu(&input, 7 * i).unwrap().unwrap();
     }
     max_error(&logits, &case.steps[0].1)

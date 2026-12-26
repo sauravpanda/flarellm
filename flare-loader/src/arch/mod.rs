@@ -108,7 +108,12 @@ pub(crate) fn state_bytes(gguf: &GgufFile, tokens: u64) -> Result<Option<u64>, G
 pub(crate) fn supports_webgpu(gguf: &GgufFile) -> bool {
     matches!(
         gguf.architecture(),
-        Some(lfm3::ARCHITECTURE | nanbeige::ARCHITECTURE | qwen35::ARCHITECTURE)
+        Some(
+            gemma4::ARCHITECTURE
+                | lfm3::ARCHITECTURE
+                | nanbeige::ARCHITECTURE
+                | qwen35::ARCHITECTURE
+        )
     )
 }
 

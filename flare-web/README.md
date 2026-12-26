@@ -169,7 +169,7 @@ offline, then runs init → load → generate. The page and the SDK modules come
 from a service worker, and the WASM, tokenizer and model from the SDK cache. It
 asserts that no request reached the network.
 
-Gemma 4 E2B (experimental, CPU only) keeps reading its stored file while it runs.
+Gemma 4 E2B (experimental, CPU and WebGPU) keeps reading its stored file while it runs.
 It needs `cache: true` and OPFS; without them `loadModel` rejects before the
 download (`requiresStoredFile` in the `inspectModel` report). If the stored file
 is deleted while the model is loaded, the next request rejects.

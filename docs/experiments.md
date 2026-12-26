@@ -650,7 +650,7 @@ almost equally likely, so tiny rounding differences decide.
 | Qwen3.5 0.8B | 255 of 255 | 141 of 144 |
 | LFM3 1.7B | 276 of 277 | 156 of 159 |
 | Nanbeige 4.3 3B | 259 of 260 | 281 of 282 |
-| Gemma 4 E2B | not supported | 215 of 217, the same with the old and new code |
+| Gemma 4 E2B | not supported then; now 267 of 267 | 215 of 217, the same with the old and new code |
 
 We compare like with like because llama.cpp rounds more on the CPU than on the GPU. Our GPU
 answers against its CPU differ a little more often: the widest near-tie there is 0.20 in

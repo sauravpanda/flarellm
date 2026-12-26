@@ -19,10 +19,13 @@ mod tokenizer;
 pub use chat::format_gemma4;
 pub use tokenizer::{Gemma4Tokenizer, Gemma4Vocab, GEMMA4_END_TOKENS};
 
+use std::f32::consts::FRAC_1_SQRT_2;
+
+use crate::arch::gpu::{GpuAttention, GpuGraph, GpuLastToken, GpuMatrix, GpuOp};
 use crate::arch::ArchGraph;
 use crate::error::ModelError;
 use crate::model::{
-    raw_weight_cpu_dispatchable, ComputeBackend, CpuBackend, RawWeight, WeightFormat,
+    raw_weight_cpu_dispatchable, ComputeBackend, CpuBackend, GpuOutputHead, RawWeight, WeightFormat,
 };
 
 /// Tokens evaluated together. Longer inputs are split, which bounds scratch
@@ -94,6 +97,17 @@ impl Matrix {
             )));
         }
         Ok(())
+    }
+
+    fn for_gpu(&self) -> GpuMatrix<'_> {
+        match self {
+            Self::Dense { data, rows, cols } => GpuMatrix::Dense {
+                data,
+                rows: *rows,
+                cols: *cols,
+            },
+            Self::Packed(raw) => GpuMatrix::Packed(raw),
+        }
     }
 
     /// Multiply each of the `batch` rows of `input`; returns `[batch][rows]`.
@@ -336,6 +350,11 @@ pub struct Gemma4Model {
     caches: Vec<LayerCache>,
     freqs_sliding: Vec<f64>,
     freqs_global: Vec<f64>,
+    /// The two tables above for a GPU, which has no f64.
+    freqs_sliding_f32: Vec<f32>,
+    freqs_global_f32: Vec<f32>,
+    /// Weights of a norm without any, for the longer head.
+    ones: Vec<f32>,
     position: usize,
     /// End of the furthest position written since the last reset. A cache has
     /// overwritten everything older than this minus its capacity.
@@ -355,12 +374,16 @@ impl Gemma4Model {
                 .collect()
         };
         let freqs_sliding = freqs(config.rope_theta_sliding, config.head_dim_sliding);
-        let freqs_global = freqs(config.rope_theta_global, config.head_dim_global)
+        let freqs_global: Vec<f64> = freqs(config.rope_theta_global, config.head_dim_global)
             .into_iter()
             .zip(&weights.rope_factors)
             .map(|(freq, &factor)| freq / f64::from(factor))
             .collect();
+        let to_f32 = |freqs: &[f64]| freqs.iter().map(|&f| f as f32).collect();
         Ok(Self {
+            freqs_sliding_f32: to_f32(&freqs_sliding),
+            freqs_global_f32: to_f32(&freqs_global),
+            ones: vec![1.0; config.head_dim_sliding.max(config.head_dim_global)],
             config,
             weights,
             caches: Vec::new(),
@@ -391,10 +414,8 @@ impl Gemma4Model {
         let (config, weights) = (&self.config, &self.weights);
         let (dim, eps) = (config.hidden_dim, config.rms_norm_eps);
         let mut hidden = vec![0.0; tokens.len() * dim];
-        let scale = (dim as f32).sqrt();
         for (&token, row) in tokens.iter().zip(hidden.chunks_exact_mut(dim)) {
-            weights.token_embedding.row_into(token as usize, row)?;
-            row.iter_mut().for_each(|v| *v *= scale);
+            scaled_row(&*weights.token_embedding, token, row)?;
         }
         let mut per_layer = self.per_layer_inputs(tokens, &hidden)?;
         let mut start = self.position;
@@ -492,13 +513,10 @@ impl Gemma4Model {
             config.rms_norm_eps,
         );
         let mut row = vec![0.0; config.num_layers() * width];
-        let table_scale = (width as f32).sqrt();
         for (&token, out) in tokens.iter().zip(out.chunks_exact_mut(row.len())) {
-            weights
-                .per_layer_embedding
-                .row_into(token as usize, &mut row)?;
+            per_layer_row(&*weights.per_layer_embedding, token, width, &mut row)?;
             for (o, &r) in out.iter_mut().zip(&row) {
-                *o = (*o + r * table_scale) * std::f32::consts::FRAC_1_SQRT_2;
+                *o = (*o + r) * FRAC_1_SQRT_2;
             }
         }
         Ok(out)
@@ -589,6 +607,215 @@ impl ArchGraph for Gemma4Model {
         let values = |c: &LayerCache| (c.keys.len() + c.values.len()) as u64;
         self.caches.iter().map(values).sum::<u64>() * size_of::<f32>() as u64
     }
+
+    /// A row holds the scaled token embedding, then the token's row of the
+    /// per-layer table.
+    fn gpu_input(&self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        let (config, weights) = (&self.config, &self.weights);
+        let (dim, width) = (config.hidden_dim, config.per_layer_dim);
+        let row = dim + config.num_layers() * width;
+        let mut input = vec![0.0; tokens.len() * row];
+        for (&token, row) in tokens.iter().zip(input.chunks_exact_mut(row)) {
+            let (hidden, per_layer) = row.split_at_mut(dim);
+            scaled_row(&*weights.token_embedding, token, hidden)?;
+            per_layer_row(&*weights.per_layer_embedding, token, width, per_layer)?;
+        }
+        Ok(input)
+    }
+
+    fn gpu_graph(&self) -> Option<GpuGraph<'_>> {
+        let (c, w) = (&self.config, &self.weights);
+        let (dim, width, eps) = (c.hidden_dim, c.per_layer_dim, c.rms_norm_eps);
+        let head = match &w.output {
+            Matrix::Packed(raw) => GpuOutputHead::Packed(raw),
+            Matrix::Dense { data, .. } => GpuOutputHead::F32(data),
+        };
+        let mut g = GpuGraph::new(dim, &w.output_norm, eps, head);
+        // Intermediate buffers, shared by all layers of the same shape; `x` is
+        // the residual stream.
+        let mut x = g.hidden;
+        let [normed, y] = [0; 2].map(|_| g.scratch(dim));
+        let [narrow_gate, narrow_input, narrow] = [0; 3].map(|_| g.scratch(width));
+        let mut shared = Vec::new();
+        let mut scratch = |g: &mut GpuGraph<'_>, name: &'static str, width: usize| {
+            let key = (name, width);
+            if let Some(&(_, id)) = shared.iter().find(|(k, _)| *k == key) {
+                return id;
+            }
+            let id = g.scratch(width);
+            shared.push((key, id));
+            id
+        };
+
+        // Split the input, and finish the per-layer rows as `per_layer_inputs`.
+        let table = c.num_layers() * width;
+        let input = g.scratch(dim + table);
+        g.input = input;
+        let [mut per_layer, spare] = [0; 2].map(|_| g.scratch(table));
+        for (output, offset) in [(x, 0), (spare, dim)] {
+            g.ops.push(GpuOp::Slice {
+                input,
+                output,
+                stride: dim + table,
+                offset,
+            });
+        }
+        let projected = scratch(&mut g, "projected", table);
+        g.mat_mul(w.per_layer_model_proj.for_gpu(), x, projected);
+        // The projection is not divided by sqrt(dim): a larger epsilon does the
+        // same to its normalized rows.
+        g.rms_norm(
+            &w.per_layer_proj_norm,
+            projected,
+            per_layer,
+            eps * dim as f32,
+        );
+        g.ops.push(GpuOp::AddScaled {
+            input: spare,
+            data: per_layer,
+            scale: FRAC_1_SQRT_2,
+        });
+
+        let freqs_sliding = g.vector(&self.freqs_sliding_f32);
+        let freqs_global = g.vector(&self.freqs_global_f32);
+        let mut states = Vec::with_capacity(c.num_kv_layers);
+        for (i, layer) in w.layers.iter().enumerate() {
+            if i == c.num_kv_layers {
+                // No later layer writes keys or values: as in `forward_batch`.
+                let last_x = g.scratch(dim);
+                g.last_token = Some(GpuLastToken {
+                    first_op: g.ops.len(),
+                    rows: vec![(x, last_x), (per_layer, spare)],
+                });
+                (x, per_layer) = (last_x, spare);
+                g.hidden = x;
+            }
+            let (head_dim, kv_heads) = (c.head_dim(i), c.num_kv_heads[i]);
+            let (q_dim, kv_dim) = (c.num_heads * head_dim, kv_heads * head_dim);
+            let (inv_freqs, window) = if c.sliding[i] {
+                (freqs_sliding, c.sliding_window.min(c.max_seq_len))
+            } else {
+                (freqs_global, c.max_seq_len)
+            };
+
+            // Attention.
+            g.rms_norm(&layer.attn_norm, x, normed, eps);
+            let q = scratch(&mut g, "q", q_dim);
+            let query = scratch(&mut g, "query", q_dim);
+            g.mat_mul(layer.wq.for_gpu(), normed, q);
+            g.rms_norm(&layer.q_norm, q, query, eps);
+            g.ops.push(GpuOp::Rope {
+                inv_freqs,
+                data: query,
+                head_dim,
+            });
+            if let Some(kv) = &layer.kv {
+                let projected = scratch(&mut g, "kv projected", kv_dim);
+                let kv_normed = scratch(&mut g, "kv normed", kv_dim);
+                let rows = GpuGraph::window_rows(window, c.max_seq_len);
+                let [keys, values] = [0; 2].map(|_| g.state(rows, kv_dim, true));
+                for (matrix, norm, state, rotated) in [
+                    (&kv.wk, &kv.k_norm[..], keys, true),
+                    (&kv.wv, &self.ones[..head_dim], values, false),
+                ] {
+                    g.mat_mul(matrix.for_gpu(), normed, projected);
+                    g.rms_norm(norm, projected, kv_normed, eps);
+                    if rotated {
+                        g.ops.push(GpuOp::Rope {
+                            inv_freqs,
+                            data: kv_normed,
+                            head_dim,
+                        });
+                    }
+                    g.ops.push(GpuOp::Append {
+                        input: kv_normed,
+                        state,
+                    });
+                }
+                states.push((keys, values));
+            }
+            let (keys, values) = states[c.kv_source(i)];
+            g.ops.push(GpuOp::Attention(GpuAttention {
+                query,
+                keys,
+                values,
+                // Free again, and as wide as the result.
+                output: q,
+                num_heads: c.num_heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                window,
+                scale: 1.0,
+            }));
+            g.mat_mul(layer.wo.for_gpu(), q, y);
+            g.rms_norm(&layer.post_attn_norm, y, normed, eps);
+            g.ops.push(GpuOp::Add {
+                input: normed,
+                data: x,
+            });
+
+            // Feed-forward.
+            g.rms_norm(&layer.ffn_norm, x, normed, eps);
+            let [gate, up, mixed] =
+                ["gate", "up", "mixed"].map(|name| scratch(&mut g, name, c.ffn_dims[i]));
+            g.mat_mul(layer.w_gate.for_gpu(), normed, gate);
+            g.mat_mul(layer.w_up.for_gpu(), normed, up);
+            g.ops.push(GpuOp::GeluMul {
+                gate,
+                up,
+                output: mixed,
+            });
+            g.mat_mul(layer.w_down.for_gpu(), mixed, y);
+            g.rms_norm(&layer.post_ffn_norm, y, normed, eps);
+            g.ops.push(GpuOp::Add {
+                input: normed,
+                data: x,
+            });
+
+            // Per-layer input.
+            g.mat_mul(layer.per_layer_gate.for_gpu(), x, narrow_gate);
+            g.ops.push(GpuOp::Slice {
+                input: per_layer,
+                output: narrow_input,
+                stride: table,
+                offset: i * width,
+            });
+            g.ops.push(GpuOp::GeluMul {
+                gate: narrow_gate,
+                up: narrow_input,
+                output: narrow,
+            });
+            g.mat_mul(layer.per_layer_proj.for_gpu(), narrow, y);
+            g.rms_norm(&layer.per_layer_post_norm, y, normed, eps);
+            g.ops.push(GpuOp::AddScaled {
+                input: normed,
+                data: x,
+                scale: layer.output_scale,
+            });
+        }
+        Some(g)
+    }
+}
+
+/// A token embedding times the square root of its length.
+fn scaled_row(table: &dyn RowTable, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
+    table.row_into(token as usize, out)?;
+    let scale = (out.len() as f32).sqrt();
+    out.iter_mut().for_each(|v| *v *= scale);
+    Ok(())
+}
+
+/// The token's rows of all layers, each `width` long and times its square root.
+fn per_layer_row(
+    table: &dyn RowTable,
+    token: u32,
+    width: usize,
+    out: &mut [f32],
+) -> Result<(), ModelError> {
+    table.row_into(token as usize, out)?;
+    let scale = (width as f32).sqrt();
+    out.iter_mut().for_each(|v| *v *= scale);
+    Ok(())
 }
 
 impl LayerCache {

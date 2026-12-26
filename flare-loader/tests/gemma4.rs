@@ -348,6 +348,21 @@ fn a_model_loaded_one_tensor_at_a_time_equals_the_mapped_one() {
 }
 
 #[test]
+fn a_failed_file_read_is_an_error_for_a_gpu_too() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let model = load_streamed(fail.clone()).unwrap();
+    let graph = model.weights().graph.as_ref().unwrap();
+    // A row is the token's embedding and its row of the per-layer table.
+    let width = graph.gpu_graph().unwrap().scratch;
+    let input = graph.gpu_input(&[3, 4]).unwrap();
+    assert!(width.contains(&(input.len() / 2)));
+    assert_eq!(graph.gpu_input(&[4]).unwrap(), input[input.len() / 2..]);
+    fail.store(true, Ordering::Relaxed);
+    let error = graph.gpu_input(&[3]).unwrap_err();
+    assert!(matches!(&error, ModelError::WeightRead(e) if e.contains("gone")));
+}
+
+#[test]
 fn a_failed_file_read_is_an_error_and_leaves_a_usable_model() {
     let fail = Arc::new(AtomicBool::new(false));
     let mut model = load_streamed(fail.clone()).unwrap();

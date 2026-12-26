@@ -99,7 +99,7 @@ try {
   });
   // The timeout also bounds a stuck worker or WASM request.
   await page.evaluate(options => { window.runCI(options); }, { gpu, originalTokenizer: Boolean(originalTokenizer) && !qwen, browser: browserName });
-  await page.waitForFunction(() => window.ciValidation, null, { timeout: 180000 });
+  await page.waitForFunction(() => window.ciValidation, null, { timeout: gpu && !systemGpu ? 300000 : 180000 });
   report.result = await page.evaluate(() => window.ciValidation);
   assert(report.result.passed, JSON.stringify(report.result.error));
   if (realModel) {

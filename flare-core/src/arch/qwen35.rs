@@ -511,8 +511,8 @@ impl ArchGraph for Qwen35Model {
         (floats * size_of::<f32>()) as u64
     }
 
-    fn gpu_input(&self, tokens: &[u32]) -> Vec<f32> {
-        self.embed(tokens)
+    fn gpu_input(&self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+        Ok(self.embed(tokens))
     }
 
     fn gpu_graph(&self) -> Option<GpuGraph<'_>> {

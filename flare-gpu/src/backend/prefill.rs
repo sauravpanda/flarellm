@@ -51,6 +51,7 @@ macro_rules! matmul_kernels {
     };
 }
 const MATMUL_Q8_0: MatmulKernels = matmul_kernels!("q8_0");
+const MATMUL_Q4_0: MatmulKernels = matmul_kernels!("q4_0");
 const MATMUL_Q4K: MatmulKernels = matmul_kernels!("q4k");
 const MATMUL_Q6K: MatmulKernels = matmul_kernels!("q6k");
 
@@ -427,6 +428,7 @@ impl WebGpuBackend {
         let rows = weight.num_rows as u32;
         let tiled = match weight.format {
             WeightFormat::Q8_0 => Some(MATMUL_Q8_0),
+            WeightFormat::Q4_0 => Some(MATMUL_Q4_0),
             WeightFormat::Q4K => Some(MATMUL_Q4K),
             WeightFormat::Q6K => Some(MATMUL_Q6K),
             _ => None,
@@ -539,7 +541,7 @@ mod tests {
             ("attention f32", ATTENTION_F32_SHADER),
             ("attention f16", ATTENTION_F16_SHADER),
         ];
-        let matmuls = [MATMUL_Q8_0, MATMUL_Q4K, MATMUL_Q6K];
+        let matmuls = [MATMUL_Q8_0, MATMUL_Q4_0, MATMUL_Q4K, MATMUL_Q6K];
         for (name, source) in others.into_iter().chain(matmuls.into_iter().flatten()) {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
@@ -602,8 +604,9 @@ mod tests {
             state >> 24
         };
         // Block size, and the offsets of its f16 scales.
-        let formats: [(WeightFormat, usize, &[usize]); 3] = [
+        let formats: [(WeightFormat, usize, &[usize]); 4] = [
             (WeightFormat::Q8_0, 34, &[0]),
+            (WeightFormat::Q4_0, 18, &[0]),
             (WeightFormat::Q4K, 144, &[0, 2]),
             (WeightFormat::Q6K, 210, &[208]),
         ];

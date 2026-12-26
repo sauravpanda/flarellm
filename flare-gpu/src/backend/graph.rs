@@ -5,8 +5,8 @@
 //! in `prefill.rs`, whose kernels it reuses. State stays in GPU buffers.
 
 use flare_core::arch::gpu::{
-    GpuAttention, GpuGatedDeltaNet, GpuGraph, GpuMatrix, GpuOp, GpuStateBuffer, ScratchId,
-    GPU_MAX_BATCH,
+    GpuAttention, GpuGatedDeltaNet, GpuGraph, GpuLastToken, GpuMatrix, GpuOp, GpuStateBuffer,
+    ScratchId, GPU_MAX_BATCH,
 };
 
 use super::prefill::TOKEN_GROUP;
@@ -14,6 +14,8 @@ use super::*;
 
 const ROPE_PAIRS_SHADER: &str = include_str!("../../shaders/graph/rope_pairs.wgsl");
 const SIGMOID_GATE_SHADER: &str = include_str!("../../shaders/graph/sigmoid_gate.wgsl");
+const GELU_MUL_SHADER: &str = include_str!("../../shaders/graph/gelu_mul.wgsl");
+const ADD_SCALED_SHADER: &str = include_str!("../../shaders/graph/add_scaled.wgsl");
 const SLICE_SHADER: &str = include_str!("../../shaders/graph/slice.wgsl");
 const CAUSAL_CONV_SHADER: &str = include_str!("../../shaders/graph/causal_conv.wgsl");
 const CAUSAL_CONV_SAVE_SHADER: &str = include_str!("../../shaders/graph/causal_conv_save.wgsl");
@@ -73,6 +75,7 @@ pub(super) struct ResidentGraph {
     state: Vec<State>,
     scratch: Vec<usize>,
     ops: Vec<GpuOp>,
+    last_token: Option<GpuLastToken>,
     input: ScratchId,
     hidden: ScratchId,
     output_norm_eps: f32,
@@ -145,8 +148,10 @@ fn check_graph(graph: &GpuGraph<'_>, limits: &wgpu::Limits) -> Result<(), String
                 let pieces = graph.scratch[input.0] / graph.vectors[weight.0].len();
                 pieces * GPU_MAX_BATCH <= MAX_WORKGROUPS
             }
-            GpuOp::Attention(GpuAttention { head_dim, .. })
-            | GpuOp::GatedDeltaNet(GpuGatedDeltaNet { head_dim, .. }) => {
+            GpuOp::Attention(GpuAttention { head_dim, .. }) => {
+                head_dim.is_multiple_of(4) && head_dim <= 512
+            }
+            GpuOp::GatedDeltaNet(GpuGatedDeltaNet { head_dim, .. }) => {
                 head_dim.is_multiple_of(4) && head_dim <= 256
             }
             _ => true,
@@ -189,6 +194,7 @@ impl WebGpuBackend {
             state: graph.state.iter().map(state).collect(),
             scratch: graph.scratch.clone(),
             ops: graph.ops.clone(),
+            last_token: graph.last_token.clone(),
             input: graph.input,
             hidden: graph.hidden,
             output_norm_eps: graph.output_norm_eps,
@@ -244,7 +250,7 @@ impl WebGpuBackend {
         let staging = self.pool.get_staging(&self.device, logits_size);
 
         for (index, rows) in input.chunks(GPU_MAX_BATCH * width).enumerate() {
-            let batch = Batch {
+            let mut batch = Batch {
                 graph,
                 scratch,
                 start: start + index * GPU_MAX_BATCH,
@@ -261,16 +267,37 @@ impl WebGpuBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("graph_gpu"),
                 });
-            {
+            let mut record = |encoder: &mut wgpu::CommandEncoder, batch: &Batch<'_>, ops| {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("graph"),
                     timestamp_writes: None,
                 });
-                for op in &graph.ops {
-                    self.record_graph_op(&mut pass, &mut arena, &batch, op);
+                for op in ops {
+                    self.record_graph_op(&mut pass, &mut arena, batch, op);
                 }
-            }
+            };
+            let (every_token, last_token) = match &graph.last_token {
+                Some(last) => graph.ops.split_at(last.first_op),
+                None => (&graph.ops[..], &[][..]),
+            };
+            record(&mut encoder, &batch, every_token);
             if index * GPU_MAX_BATCH + batch.tokens == tokens {
+                if let Some(last) = &graph.last_token {
+                    let row = batch.tokens - 1;
+                    for &(from, to) in &last.rows {
+                        let bytes = (batch.width(from) * 4) as u64;
+                        encoder.copy_buffer_to_buffer(
+                            batch.buffer(from),
+                            row as u64 * bytes,
+                            batch.buffer(to),
+                            0,
+                            bytes,
+                        );
+                    }
+                    batch.start += row;
+                    batch.tokens = 1;
+                    record(&mut encoder, &batch, last_token);
+                }
                 let row_bytes = (weights.dim * 4) as u64;
                 encoder.copy_buffer_to_buffer(
                     batch.buffer(graph.hidden),
@@ -460,6 +487,30 @@ impl WebGpuBackend {
                 let size = b.tokens * b.width(output);
                 let [gate, up, output] = [gate, up, output].map(|id| b.buffer(id));
                 self.dispatch_silu_mul(pass, arena, gate, up, output, size);
+            }
+            GpuOp::GeluMul { gate, up, output } => {
+                let size = (b.tokens * b.width(output)) as u32;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_gelu_mul", GELU_MUL_SHADER, "graph_gelu_mul"),
+                    &Self::standard_layout(),
+                    &[gate, up, output].map(|id| b.buffer(id).as_entire_buffer_binding()),
+                    &[size],
+                    [size.div_ceil(256), 1],
+                );
+            }
+            GpuOp::AddScaled { input, data, scale } => {
+                let size = (b.tokens * b.width(data)) as u32;
+                self.dispatch_kernel(
+                    pass,
+                    arena,
+                    ("graph_add_scaled", ADD_SCALED_SHADER, "graph_add_scaled"),
+                    &Self::single_input_layout(),
+                    &[input, data].map(|id| b.buffer(id).as_entire_buffer_binding()),
+                    &[size, scale.to_bits()],
+                    [size.div_ceil(256), 1],
+                );
             }
             GpuOp::Add { input, data } => {
                 let size = b.tokens * b.width(data);
@@ -748,6 +799,8 @@ mod tests {
         let others = [
             ("rope pairs", ROPE_PAIRS_SHADER),
             ("sigmoid gate", SIGMOID_GATE_SHADER),
+            ("gelu mul", GELU_MUL_SHADER),
+            ("add scaled", ADD_SCALED_SHADER),
             ("slice", SLICE_SHADER),
             ("causal conv", CAUSAL_CONV_SHADER),
             ("causal conv save", CAUSAL_CONV_SAVE_SHADER),

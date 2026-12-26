@@ -11,6 +11,7 @@ on:
       - 'flare-gpu/**'
       - 'flare-loader/src/quantize.rs'
       - 'flare-loader/src/rope_layout.rs'
+      - 'flare-loader/tests/fixtures/gemma4/**'
       - 'flare-loader/tests/fixtures/granite/**'
       - 'flare-loader/tests/fixtures/lfm3/**'
       - 'flare-loader/tests/fixtures/nanbeige/**'
