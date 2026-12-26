@@ -33,10 +33,10 @@ code but no reference tests.
 |---|---|---|---|---|---|---|---|
 | **IBM Granite 4.2** (`ibm-granite/granite-4.2-3b-GGUF`, official) | 2026-08 | 3B (40 layers, 2560 wide, GQA 40/8, head 64) | Apache-2.0 | `granite` | Llama graph plus `attention.scale` = 1/head_dim (not 1/√head_dim). Embedding, residual and logit multipliers are all 1.0. RoPE base 1e7, untied head, ChatML tokens with an empty `<think></think>` generation prompt, lone GPT-2 ByteLevel tokenizer | Unsupported architecture | **Small changes (done, see below)** |
 | Qwen3.5 (`unsloth/Qwen3.5-0.8B-GGUF`; no official GGUF) | 2026-02/03 | 0.8B, 2B, 4B | Apache-2.0 | `qwen35` | Hybrid Gated DeltaNet (3 linear-attention : 1 gated full-attention), conv1d, output-gated attention, partial interleaved M-RoPE, MTP layer, multimodal wrapper | Unsupported architecture | **New ops: text on CPU and WebGPU done, see below** |
-| Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also tensor type 30, BF16, which Flare has decoded since #578) | New ops (**E2B text on CPU done, real weights unverified, see below**) |
+| Gemma 4 E2B / E4B (`ggml-org/gemma-4-E2B-it-GGUF`) | 2026-03/04 | E2B (~5 GB Q8_0), E4B | Apache-2.0 | `gemma4` | Per-layer embeddings (an extra projection table), 4:1 sliding-window/global attention, cross-layer KV sharing, partial RoPE on global layers, QK-norm, soft-capping, 262k vocabulary, audio/vision | Unsupported (also tensor type 30, BF16, which Flare has decoded since #578) | New ops (**E2B text on CPU done, see below**) |
 | NVIDIA Nemotron 3.5 Bolt E2B (`…-E2B-2GB`, GGUF only) | 2026-11 | E2B | OpenMDW-1.1 | `gemma4` | Gemma 4 derivative, same as above | Unsupported | New ops |
-| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | Fixture verified on CPU and WebGPU; official weights not run; restrictive license |
-| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop. **Fixture verified on CPU and WebGPU; official weights not run** |
+| Liquid LFM3 (`LiquidAI/LFM3-1.7B-GGUF`) | 2026-10 | 1.7B | LFM Open License (revenue threshold) | `lfm3` | Short-convolution layers interleaved with full and sliding attention, partial RoPE, sandwich norm | Unsupported | Verified on CPU and WebGPU, with the official weights in Chromium; restrictive license |
+| Nanbeige 4.3 (`Nanbeige/Nanbeige4.3-3B-GGUF`) | 2026-12 | 3B (22 layers looped twice) | Apache-2.0 | `nanbeige` | Looped transformer (`num_loops` = 2 reuses every layer), 166k SentencePiece vocabulary, RoPE base 1.2e8 | Unsupported | Moderate: layer looping plus a second KV set per loop. **Verified on CPU and WebGPU, with the official weights in Chromium** |
 | Microsoft Aion 1.0 Instruct (no official GGUF) | 2026-11 | 2.3B | MIT | (custom `aion_instruct`) | Mixed sliding (2048) and full attention, YaRN on global layers only, 200k vocabulary | Not inspected (no GGUF) | New ops (sliding window, YaRN) |
 | AllenAI olmicro (base only) | 2026-11 | 2.7B | Apache-2.0 | (custom `olmicro`) | Linear-attention layers 4:1, embedding norm | Not inspected (no GGUF) | New ops |
 | SmolLM3 (`ggml-org/SmolLM3-3B-GGUF`) | 2025-07 (baseline) | 3B | Apache-2.0 | `smollm3` | Llama graph with NoPE every fourth layer, `/think` template | Unsupported | Small changes |
@@ -72,16 +72,16 @@ available to evaluate.
    is implemented** on CPU and WebGPU; see
    [what was verified](#qwen35-what-was-verified).
 4. **Defer:** Gemma 4 E4B (untested), Aion and olmicro (no GGUF yet).
-5. **LFM3 1.7B: architecture implemented on CPU and WebGPU, official weights not
-   run.**
+5. **LFM3 1.7B: implemented on CPU and WebGPU, official Q4_K_M verified in
+   Chromium.**
    Random F32 and Q8_0 fixtures match llama.cpp natively and in the browser, and
    the official file headers and tokenizer were checked. The
    weights are under the LFM Open License v1.0, whose commercial use is limited
    by revenue, so the demo does not offer the model. See [LFM3.md](../LFM3.md).
-6. **Nanbeige 4.3 3B: architecture implemented on CPU and WebGPU, official
-   weights not run.** See below.
-7. **Gemma 4 E2B: native and WASM CPU, text only, official weights not run.**
-   Checked against llama.cpp on small untrained fixtures. The browser accepts
+6. **Nanbeige 4.3 3B: implemented on CPU and WebGPU, official Q4_K_M verified in
+   Chromium.** See below.
+7. **Gemma 4 E2B: native and WASM CPU, text only, official Q4_0 verified in
+   Chromium.** Also checked against llama.cpp on small untrained fixtures. The browser accepts
    only the official Q4_0 layout ([below](#gemma-4-e2b-in-the-browser)).
 
 ## Nanbeige 4.3: what was verified
@@ -103,13 +103,17 @@ Verified:
   fresh one.
 - Token IDs match Hugging Face for 24 texts, including non-ASCII ones, and for
   5 chat prompts. The real header and full vocabulary were checked locally.
+- The official Q4_K_M file in Chromium on an M1 Max: on WebGPU 259 of 260 compared
+  tokens match llama.cpp on Metal, and on the CPU 281 of 282 match llama.cpp's CPU.
+  Both differences are near-ties (gaps of 0.03 and 0.05). It writes 16 tokens per second
+  on the GPU and 1.7 on the CPU, where the first word takes 30 seconds, so it needs the
+  GPU in practice ([experiment 19](experiments.md#19-four-more-released-models-in-the-browser)).
 
 Not verified:
 
-- **The real weights**, natively or in a browser. The 2.8 GB file was not
-  downloaded. An opt-in test compares it with llama.cpp when it is available
+- The real weights natively. An opt-in test compares them with llama.cpp
   ([instructions](../flare-loader/tests/fixtures/nanbeige/README.md)).
-- Speed, thinking mode and tool calls.
+- Thinking mode and tool calls.
 
 Memory for the official Q4_K_M file (2,793,675,360 bytes), estimated by
 preflight from its real header:
@@ -125,10 +129,10 @@ preflight from its real header:
 The browser loads one tensor at a time, so this is under the 4 GiB WASM limit.
 The SDK accepts contexts up to 2048 tokens and rejects longer ones with
 `MODEL_TOO_LARGE` before the download. The estimate leaves out allocator
-overhead, and the download needs another 2.8 GB outside WASM, so whether a
-real browser tab can hold the model is unknown. With WebGPU the weights are also
-in GPU memory, while the copy in WASM memory stays. Nothing of the official size
-was run on a GPU.
+overhead, and the download needs another 2.8 GB outside WASM. In Chromium with a
+1,024-token context the model used 3.29 GB of WASM memory on the CPU and 3.69 GB with
+WebGPU, which is close to the 4 GiB limit. With WebGPU the weights are also
+in GPU memory, while the copy in WASM memory stays.
 
 The trained context is 524,288 tokens, which would need 189 GB for keys and
 values. A GPU buffer cannot hold that, so a native host that asks for it gets the
@@ -156,8 +160,13 @@ original.
 
 ## Gemma 4 E2B in the browser
 
-Tensor sizes come from the headers (first 24 MiB) of the published files. No
-weights were downloaded.
+The official Q4_0 file runs in Chromium on an M1 Max: 215 of 217 compared tokens match
+llama.cpp's CPU, and the other two are near-ties (gaps of 0.04 or less). It used 1.70 GB of
+WASM memory with a 1,024-token context, reloads from its stored file, and writes 5.3 tokens per
+second on the CPU, with 6.7 seconds to the first word of a 128-token prompt
+([experiment 19](experiments.md#19-four-more-released-models-in-the-browser)).
+
+Tensor sizes below come from the headers (first 24 MiB) of the published files.
 
 | File | Tensor bytes | Token embedding | Per-layer table | Layers |
 |---|---|---|---|---|
@@ -187,8 +196,7 @@ So the per-layer table stays outside WASM memory:
 
 - **The browser reads one row (5,040 bytes) per token** from the file that the SDK
   stored in OPFS. For the official Q4_0 file preflight then estimates a WASM peak of
-  1.9 GiB, at 512 and at 4096 tokens. This is an estimate, not a measurement, and it
-  leaves out the 262,144-token vocabulary with its 514,906 merge rules.
+  1.9 GiB, at 512 and at 4096 tokens. The estimate leaves out the 262,144-token vocabulary with its 514,906 merge rules.
 - **It needs `cache: true` and OPFS.** Without them the SDK refuses before the
   download. A row that cannot be read, for example because the stored file was
   deleted, rejects the request and never produces a token.
@@ -197,8 +205,8 @@ So the per-layer table stays outside WASM memory:
   WASM allocation cannot exceed 2 GiB, so a Q8_0 per-layer table (2.5 GB) could not
   be held in one piece in any case.
 - **Checked with a small untrained fixture**, against the same llama.cpp logits as
-  the native test, in Chromium, Firefox and WebKit. Official weights, real memory use
-  and speed are unknown.
+  the native test, in Chromium, Firefox and WebKit. The official weights were run
+  in Chromium only.
 
 ## Qwen3.5: what was verified
 
@@ -215,8 +223,13 @@ Formulas and tensor names follow llama.cpp
 | Preflight and embedded tokenizer | Headers of `unsloth/Qwen3.5-0.8B-GGUF` Q8_0 and Q4_K_M, without weights | Accepted as experimental |
 | Malformed files | Wrong metadata, shapes, formats, truncation and random header damage | Errors, no panics |
 
-**Not verified:** any trained Qwen3.5 model, so neither its answers nor its real
-memory use or speed. The 2B size was checked only by reading its configuration,
+The released 0.8B model (`unsloth` Q8_0) was run in Chromium on an M1 Max. On WebGPU all
+255 tokens match llama.cpp on Metal. On the CPU 141 of 144 compared tokens match
+llama.cpp's CPU, and the other three are near-ties (gaps of 0.05 or less). It writes 71
+tokens per second on the GPU and 18 on the CPU
+([experiment 19](experiments.md#19-four-more-released-models-in-the-browser)).
+
+**Not verified:** the released weights natively, or as Q4_K_M. The 2B size was checked only by reading its configuration,
 which differs from 0.8B in width. The 4B size and larger ones were not looked at.
 
 Notes for later work:

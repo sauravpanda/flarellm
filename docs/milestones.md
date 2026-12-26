@@ -16,7 +16,7 @@ one npm package, and can trust what we say about its speed and answers.
 | **Now: launch-ready** | A demo that starts quickly on a small model, and an npm package proven in a real browser | 1, 5 | In progress |
 | **Now: evidence** | Speed claims backed by repeated tests, then a clean baseline | 1, [experiments](experiments.md) | In progress |
 | **Next: faster first word** | Prompts read on the GPU in the browser | 4 | Works; needs the clean baseline |
-| **Now: wider reach** | Newer small models, on the GPU where possible | [Next work items](#next-work-items) | Granite 4.2 3B proven in Chromium; four models still need their real weights run |
+| **Now: wider reach** | Newer small models, on the GPU where possible | [Next work items](#next-work-items) | All five new models proven in Chromium with their real weights; not yet on other hardware |
 | **Later: native engine** | Sampling, JSON and tools for apps that embed Flare | [Proposed](#proposed-needs-owner-approval) | Needs approval |
 
 **Why this order.** The demo is the first thing a new user sees, and until now its only
@@ -76,8 +76,8 @@ before download, on every backend.
   - [ ] Q4_0 passes the same browser test, or stays refused by owner decision.
 - **Depends on:** nothing. The 4-bit block layouts (#568, #571) and tensor type
   IDs (#578) are fixed.
-- **Risks:** Q4_0 and Q4_1 kernels are scalar on WASM, so they may run but
-  be slow. No full 4-bit model has been run on a GPU.
+- **Risks:** the Q4_1 kernel is scalar on WASM, so it may run but
+  be slow.
 - **Owner only:** decide whether [#529] (external author) is approved work.
 
 ## 3. Live, fast multi-turn chat
@@ -177,29 +177,29 @@ No issue by the owner covers these.
    approval and Q/K/V biases on the GPU. `flare-gpu/`, `flare-core/src/model.rs`.
 5. **Qwen3.5 (L).** The next browser-sized architecture according to the
    [survey](model-survey.md). The CPU and WebGPU paths are implemented and
-   fixture-tested. Left: a comparison on a trained model.
+   checked with the released 0.8B weights in Chromium.
 
 ## Next work items
 
-Re-ranked on 2026-12-25, after GPU prompt processing was merged ([#592]).
+Re-ranked on 2026-12-25, after the real weights of all five new models were run.
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Prove the other new models with their real weights | None | M | Granite 4.2 3B is done. The other four have only been tested as tiny random models. The downloads (0.8 to 2.8 GB each) need the owner's OK | Each answers in Chromium and matches llama.cpp, with memory and speed recorded |
-| 2 | Release 0.6.0 | [#532] | S | npm still has 0.5.0, without the new models or the halved memory use | Published after item 1 has covered at least one new model; needs the owner's OK |
-| 3 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+| 1 | Release 0.6.1 | [#532] | S | npm has 0.6.0, where Gemma 4 writes about one token per second. The new kernel makes it 4.4× faster | Published; needs the owner's OK |
+| 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+| 3 | Gemma 4 on WebGPU | None | L | It is the only new model without the GPU, where the other four write 4× to 11× faster | Matches llama.cpp in Chromium, with speed recorded |
 
 Where the new models run. "Tested" means that a small test model matches llama.cpp:
 
 | Model | Native CPU | Browser CPU | WebGPU | Real weights run |
 |---|---|---|---|---|
 | Granite 4.2 3B | Tested | Tested | Tested | Yes: native (Q8_0) and Chromium, CPU and GPU (Q4_K_M) |
-| Qwen3.5 0.8B, 2B | Tested | Tested | Tested | No |
-| LFM3 1.7B | Tested | Tested | Tested | No |
-| Nanbeige 4.3 3B | Tested | Tested | Tested | No |
-| Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Refused | No |
+| Qwen3.5 0.8B, 2B | Tested | Tested | Tested | Yes: 0.8B Q8_0 in Chromium, CPU and GPU |
+| LFM3 1.7B | Tested | Tested | Tested | Yes: Q4_K_M in Chromium, CPU and GPU |
+| Nanbeige 4.3 3B | Tested | Tested | Tested | Yes: Q4_K_M in Chromium, CPU (slow) and GPU |
+| Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Refused | Yes: Q4_0 in Chromium, CPU |
 
-0.5.0 was published on 2026-12-25; a clean install answered in Chromium. Item 3 finishes milestones 1 and 4. Qwen3 on the GPU, the
+0.6.0 was published on 2026-12-25; a clean install answered in Chromium. Item 2 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
@@ -221,6 +221,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | Reused bind groups | Can the GPU skip repeated setup? | Done: decode 1.21× (SmolLM2) and 1.13× (Qwen3) faster, ten rounds. SmolLM2 now decodes 1.31× faster on the GPU than on the CPU |
 | GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | Done: at every length tried. Qwen3 10.8× at 16 tokens to 21× at 256; SmolLM2 4.2× to 11× |
 | 4-bit in a page | Do the Node results hold in Chromium? | Done: yes. Q4_K_M decodes at 0.81× of Q8_0 on the CPU and 0.86× on the GPU, with a third less memory; on the GPU its first token is 1.31× sooner |
+| Q4_0 in WASM | Does a SIMD kernel make Gemma 4 usable on the CPU? | Done: first token 4.9× sooner, decode 4.4× faster, ten rounds |
 | Reuse in a page | Does the Node result hold in Chromium? | Done: yes. First token 5.7× to 19× sooner on the CPU, 3.3× to 9.3× on the GPU |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436
