@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Gemma 4 E2B is about 4.4× faster in the browser: Q4_0 weights now have a WASM SIMD
+  kernel. On an M1 Max it writes 5.3 tokens per second, and the first word of a 128-token
+  prompt takes 6.7 s instead of 32.
+- The released Qwen3.5 0.8B, LFM3 1.7B, Nanbeige 4.3 3B and Gemma 4 E2B weights were run in
+  Chromium. They match llama.cpp except for near-ties, and preflight messages say so
+  ([experiment 19](docs/experiments.md#19-four-more-released-models-in-the-browser)).
+
 ## [@sauravpanda/flare 0.6.0]
 
 IBM's Granite 4.2 3B now runs in the browser, and loading a model takes less than half

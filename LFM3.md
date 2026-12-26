@@ -2,8 +2,8 @@
 
 Flare runs the LFM3 text architecture (`general.architecture = lfm3`) on CPU and
 WebGPU, natively and in the browser. Its output matches llama.cpp on small random
-models. **No official weights have been run yet**, so preflight reports both as
-experimental.
+models and, in Chromium, on the official 1.7B weights (Q4_K_M). They have run on one
+Mac only, so preflight reports both as experimental.
 
 ## License of the weights
 
@@ -25,14 +25,26 @@ and no Liquid AI code, and the demo does not offer the model.
 | Damaged and unsupported files give an error, never a panic | CI, native | Passed |
 | Headers of the official Q4_K_M, Q8_0 and QAD-Q4_0 files load; the embedded and the original tokenizer give the Hugging Face IDs of 11 texts | Run by hand, opt-in tests | Passed |
 | Chat template: 7 conversations rendered by the official template | CI, native | Equal |
+| Official 1.7B Q4_K_M in Chromium, CPU and WebGPU: greedy answers to 6 prompts, up to 64 tokens each, against llama.cpp on Metal | Run by hand | 276 of 277 compared tokens equal on both; the other is a near-tie (0.013) |
+
+Against llama.cpp on the CPU, which rounds activations, 156 of 159 compared tokens are
+equal. The other three are near-ties too, with gaps of at most 0.12 between the two best
+log-probabilities. An answer is not compared after its first difference.
+
+Speed on a busy M1 Max with a 128-token prompt, ten rounds
+([experiment 19](docs/experiments.md#19-four-more-released-models-in-the-browser)):
+
+| | CPU | WebGPU |
+|---|---:|---:|
+| First token | 7.2 s | 0.43 s |
+| Writing | 6.3 tokens/s | 54 tokens/s |
+| WASM memory | 1.20 GB | 1.42 GB |
 
 Not checked:
 
-- Text or logits of the official 1.7B weights, in any format. The opt-in test
+- The official weights natively, or as Q8_0 or Q4_0. The opt-in test
   `real_lfm3_reference` is ready for it.
-- Q4_K_M and Q4_0 matrices inside this architecture. They use the kernels that
-  other models are tested with.
-- Speed and real memory use.
+- Computers other than one Apple M1 Max, and browsers other than Chromium.
 
 llama.cpp's own LFM3 log-probabilities differ from transformers on long prompts
 ([ggml-org/llama.cpp#33977](https://github.com/ggml-org/llama.cpp/issues/33977),
@@ -60,13 +72,12 @@ a difference.
   For the official Q4_K_M file at 512 tokens, preflight estimates a WASM peak of
   1.2 GiB, and 2.0 GiB for Q8_0, below the 4 GiB limit. With the copy that the page
   holds while loading, both exceed the default 2 GiB budget, so `memory.fits` is
-  false. Neither file was loaded in a browser.
+  false. The Q4_K_M file was loaded in Chromium; Q8_0 was not.
 - **WebGPU:** prompts and generation run on the GPU with one readback per step,
   and the context stays there. Keys and values are f16 where the device allows.
   Logits differ slightly from the CPU for quantized files, because the CPU rounds
   activations and the GPU does not. If a weight or the context does not fit the
-  device's buffer limits, `init_gpu()` returns false and the CPU is used. Speed
-  was not measured.
+  device's buffer limits, `init_gpu()` returns false and the CPU is used.
 - **Native:** the server and CLI load it. The iOS/macOS engine still accepts
   Qwen3 only.
 

@@ -51,7 +51,8 @@ The script regenerates `hybrid.gguf` and stops if it is not the committed file.
 
 ## Real model
 
-No trained model has been compared yet. The opt-in test needs a Qwen3.5 GGUF and
+The released 0.8B Q8_0 was compared with llama.cpp in Chromium
+(`benchmarks/real_model_browser.mjs`), not natively yet. The opt-in test needs a Qwen3.5 GGUF and
 a reference made from it with the official `tokenizer.json` and
 `chat_template.jinja` (`Qwen/Qwen3.5-0.8B`, revision
 `2fc06364715b967f1860aea9cf38778875588b17`):

@@ -768,31 +768,31 @@ fn build_report(
         if config.architecture == Architecture::Lfm3 {
             cpu.downgrade(
                 SupportLevel::Experimental,
-                "LFM3 was checked with a small reference model, not with the official weights",
+                "LFM3 has run the official 1.7B weights only on one Mac",
             );
             webgpu.downgrade(
                 SupportLevel::Experimental,
-                "LFM3 on WebGPU was checked with a small reference model, not with the official weights",
+                "LFM3 on WebGPU has run the official 1.7B weights only on an Apple GPU",
             );
         }
         if config.architecture == Architecture::Qwen35 {
             cpu.downgrade(
                 SupportLevel::Experimental,
-                "Qwen3.5 was checked with a small reference model, not with trained weights",
+                "Qwen3.5 has run the released 0.8B weights only on one Mac",
             );
             webgpu.downgrade(
                 SupportLevel::Experimental,
-                "Qwen3.5 on WebGPU was checked with a small reference model, not with trained weights",
+                "Qwen3.5 on WebGPU has run the released 0.8B weights only on an Apple GPU",
             );
         }
         if config.architecture == Architecture::Nanbeige {
             cpu.downgrade(
                 SupportLevel::Experimental,
-                "Nanbeige was checked with small reference models, not with the official weights",
+                "Nanbeige has run the official 3B weights only on one Mac",
             );
             webgpu.downgrade(
                 SupportLevel::Experimental,
-                "Nanbeige on WebGPU was checked with small reference models, not with the official weights",
+                "Nanbeige on WebGPU has run the official 3B weights only on an Apple GPU",
             );
         }
         if config.architecture == Architecture::Qwen3 {
@@ -824,7 +824,7 @@ fn build_report(
         } else if gemma4 {
             cpu.downgrade(
                 SupportLevel::Experimental,
-                "Gemma 4 was checked with small reference models, not with the released weights",
+                "Gemma 4 has run the released E2B weights only on one Mac",
             );
         }
         if config.moe {

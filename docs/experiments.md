@@ -31,6 +31,7 @@ python3 benchmarks/experiment_stats.py
 | 16 | Why did very small models write slowly on the GPU? | It was mostly waiting. After the fix, SmolLM2 writes **1.43×** faster and Qwen3 **1.34×** (8-bit) and **1.56×** (4-bit). Right after a reply, the next first word comes a little later | Strong, one Mac |
 | 17 | Can the GPU skip repeated setup between tokens? | **Yes**: SmolLM2 writes **1.21×** faster and Qwen3 **1.13×**. SmolLM2 is now **1.31×** faster on the GPU than on the CPU | Strong, one Mac |
 | 18 | Can a 3-billion-parameter model (Granite 4.2) run well in a browser? | **Yes, on the GPU**: about 33 tokens per second, **10.7×** faster than the CPU, and the first word comes **13.6×** sooner. Answers match llama.cpp except for one near-tie | Strong, one Mac |
+| 19 | Do four more released models (Qwen3.5, LFM3, Nanbeige, Gemma 4) work in a browser? | **Yes**: answers match llama.cpp except for near-ties. The GPU writes **3.9× to 9.8×** faster than the CPU. Gemma 4 has no GPU support, but new code made it **4.4×** faster | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -617,6 +618,52 @@ On the CPU it works, but 15 seconds before the first word is too slow for chat.
 the first word instead of about 0.9, which is why that range is wide. The page needs 2.8 GB
 of WASM memory plus about 1.9 GB on the GPU, so phones and small laptops may not manage it.
 
+## 19. Four more released models in the browser
+
+**Question.** Do the released Qwen3.5, LFM3, Nanbeige and Gemma 4 models give the right
+answers in a browser, and how fast are they? Until now we had tried only tiny test models.
+
+**Test.** Chromium on the same Mac, with the public model files. Each model answered six
+prompts, up to 64 tokens each, and we compared every token with llama.cpp until the first
+difference. Then the versions took turns for ten rounds, each with a 128-token prompt and 12
+generated tokens.
+
+| Model | First word, CPU | First word, GPU | GPU against CPU (95% CI) | Writing, CPU | Writing, GPU | GPU against CPU (95% CI) |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5 0.8B Q8_0 | 2.8 s | 0.27 s | **10.8×** (10.1–11.4) | 17.9 tokens/s | 70.7 tokens/s | **3.9×** (3.9–4.0) |
+| LFM3 1.7B Q4_K_M | 7.2 s | 0.43 s | **16.9×** (16.4–17.4) | 6.3 tokens/s | 54.2 tokens/s | **8.6×** (8.5–8.7) |
+| Nanbeige 4.3 3B Q4_K_M | 29.5 s | 2.1 s | **13.8×** (13.6–14.0) | 1.7 tokens/s | 16.3 tokens/s | **9.8×** (9.6–9.9) |
+
+Gemma 4 E2B runs only on the CPU. At first it was very slow, because the browser had no
+fast code for its 4-bit format (Q4_0). We added that code and compared it with 0.6.0:
+
+| Gemma 4 E2B Q4_0, CPU | 0.6.0 | New code | Speed-up | 95% CI |
+|---|---:|---:|---:|---:|
+| Wait for the first word | 32.3 s | 6.7 s | **4.9× sooner** | 4.7–5.1 |
+| Writing | 1.2 tokens/s | 5.3 tokens/s | **4.4× faster** | 4.2–4.6 |
+
+**Were the answers right?** Yes. Where a token differs, llama.cpp's own two best choices were
+almost equally likely, so tiny rounding differences decide.
+
+| Model | GPU against llama.cpp on the GPU | CPU against llama.cpp on the CPU |
+|---|---:|---:|
+| Qwen3.5 0.8B | 255 of 255 | 141 of 144 |
+| LFM3 1.7B | 276 of 277 | 156 of 159 |
+| Nanbeige 4.3 3B | 259 of 260 | 281 of 282 |
+| Gemma 4 E2B | not supported | 215 of 217, the same with the old and new code |
+
+We compare like with like because llama.cpp rounds more on the CPU than on the GPU. Our GPU
+answers against its CPU differ a little more often: the widest near-tie there is 0.20 in
+log-probability, while against its GPU none is wider than 0.03.
+
+**What it means.** Qwen3.5 and LFM3 are comfortable on this laptop's GPU. Nanbeige is usable
+there, but not on the CPU. Gemma 4 is now usable for short prompts; it needs GPU support to
+feel quick.
+
+**Limits.** One busy Mac, one browser and six prompts per model. Page memory (WASM) with a
+1,024-token context was 0.9 to 1.1 GB for Qwen3.5, 1.2 to 1.4 GB for LFM3, 3.3 to 3.7 GB for
+Nanbeige and 1.7 GB for Gemma 4. Nanbeige is close to the 4 GiB limit.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -629,7 +676,7 @@ of WASM memory plus about 1.9 GB on the GPU, so phones and small laptops may not
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 18 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 19 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -666,3 +713,4 @@ of WASM memory plus about 1.9 GB on the GPU, so phones and small laptops may not
 | 16 | [`2026-12-25-apple-m1-max-gpu-one-token-kernels.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-one-token-kernels.json), from the same tool as 11, plus a separate check of the delay |
 | 17 | [`2026-12-25-apple-m1-max-gpu-bind-group-reuse.json`](../benchmarks/browser/2026-12-25-apple-m1-max-gpu-bind-group-reuse.json), from [`compare_browser.mjs`](../benchmarks/compare_browser.mjs) |
 | 18 | [`2026-12-25-apple-m1-max-granite-3b-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-granite-3b-chromium.json), from [`granite_browser.mjs`](../benchmarks/granite_browser.mjs) |
+| 19 | [`2026-12-25-apple-m1-max-real-models-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-real-models-chromium.json), from [`real_model_browser.mjs`](../benchmarks/real_model_browser.mjs) |

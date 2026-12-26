@@ -148,7 +148,7 @@ fn q6k_value(block: &[u8], w: usize) -> (i32, i32) {
 // ---------------------------------------------------------------------------
 
 /// Scalar Q4_0 × Q8_0 dot product for one row of `blocks` blocks.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))] // tests; non-NEON targets
+#[cfg_attr(any(target_arch = "aarch64", target_arch = "wasm32"), allow(dead_code))] // tests; targets without SIMD
 fn dot_q4_0_q8_0_scalar(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
     let mut sum = 0.0f32;
     for b in 0..blocks {
@@ -221,6 +221,46 @@ unsafe fn dot_q4_0_q8_0_neon_impl<const SDOT: bool>(
     vaddvq_f32(vaddq_f32(acc0, acc1))
 }
 
+/// simd128 Q4_0 × Q8_0 dot product, equal to [`dot_q4_0_q8_0_scalar`].
+///
+/// # Safety
+/// The target must have simd128. As the scalar version, `row` must hold
+/// `blocks * 18` bytes, `xs` `blocks` scales and `xq` `blocks * 32` quants.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn dot_q4_0_q8_0_simd128(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
+    use core::arch::wasm32::*;
+    let mask = u8x16_splat(0x0F);
+    let eight = i8x16_splat(8);
+    let mut sum = 0.0f32;
+    for b in 0..blocks {
+        let blk = row.as_ptr().add(b * Q4_0_BLOCK_BYTES);
+        let d = f16_to_f32_inline(u16::from_le_bytes([*blk, *blk.add(1)]));
+        let qs = v128_load(blk.add(2) as *const v128);
+        let x = xq.as_ptr().add(b * Q8_0_BLOCK_SIZE);
+        // A product is at most 8 * 128, so the four that meet in an i16 lane
+        // cannot overflow.
+        let dot = |w: v128, x: v128| {
+            i16x8_add(i16x8_extmul_low_i8x16(w, x), i16x8_extmul_high_i8x16(w, x))
+        };
+        let lo = dot(
+            i8x16_sub(v128_and(qs, mask), eight),
+            v128_load(x as *const v128),
+        );
+        let hi = dot(
+            i8x16_sub(u8x16_shr(qs, 4), eight),
+            v128_load(x.add(16) as *const v128),
+        );
+        let v = i32x4_extadd_pairwise_i16x8(i16x8_add(lo, hi));
+        let isum = i32x4_extract_lane::<0>(v)
+            + i32x4_extract_lane::<1>(v)
+            + i32x4_extract_lane::<2>(v)
+            + i32x4_extract_lane::<3>(v);
+        sum += d * *xs.get_unchecked(b) * isum as f32;
+    }
+    sum
+}
+
 #[inline]
 fn dot_q4_0_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
     #[cfg(target_arch = "aarch64")]
@@ -229,7 +269,15 @@ fn dot_q4_0_q8_0(row: &[u8], xs: &[f32], xq: &[i8], blocks: usize) -> f32 {
         // dispatched; NEON is baseline on aarch64.
         unsafe { dot_q4_0_q8_0_neon(row, xs, xq, blocks) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: compiled with simd128; lengths are checked as above.
+        unsafe { dot_q4_0_q8_0_simd128(row, xs, xq, blocks) }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         dot_q4_0_q8_0_scalar(row, xs, xq, blocks)
     }
