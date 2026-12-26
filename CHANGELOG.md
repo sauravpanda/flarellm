@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.6.1]
+
+Gemma 4 E2B writes about 4.4× faster in the browser. SDK calls are unchanged.
+
 ### Changed
 - Gemma 4 E2B is about 4.4× faster in the browser: Q4_0 weights now have a WASM SIMD
   kernel. On an M1 Max it writes 5.3 tokens per second, and the first word of a 128-token
