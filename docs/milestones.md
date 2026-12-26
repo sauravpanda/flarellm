@@ -185,9 +185,8 @@ Re-ranked on 2026-12-25, after the real weights of all five new models were run.
 
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
-| 1 | Release 0.6.1 | [#532] | S | npm has 0.6.0, where Gemma 4 writes about one token per second. The new kernel makes it 4.4× faster | Published; needs the owner's OK |
-| 2 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 3 | Gemma 4 on WebGPU | None | L | It is the only new model without the GPU, where the other four write 4× to 11× faster | Matches llama.cpp in Chromium, with speed recorded |
+| 1 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+| 2 | Gemma 4 on WebGPU | None | L | It is the only new model without the GPU, where the other four write 4× to 11× faster | Matches llama.cpp in Chromium, with speed recorded |
 
 Where the new models run. "Tested" means that a small test model matches llama.cpp:
 
@@ -199,7 +198,7 @@ Where the new models run. "Tested" means that a small test model matches llama.c
 | Nanbeige 4.3 3B | Tested | Tested | Tested | Yes: Q4_K_M in Chromium, CPU (slow) and GPU |
 | Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Refused | Yes: Q4_0 in Chromium, CPU |
 
-0.6.0 was published on 2026-12-25; a clean install answered in Chromium. Item 2 finishes milestones 1 and 4. Qwen3 on the GPU, the
+0.6.0 was published on 2026-12-25; a clean install answered in Chromium. 0.6.1 follows it with the faster Gemma 4 kernel. Item 1 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
