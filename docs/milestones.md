@@ -186,7 +186,7 @@ Re-ranked on 2026-12-25, after the real weights of all five new models were run.
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
 | 1 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 2 | Gemma 4 on WebGPU: speed | None | S | It runs and matches llama.cpp in Chromium (267 of 267 tokens), but its speed is not measured | Ten rounds against the CPU in [experiments.md](experiments.md) |
+| 2 | Q4_0 in browsers for other models | [#529] | S | Preflight refuses these files, but the CPU and GPU now have fast kernels for them. Needs the owner's decision | A released Q4_0 file of another model matches llama.cpp in Chromium, CPU and GPU, with speed recorded |
 
 Where the new models run. "Tested" means that a small test model matches llama.cpp:
 
@@ -198,7 +198,7 @@ Where the new models run. "Tested" means that a small test model matches llama.c
 | Nanbeige 4.3 3B | Tested | Tested | Tested | Yes: Q4_K_M in Chromium, CPU (slow) and GPU |
 | Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Tested (same limits) | Yes: Q4_0 in Chromium, CPU and GPU |
 
-0.6.0 was published on 2026-12-25; a clean install answered in Chromium. 0.6.1 follows it with the faster Gemma 4 kernel. Item 1 finishes milestones 1 and 4. Qwen3 on the GPU, the
+0.6.0 was published on 2026-12-25; a clean install answered in Chromium. 0.6.1 followed with the faster Gemma 4 kernel, and 0.7.0 runs Gemma 4 on WebGPU. Item 1 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
@@ -221,6 +221,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | GPU against CPU prefill | From what prompt length does the GPU win ([#510])? | Done: at every length tried. Qwen3 10.8× at 16 tokens to 21× at 256; SmolLM2 4.2× to 11× |
 | 4-bit in a page | Do the Node results hold in Chromium? | Done: yes. Q4_K_M decodes at 0.81× of Q8_0 on the CPU and 0.86× on the GPU, with a third less memory; on the GPU its first token is 1.31× sooner |
 | Q4_0 in WASM | Does a SIMD kernel make Gemma 4 usable on the CPU? | Done: first token 4.9× sooner, decode 4.4× faster, ten rounds |
+| Gemma 4 on the GPU | How much faster than the CPU in Chromium? | Done: first token 29× sooner, decode 6.5× faster, ten rounds |
 | Reuse in a page | Does the Node result hold in Chromium? | Done: yes. First token 5.7× to 19× sooner on the CPU, 3.3× to 9.3× on the GPU |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436

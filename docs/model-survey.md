@@ -167,8 +167,9 @@ second on the CPU, with 6.7 seconds to the first word of a 128-token prompt
 ([experiment 19](experiments.md#19-four-more-released-models-in-the-browser)).
 
 On WebGPU all 267 compared tokens match llama.cpp's Metal backend. It used 1.97 GB of WASM
-memory, because the weights pass through it on the way to the GPU. The GPU speed has not been
-measured properly yet; a short run on a busy machine wrote about 36 tokens per second.
+memory, because the weights pass through it on the way to the GPU. It writes 34.9 tokens per
+second, 6.5× the CPU, with 0.23 seconds to the first word of a 128-token prompt
+([experiment 20](experiments.md#20-gemma-4-on-the-gpu-in-the-browser)).
 Only the per-layer table is not uploaded: its rows are read on the CPU and sent with each token.
 
 Tensor sizes below come from the headers (first 24 MiB) of the published files.
