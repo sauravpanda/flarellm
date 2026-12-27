@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.7.0]
+
+Gemma 4 E2B now runs on the GPU in the browser, where it writes 6.5× faster than on the
+CPU. SDK calls are unchanged.
+
 ### Added
 - Gemma 4 E2B on WebGPU, prompts and generation, native and browser (experimental). The
   official Q4_0 file gives llama.cpp's answers in Chromium on an M1 Max, for all 267 tokens
-  compared. In browsers it still needs `cache: true` and OPFS, because the per-layer table
-  stays in the stored file. A failed read rejects the request, as on the CPU.
+  compared. It writes 35 tokens per second there, against 5.4 on the CPU, and the first word
+  of a 128-token prompt takes 0.23 s instead of 6.5
+  ([experiment 20](docs/experiments.md#20-gemma-4-on-the-gpu-in-the-browser)). In browsers it still
+  needs `cache: true` and OPFS, because the per-layer table stays in the stored file. A failed read rejects the request, as on the CPU.
 - `GpuOp::GeluMul`, `GpuOp::AddScaled` and `GpuGraph::last_token`, operations that run only
   for the last token of a prompt.
 
