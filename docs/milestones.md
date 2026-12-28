@@ -194,7 +194,7 @@ Where the new models run. "Tested" means that a small test model matches llama.c
 | Nanbeige 4.3 3B | Tested | Tested | Tested | Yes: Q4_K_M in Chromium, CPU (slow) and GPU |
 | Gemma 4 E2B | Tested | Tested (official Q4_0 layout only; the browser must be able to store the file) | Tested (same limits) | Yes: Q4_0 in Chromium, CPU and GPU |
 
-0.6.0 was published on 2026-12-25; a clean install answered in Chromium. 0.6.1 followed with the faster Gemma 4 kernel, and 0.7.0 runs Gemma 4 on WebGPU. The former item 2, faster Q4_0 prompts on the CPU, is done (experiment 22). Item 1 finishes milestones 1 and 4. Qwen3 on the GPU, the
+0.6.0 was published on 2026-12-25; a clean install answered in Chromium. 0.6.1 followed with the faster Gemma 4 kernel, 0.7.0 runs Gemma 4 on WebGPU, and 0.8.0 loads Q4_0 files of other models. The former item 2, faster Q4_0 prompts on the CPU, is done (experiment 22). Item 1 finishes milestones 1 and 4. Qwen3 on the GPU, the
 former item 4, was done in [#597](https://github.com/sauravpanda/flarellm/pull/597).
 
 ## Experiment queue
