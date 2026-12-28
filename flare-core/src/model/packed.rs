@@ -896,6 +896,35 @@ mod tests {
     }
 
     #[test]
+    fn q4_0_batches_match_single_tokens() {
+        use crate::model::{ComputeBackend, CpuBackend};
+        let mut rng = Lcg(5);
+        let (rows, cols) = (37, 512);
+        let rw = raw(
+            WeightFormat::Q4_0,
+            random_rows(WeightFormat::Q4_0, rows, cols, &mut rng),
+            rows,
+            cols,
+        );
+        // Below four tokens each goes through the matvec, from four the GEMM.
+        for batch in [1, 3, 4, 5, 13, 70] {
+            let input: Vec<f32> = (0..batch * cols).map(|_| rng.f32()).collect();
+            let got = CpuBackend.batched_dequant_matmul(&rw, &input, batch);
+            for (x, got) in input.chunks(cols).zip(got.chunks(rows)) {
+                let preq = quantize_input_q8_0(x);
+                let mut want = vec![0.0; rows];
+                matvec_packed_q8_into(&rw, &preq, &mut want);
+                for (a, b) in got.iter().zip(&want) {
+                    assert!(
+                        (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                        "batch {batch}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn q4_1_matches_dequantized_reference() {
         check_format(WeightFormat::Q4_1);
     }

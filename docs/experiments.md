@@ -33,7 +33,8 @@ python3 benchmarks/experiment_stats.py
 | 18 | Can a 3-billion-parameter model (Granite 4.2) run well in a browser? | **Yes, on the GPU**: about 33 tokens per second, **10.7×** faster than the CPU, and the first word comes **13.6×** sooner. Answers match llama.cpp except for one near-tie | Strong, one Mac |
 | 19 | Do four more released models (Qwen3.5, LFM3, Nanbeige, Gemma 4) work in a browser? | **Yes**: answers match llama.cpp except for near-ties. The GPU writes **3.9× to 9.8×** faster than the CPU. Gemma 4 had no GPU support then, but new code made it **4.4×** faster | Strong, one Mac |
 | 20 | Is Gemma 4 better on the GPU in the browser? | **Yes.** The first word comes **29×** sooner and it writes **6.5×** faster. All 267 tokens match llama.cpp | Strong, one Mac |
-| 21 | Do Q4_0 files of other models work in the browser? | **Yes**: four models match llama.cpp on the GPU, all 913 tokens. Use the GPU: it writes **4.6× to 9.5×** faster than the CPU, where Q4_0 is slow to read prompts | Strong, one Mac |
+| 21 | Do Q4_0 files of other models work in the browser? | **Yes**: four models match llama.cpp on the GPU, all 913 tokens. Use the GPU: it writes **4.6× to 9.5×** faster than the CPU, where Q4_0 was slow to read prompts (fixed in 22) | Strong, one Mac |
+| 22 | Can the CPU read Q4_0 prompts faster? | **Yes**: **2.0× to 2.3×** in the browser engine and **6.0×** natively. Q4_0 now reads about as fast as the other formats | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -715,12 +716,45 @@ log-probability is 0.37, against 0.61 for the 8-bit files that we already
 supported, and 0.42 between llama.cpp's own CPU and GPU answers.
 
 **What it means.** Q4_0 now loads in browsers. It suits the GPU, where Llama 3.2 1B wrote about
-98 tokens/s, against 77 for Q4_K_M and 60 for Q8_0. On the CPU prefer those two: they
-read the 128-token prompt in 4.7 s and 4.3 s, less than half the time.
+98 tokens/s, against 77 for Q4_K_M and 60 for Q8_0. On the CPU those two
+read the 128-token prompt in 4.7 s and 4.3 s, less than half the time. Experiment 22 closed that gap.
 
 **Limits.** One Mac in normal use, one browser and six prompts per model. The files are our own
 conversions, not downloads. The comparison with Q4_K_M and Q8_0 has three rounds, not
 in turns, so treat it as a guide.
+
+## 22. Faster Q4_0 prompts on the CPU
+
+**Question.** Experiment 21 found that the CPU takes twice as long to read a Q4_0 prompt as a
+Q8_0 or Q4_K_M one. Can we close that gap?
+
+**What we changed.** The other formats read a prompt in blocks, several tokens at a time
+(experiment 3). Q4_0 still went one token at a time. Now it uses the same block code: each
+piece of the model is unpacked to 8 bits once, then used for many tokens.
+
+**Test.** Old and new took turns for ten rounds, each with a 128-token prompt. Llama and Qwen3
+ran on the browser engine in Node.js, and Gemma 4 in Chromium. "Native" is the program outside
+a browser, with 8 threads.
+
+| Model | Where | Old | New | Speed-up | 95% CI |
+|---|---|---:|---:|---:|---:|
+| Llama 3.2 1B | Browser engine | 10.0 s | 4.4 s | **2.29×** | 2.29–2.30 |
+| Qwen3 0.6B | Browser engine | 4.8 s | 2.3 s | **2.11×** | 2.10–2.12 |
+| Gemma 4 E2B | Chromium | 6.4 s | 3.2 s | **2.00×** | 1.99–2.01 |
+| Llama 3.2 1B | Native | 74 tokens/s | 441 tokens/s | **5.99×** | 5.81–6.17 |
+
+**Were the answers right?** Old and new wrote the same tokens in every browser-engine round.
+Against llama.cpp on the CPU, the new code's largest error in log-probability is 0.34 (Llama),
+0.48 (Qwen3) and 0.21 (Gemma 4); the old code's was 0.44, 0.49 and 0.25. Some answers still
+part ways where two words are almost equally likely, and which ones do can change between
+versions.
+
+**What it means.** On the CPU, Llama's Q4_0 file now reads this prompt in 4.4 s, close to
+Q8_0 (4.3 s) and Q4_K_M (4.7 s) in experiment 21. The GPU is still far quicker, at 0.2 s.
+
+**Limits.** One Mac in normal use. Writing didn't get faster: Llama and Qwen3 wrote about 1%
+slower in the browser engine (0.99×, 0.98–1.00), Gemma 4 and native showed no clear change. We didn't look
+for the cause of that 1%. The comparison with Q8_0 and Q4_K_M is with an earlier run, not in turns.
 
 ## How the statistics work
 
@@ -734,7 +768,7 @@ in turns, so treat it as a guide.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 21 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 22 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -774,3 +808,4 @@ in turns, so treat it as a guide.
 | 19 | [`2026-12-25-apple-m1-max-real-models-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-real-models-chromium.json), from [`real_model_browser.mjs`](../benchmarks/real_model_browser.mjs) |
 | 20 | [`2026-12-26-apple-m1-max-gemma4-webgpu.json`](../benchmarks/browser/2026-12-26-apple-m1-max-gemma4-webgpu.json), from [`real_model_browser.mjs`](../benchmarks/real_model_browser.mjs) |
 | 21 | [`2026-12-27-apple-m1-max-q4-0-chromium.json`](../benchmarks/browser/2026-12-27-apple-m1-max-q4-0-chromium.json), same tool as 20 |
+| 22 | [`2026-12-28-apple-m1-max-q4-0-cpu-prefill.json`](../benchmarks/browser/2026-12-28-apple-m1-max-q4-0-cpu-prefill.json), from the tools of 8 and 20, and `flare-bench` |

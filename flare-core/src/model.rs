@@ -967,11 +967,14 @@ impl ComputeBackend for CpuBackend {
                 output
             }
             WeightFormat::Q8_0 => batched_q8_0_matvec_tiles(weight, input, batch),
-            WeightFormat::Q4K | WeightFormat::Q6K if batch >= crate::gemm::MIN_BATCH => {
+            WeightFormat::Q4K | WeightFormat::Q6K | WeightFormat::Q4_0
+                if batch >= crate::gemm::MIN_BATCH =>
+            {
                 let mut output = vec![0.0f32; batch * out_rows];
                 let acts = crate::gemm::PackedActivations::new(input, batch, in_cols);
                 let gemm = match weight.format {
                     WeightFormat::Q4K => crate::gemm::gemm_q4k,
+                    WeightFormat::Q4_0 => crate::gemm::gemm_q4_0,
                     _ => crate::gemm::gemm_q6k,
                 };
                 gemm(&weight.data, out_rows, &acts, &mut output);
