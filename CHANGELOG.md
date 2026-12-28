@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [@sauravpanda/flare 0.8.0]
+
+Q4_0 files of the Llama family and Qwen3 now load in browsers, and the CPU reads Q4_0
+prompts at least twice as fast. SDK calls are unchanged.
+
 ### Added
 - Browsers now load Q4_0 files of the Llama family and Qwen3, on the CPU and WebGPU. Preflight
   used to refuse them ([#529](https://github.com/sauravpanda/flarellm/issues/529)). Four models
