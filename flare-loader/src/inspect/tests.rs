@@ -219,18 +219,23 @@ fn growth_loop_converges_on_real_fixture() {
 }
 
 #[test]
-fn browser_q4_0_is_unsupported_but_native_is_not() {
-    let (header, size) = llama(Q4_0).build();
-    let r = complete(&header, Some(size), &InspectOptions::default());
-    assert_eq!(r.compatibility.cpu.status, SupportLevel::Unsupported);
-    assert!(r.compatibility.cpu.reasons[0].contains("#529"));
-    assert!(!r.loadable);
-    let native = InspectOptions {
-        target: Target::Native,
-        ..Default::default()
-    };
-    let r = complete(&header, Some(size), &native);
-    assert_eq!(r.compatibility.cpu.status, SupportLevel::Supported);
+fn q4_0_is_supported_like_q8_0() {
+    for target in [Target::Browser, Target::Native] {
+        let options = InspectOptions {
+            target,
+            ..Default::default()
+        };
+        let [q4, q8] = [Q4_0, Q8_0].map(|format| {
+            let (header, size) = llama(format).build();
+            complete(&header, Some(size), &options)
+        });
+        assert!(q4.loadable);
+        assert_eq!(q4.compatibility.cpu.status, SupportLevel::Supported);
+        assert_eq!(
+            q4.compatibility.webgpu.status,
+            q8.compatibility.webgpu.status
+        );
+    }
 }
 
 #[test]

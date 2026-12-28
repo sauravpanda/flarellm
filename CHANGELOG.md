@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Browsers now load Q4_0 files of the Llama family and Qwen3, on the CPU and WebGPU. Preflight
+  used to refuse them ([#529](https://github.com/sauravpanda/flarellm/issues/529)). Four models
+  give llama.cpp's answers on WebGPU for all 913 tokens compared. Prefer WebGPU for these files: on the CPU
+  they read prompts about half as fast as Q8_0 or Q4_K_M
+  ([experiment 21](docs/experiments.md#21-q4_0-files-of-other-models-in-the-browser)). Q4_0 files of
+  LFM3, Nanbeige and Qwen3.5 are marked experimental.
+
 ## [@sauravpanda/flare 0.7.0]
 
 Gemma 4 E2B now runs on the GPU in the browser, where it writes 6.5× faster than on the

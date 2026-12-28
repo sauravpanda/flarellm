@@ -33,6 +33,7 @@ python3 benchmarks/experiment_stats.py
 | 18 | Can a 3-billion-parameter model (Granite 4.2) run well in a browser? | **Yes, on the GPU**: about 33 tokens per second, **10.7×** faster than the CPU, and the first word comes **13.6×** sooner. Answers match llama.cpp except for one near-tie | Strong, one Mac |
 | 19 | Do four more released models (Qwen3.5, LFM3, Nanbeige, Gemma 4) work in a browser? | **Yes**: answers match llama.cpp except for near-ties. The GPU writes **3.9× to 9.8×** faster than the CPU. Gemma 4 had no GPU support then, but new code made it **4.4×** faster | Strong, one Mac |
 | 20 | Is Gemma 4 better on the GPU in the browser? | **Yes.** The first word comes **29×** sooner and it writes **6.5×** faster. All 267 tokens match llama.cpp | Strong, one Mac |
+| 21 | Do Q4_0 files of other models work in the browser? | **Yes**: four models match llama.cpp on the GPU, all 913 tokens. Use the GPU: it writes **4.6× to 9.5×** faster than the CPU, where Q4_0 is slow to read prompts | Strong, one Mac |
 
 **The main limit:** every speed test ran on one Apple M1 Max that was also doing
 other work. Trust the ratios ("3.6× faster"), not the exact tokens per second.
@@ -689,6 +690,38 @@ almost immediate, and it writes faster than most people read.
 memory, against 1.7 GB on the CPU, plus about 1.5 GB of weights on the GPU. The rest of
 the file, a 1.3 GB table, stays on disk and is read a little at a time.
 
+## 21. Q4_0 files of other models in the browser
+
+**Question.** We used to refuse Q4_0, a common 4-bit format, in browsers for every model but
+Gemma 4, because of a [reported crash](https://github.com/sauravpanda/flarellm/issues/529).
+Does it work now?
+
+**Test.** We made Q4_0 files of four models from their 8-bit files with llama.cpp's own
+tool. In Chromium, each answered six prompts and we compared every token with llama.cpp. For
+two of them the CPU and the GPU then took turns for ten rounds, each with a 128-token prompt
+and 12 generated tokens.
+
+| Q4_0 file | Measure | CPU | GPU | Speed-up | 95% CI |
+|---|---|---:|---:|---:|---:|
+| Llama 3.2 1B | Wait for the first word | 10.1 s | 0.20 s | **50× sooner** | 46–53 |
+| Llama 3.2 1B | Writing | 10.3 tokens/s | 97.7 tokens/s | **9.5× faster** | 9.3–9.6 |
+| Qwen3 0.6B | Wait for the first word | 4.8 s | 0.11 s | **43× sooner** | 38–49 |
+| Qwen3 0.6B | Writing | 20.2 tokens/s | 92.3 tokens/s | **4.6× faster** | 4.5–4.6 |
+
+**Were the answers right?** Nothing crashed. On the GPU all 913 tokens match llama.cpp
+(SmolLM2 360M, Qwen3 0.6B, Llama 3.2 1B and Qwen3.5 0.8B). The CPU sometimes picks another
+word when two are almost equally likely. That is rounding: its largest error in
+log-probability is 0.37, against 0.61 for the 8-bit files that we already
+supported, and 0.42 between llama.cpp's own CPU and GPU answers.
+
+**What it means.** Q4_0 now loads in browsers. It suits the GPU, where Llama 3.2 1B wrote about
+98 tokens/s, against 77 for Q4_K_M and 60 for Q8_0. On the CPU prefer those two: they
+read the 128-token prompt in 4.7 s and 4.3 s, less than half the time.
+
+**Limits.** One Mac in normal use, one browser and six prompts per model. The files are our own
+conversions, not downloads. The comparison with Q4_K_M and Q8_0 has three rounds, not
+in turns, so treat it as a guide.
+
 ## How the statistics work
 
 1. In each round we take the median speed of each version and divide new by old.
@@ -701,7 +734,7 @@ the file, a 1.3 GB table, stays on disk and is read a little at a time.
 
 **Limits of this method**
 
-- Three to five rounds is few (experiments 5, 8, 9 and 11 to 20 have ten). The method assumes that the rounds vary in a
+- Three to five rounds is few (experiments 5, 8, 9 and 11 to 21 have ten). The method assumes that the rounds vary in a
   regular, bell-shaped way, which so few can't confirm.
 - We calculated many ranges. With 95% intervals, about 1 in 20 would miss the true
   value by chance, so a result close to 1× deserves caution. The speed-ups in
@@ -740,3 +773,4 @@ the file, a 1.3 GB table, stays on disk and is read a little at a time.
 | 18 | [`2026-12-25-apple-m1-max-granite-3b-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-granite-3b-chromium.json), from [`granite_browser.mjs`](../benchmarks/granite_browser.mjs) |
 | 19 | [`2026-12-25-apple-m1-max-real-models-chromium.json`](../benchmarks/browser/2026-12-25-apple-m1-max-real-models-chromium.json), from [`real_model_browser.mjs`](../benchmarks/real_model_browser.mjs) |
 | 20 | [`2026-12-26-apple-m1-max-gemma4-webgpu.json`](../benchmarks/browser/2026-12-26-apple-m1-max-gemma4-webgpu.json), from [`real_model_browser.mjs`](../benchmarks/real_model_browser.mjs) |
+| 21 | [`2026-12-27-apple-m1-max-q4-0-chromium.json`](../benchmarks/browser/2026-12-27-apple-m1-max-q4-0-chromium.json), same tool as 20 |

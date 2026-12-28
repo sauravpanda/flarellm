@@ -25,13 +25,13 @@ const ropeRun = (gpu, forceF32 = false, qwen = false, granite = false, qwen2 = f
   worker.onerror = e => { finish(); reject(new Error(e.message)); };
   worker.postMessage({ gpu, forceF32, qwen, granite, qwen2, q4km, qwen35 });
 });
-const layerFormats = () => new Promise((resolve, reject) => {
+const layerFormats = gpu => new Promise((resolve, reject) => {
   const worker = new Worker('./layer-formats.mjs', { type: 'module' });
   const timer = setTimeout(() => { worker.terminate(); reject(new Error('Layer formats timed out')); }, 120000);
   const finish = () => { clearTimeout(timer); worker.terminate(); };
   worker.onmessage = ({ data }) => { finish(); data.passed ? resolve(data) : reject(new Error(JSON.stringify(data))); };
   worker.onerror = event => { finish(); reject(new Error(event.message)); };
-  worker.postMessage({});
+  worker.postMessage({ gpu });
 });
 const cpuOnlyReference = (name, gpu) => new Promise((resolve, reject) => {
   const worker = new Worker(`./${name}-reference.mjs`, { type: 'module' });
@@ -108,7 +108,7 @@ window.runCI = async ({ gpu = false, originalTokenizer = false, browser = 'chrom
     record('independent Nanbeige logits, looped layers, prompt chunks and load paths', await cpuOnlyReference('nanbeige', gpu));
     record('independent Gemma 4 logits, per-layer table read from the stored file, and refusals', await cpuOnlyReference('gemma4', gpu));
     record('independent Qwen3.5 logits, recurrent and gated layers and load paths', await ropeRun(gpu, false, false, false, false, false, true));
-    if (!gpu) record('F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats());
+    record(gpu ? 'Q4_0 layers: logits and SDK generation' : 'Q4_0, F16, Q5_0 and mixed layer formats: logits, load paths and SDK generation', await layerFormats(gpu));
     record('CPU logits do not depend on the prompt chunk size', {
       longestPrompts: [await chunkSizes('/decision-fixture.gguf'), await chunkSizes('/rope-reference/gqa.gguf'), await chunkSizes('/q4km-reference/gqa.gguf')] });
     record('independent Qwen3 tokenizer IDs', await tokenizerParity('/qwen3-tokenizer/qwen3-reduced.json', 'qwen3'));

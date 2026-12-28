@@ -316,13 +316,13 @@ test('invalid sampling and context limits reject before prefill', async () => {
 test('preflight refuses an unsupported model before downloading its weights', async () => {
   const fetched = [];
   const w = worker({}, { header: report({ loadable: false, compatibility: {
-    cpu: { status: 'unsupported', reasons: ['Q4_0 layer weights trap during browser CPU warmup (issue #529)'] },
+    cpu: { status: 'unsupported', reasons: ['Q5_1 layer weights cannot be decoded in the browser'] },
     webgpu: { status: 'unsupported', reasons: ['same'] } } }) });
   w.context.fetch = async (url, init) => { fetched.push(init?.headers?.Range); return new Response(new Uint8Array([1, 2])); };
   await w.send('init'); await w.send('load', { modelUrl: '/model' });
   const error = w.messages.at(-1);
   assert.equal(error.code, 'LOAD'); assert.equal(error.reason, 'UNSUPPORTED_MODEL');
-  assert.match(error.message, /#529/);
+  assert.match(error.message, /Q5_1/);
   assert.deepEqual(fetched, ['bytes=0-262143'], 'only the header range was requested');
 });
 test('preflight can be skipped and contextLength reaches the engine', async () => {

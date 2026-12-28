@@ -41,7 +41,7 @@ const MATMUL_SUFFIXES: [&str; 7] = [
     "ffn_down",
 ];
 
-/// Where the model will run. Browser rules are stricter (see #529).
+/// Where the model will run. Browser rules are stricter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
@@ -383,17 +383,11 @@ fn browser_matmul_support(format: QuantFormat) -> (SupportLevel, Option<String>)
     match format {
         QuantFormat::F32
         | QuantFormat::F16
+        | QuantFormat::Q4_0
         | QuantFormat::Q5_0
         | QuantFormat::Q8_0
         | QuantFormat::Q4K
         | QuantFormat::Q6K => (SupportLevel::Supported, None),
-        QuantFormat::Q4_0 => (
-            SupportLevel::Unsupported,
-            Some(
-                "Q4_0 layer weights trap during browser CPU warmup (issue #529); use a Q8_0 or Q4_K_M file"
-                    .into(),
-            ),
-        ),
         QuantFormat::Unknown(_) => (
             SupportLevel::Unsupported,
             Some(format!("unsupported {format}")),
@@ -613,6 +607,12 @@ fn build_report(
             if let Some(reason) = reason {
                 cpu.downgrade(level, reason.clone());
                 webgpu.downgrade(level, reason);
+            }
+            if format == QuantFormat::Q4_0 && own_packed.is_some() {
+                let reason =
+                    "Q4_0 layer weights are not covered by browser tests of this architecture";
+                cpu.downgrade(SupportLevel::Experimental, reason.to_string());
+                webgpu.downgrade(SupportLevel::Experimental, reason.to_string());
             }
             if format == QuantFormat::Q5_0 {
                 webgpu.downgrade(
