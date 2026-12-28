@@ -31,7 +31,7 @@ function gguf({ arch = 'llama', layerType = 8, metadata = {} } = {}) {
   const str = s => { const b = enc.encode(s); u64(b.length); parts.push(b); };
   const meta = { 'general.architecture': arch, 'llama.embedding_length': 64, 'llama.block_count': 1,
     'llama.attention.head_count': 4, 'llama.context_length': 2048, 'llama.feed_forward_length': 128, ...metadata };
-  const blockBytes = { 0: [1, 4], 2: [32, 18], 8: [32, 34] };
+  const blockBytes = { 0: [1, 4], 2: [32, 18], 7: [32, 24], 8: [32, 34] };
   const tensors = [['token_embd.weight', [64, 32], 0], ['output_norm.weight', [64], 0], ['blk.0.attn_norm.weight', [64], 0], ['blk.0.ffn_norm.weight', [64], 0]];
   for (const [n, d] of [['attn_q', [64, 64]], ['attn_k', [64, 64]], ['attn_v', [64, 64]], ['attn_output', [64, 64]], ['ffn_gate', [64, 128]], ['ffn_up', [64, 128]], ['ffn_down', [128, 64]]]) {
     tensors.push([`blk.0.${n}.weight`, d, layerType]);
@@ -132,11 +132,14 @@ test('inspectModel falls back to a cancelled stream without Range support', asyn
 });
 
 test('inspectModel reports unsupported models instead of loading them', async () => {
-  const q4 = gguf({ layerType: 2 });
-  const report = await inspectGguf(new Blob([q4]), inspect_gguf_header);
-  assert.equal(report.quantization.dominant, 'Q4_0');
+  const q4 = await inspectGguf(new Blob([gguf({ layerType: 2 })]), inspect_gguf_header);
+  assert.equal(q4.quantization.dominant, 'Q4_0');
+  assert.doesNotThrow(() => assertLoadable(q4, 'cpu'));
+
+  const report = await inspectGguf(new Blob([gguf({ layerType: 7 })]), inspect_gguf_header);
+  assert.equal(report.quantization.dominant, 'Q5_1');
   assert.equal(report.compatibility.cpu.status, 'unsupported');
-  assert.match(report.compatibility.cpu.reasons.join(), /#529/);
+  assert.match(report.compatibility.cpu.reasons.join(), /Q5_1 layer weights cannot be decoded/);
   assert.equal(report.loadable, false);
   assert.throws(() => assertLoadable(report), e => e instanceof FlareError && e.code === 'UNSUPPORTED_MODEL');
 

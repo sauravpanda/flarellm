@@ -43,9 +43,10 @@ compares 32 greedy tokens on one prompt with llama.cpp (#568):
 | Qwen3-1.7B Q4_K_M | 22.5 tok/s | 1,185 MB | identical |
 
 The real files are an opt-in test (`flare-native/tests/q4.rs`); CI runs a small
-synthetic 4-bit model. **In the browser, 4-bit Qwen3 is untested**: preflight
-accepts Q4_K_M and refuses Q4_0 ([#529](https://github.com/sauravpanda/flarellm/issues/529)).
-Use Q8_0 there.
+synthetic 4-bit model. In Chromium a Q4_0 Qwen3-0.6B matches llama.cpp on WebGPU for all 200
+tokens compared; on the CPU one near-tie differs
+([experiment 21](docs/experiments.md#21-q4_0-files-of-other-models-in-the-browser)). Q4_0 is slow to read
+prompts on the browser CPU, so use Q8_0 or Q4_K_M there.
 
 ## Scope and memory (0.6B Q8_0)
 

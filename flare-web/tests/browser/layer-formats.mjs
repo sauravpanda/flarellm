@@ -1,12 +1,12 @@
 // Layer formats without their own fixture, in a disposable worker: the
 // llama.cpp-checked rope fixture (Q8_0 layers) is re-encoded in the page, so no
-// further binaries are committed. CPU only, like the formats themselves:
-// the browser loader runs F16 as f32 and converts Q5_0 to Q8_0.
+// further binaries are committed. On the CPU the browser loader runs F16 as f32,
+// converts Q5_0 to Q8_0 and keeps Q4_0 packed. The GPU run covers Q4_0 only.
 import { Flare } from './node_modules/@sauravpanda/flare/dist/index.js';
 import init, { FlareEngine } from './node_modules/@sauravpanda/flare/pkg/flare_web.js';
 
 const assert = (value, message) => { if (!value) throw new Error(message); };
-const F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8;
+const F32 = 0, F16 = 1, Q4_0 = 2, Q5_0 = 6, Q8_0 = 8;
 const isLayerMatrix = name => /^blk\.\d+\.(attn|ffn)_(?!norm)/.test(name);
 
 function halfBits(value) {
@@ -35,6 +35,21 @@ function encodeF16(weights) {
   const view = new DataView(new ArrayBuffer(weights.length * 2));
   weights.forEach((w, i) => view.setUint16(i * 2, halfBits(w), true));
   return new Uint8Array(view.buffer);
+}
+// ggml Q4_0: f16 scale, then the nibbles of weights j and j + 16 in byte j. Also
+// returns the values it stands for.
+function encodeQ4(weights) {
+  const view = new DataView(new ArrayBuffer(weights.length / 32 * 18)), values = new Float32Array(weights.length);
+  for (let b = 0; b < weights.length / 32; b++) {
+    const block = weights.subarray(b * 32, b * 32 + 32), at = b * 18;
+    const max = block.reduce((m, w) => Math.abs(w) > Math.abs(m) ? w : m, 0);
+    const bits = halfBits(max / -8), scale = halfValue(bits);
+    const q = Array.from(block, w => Math.min(15, Math.max(0, Math.floor((scale ? w / scale : 0) + 8.5))));
+    view.setUint16(at, bits, true);
+    for (let j = 0; j < 16; j++) view.setUint8(at + 2 + j, q[j] | q[j + 16] << 4);
+    q.forEach((v, j) => { values[b * 32 + j] = scale * (v - 8); });
+  }
+  return { bytes: new Uint8Array(view.buffer), values };
 }
 // ggml Q5_0: f16 scale, 32 high bits, then the low nibbles of weights j and
 // j + 16 in byte j. Also returns the values it stands for.
@@ -108,48 +123,68 @@ function load(path, bytes) {
   }
   return loader.finalize();
 }
-function run(path, bytes, promptIds, count) {
+async function run(path, bytes, promptIds, count, gpu = false) {
   const engine = load(path, bytes);
   try {
-    engine.begin_stream_with_params(new Uint32Array(promptIds), count, 0, 1, 0, 1, 0);
-    return Array.from({ length: count }, () => ({ token: engine.next_token(), logits: Array.from(engine.last_logits) }));
+    if (gpu) assert(await engine.init_gpu(), 'Required WebGPU adapter unavailable');
+    await engine.begin_stream_with_params_async(new Uint32Array(promptIds), count, 0, 1, 0, 1, 0);
+    const steps = [];
+    while (steps.length < count) steps.push({ token: await engine.next_token_async(), logits: Array.from(engine.last_logits) });
+    if (gpu) assert(JSON.parse(engine.backend_info()).backend === 'webgpu', 'The run must finish on WebGPU');
+    return steps;
   } finally { engine.free(); }
 }
 
-self.onmessage = async () => {
-  const result = { passed: false, cases: [] };
+self.onmessage = async ({ data: { gpu = false } }) => {
+  const result = { passed: false, gpu, cases: [], errors: [] };
   try {
+    if (gpu) {
+      const request = GPUAdapter.prototype.requestDevice;
+      GPUAdapter.prototype.requestDevice = async function (descriptor) {
+        const device = await request.call(this, descriptor);
+        device.addEventListener('uncapturederror', ({ error }) => result.errors.push(error.message));
+        return device;
+      };
+    }
     await init();
     const reference = await (await fetch('/rope-reference/reference.json')).json();
     const fixture = parse(new Uint8Array(await (await fetch('/rope-reference/gqa.gguf')).arrayBuffer()));
+    const encoders = { [Q4_0]: encodeQ4, [Q5_0]: encodeQ5 };
     const as = (type, matches) => tensor => {
       if (!matches(tensor.name)) return undefined;
       const weights = decodeQ8(tensor.bytes);
-      return { type, bytes: type === F16 ? encodeF16(weights) : encodeQ5(weights).bytes };
+      return { type, bytes: type === F16 ? encodeF16(weights) : encoders[type](weights).bytes };
     };
-    // Q5_0 changes the weights, so its reference is the same values as f32,
-    // decoded here rather than by Flare.
-    const asQ5Values = matches => tensor => matches(tensor.name)
-      ? { type: F32, bytes: new Uint8Array(encodeQ5(decodeQ8(tensor.bytes)).values.buffer) } : undefined;
+    // Q4_0 and Q5_0 change the weights, so their reference is the same values as
+    // f32 on the CPU, decoded here rather than by Flare.
+    const asValues = (type, matches) => tensor => matches(tensor.name)
+      ? { type: F32, bytes: new Uint8Array(encoders[type](decodeQ8(tensor.bytes)).values.buffer) } : undefined;
     const one = name => name === 'blk.1.ffn_down.weight';
     const steps = reference.steps.length;
-    const f32 = matches => run('bulk', transcode(fixture, asQ5Values(matches)), reference.promptIds, steps);
+    const f32 = (type, matches) => run('bulk', transcode(fixture, asValues(type, matches)), reference.promptIds, steps);
     const cases = [
+      ['Q4_0 layers', Q4_0, isLayerMatrix],
+    ];
+    if (!gpu) cases.push(
+      ['one Q4_0 layer matrix among Q8_0', Q4_0, one],
       ['F16 layers', F16, isLayerMatrix],
       ['one F16 layer matrix among Q8_0', F16, one],
       ['Q5_0 layers', Q5_0, isLayerMatrix],
       ['one Q5_0 layer matrix among Q8_0', Q5_0, one],
-    ];
-    const flare = await Flare.init({ backend: 'cpu', tokenizerUrl: '/tokenizer.json', cache: false });
+    );
+    const backend = gpu ? 'webgpu' : 'cpu';
+    const flare = await Flare.init({ backend, tokenizerUrl: '/tokenizer.json', cache: false });
     try {
       for (const [name, type, matches] of cases) {
         const bytes = transcode(fixture, as(type, matches));
-        const expected = type === F16 ? reference.steps : f32(matches);
-        // As in flare-loader/tests/layer_formats.rs: Q8_0 rounds activations.
-        const tolerance = type === F16 ? reference.tolerance : { absolute: 0.08, relative: 0 };
+        const expected = type === F16 ? reference.steps : await f32(type, matches);
+        // As in flare-loader/tests/layer_formats.rs: the packed CPU kernels round
+        // activations. The GPU does not.
+        const tolerance = type === F16 ? reference.tolerance : { absolute: gpu ? 5e-3 : 0.08, relative: 0 };
         let maxAbsoluteError = 0, stepsCompared = steps;
-        for (const path of ['bulk', 'chunked']) {
-          const actual = run(path, bytes, reference.promptIds, steps);
+        // Each GPU engine compiles its shaders again, slow on a software adapter.
+        for (const path of gpu ? ['bulk'] : ['bulk', 'chunked']) {
+          const actual = await run(path, bytes, reference.promptIds, steps, gpu);
           let compared = 0;
           for (const { token, logits } of actual) {
             const want = expected[compared], where = `${name}, ${path}: step ${compared++}`;
@@ -161,10 +196,10 @@ self.onmessage = async () => {
               maxAbsoluteError = Math.max(maxAbsoluteError, delta);
             });
             if (token === want.token) continue;
-            // Rounding may flip a near-tie of the Q5_0 runs; the contexts
+            // Rounding may flip a near-tie of the CPU runs; the contexts
             // differ from there on. The llama.cpp tokens must all match.
             const lead = want.logits[want.token] - want.logits[token];
-            assert(type === Q5_0 && lead <= 2 * tolerance.absolute, `${where} token ${token} != ${want.token} (lead ${lead})`);
+            assert(!gpu && type !== F16 && lead <= 2 * tolerance.absolute, `${where} token ${token} != ${want.token} (lead ${lead})`);
             break;
           }
           assert(compared > 6, `${name}, ${path}: only ${compared} steps compared`);
@@ -174,7 +209,7 @@ self.onmessage = async () => {
         const url = URL.createObjectURL(new Blob([bytes]));
         try {
           const report = await flare.inspectModel(url);
-          assert(report.compatibility.cpu.status === 'supported', `${name}: preflight ${JSON.stringify(report.compatibility)}`);
+          assert(report.compatibility[backend].status === 'supported', `${name}: preflight ${JSON.stringify(report.compatibility)}`);
           await flare.loadModel(url);
           const { tokenIds } = await flare.generate({ prompt: 'Hel', maxTokens: 6, temperature: 0, topP: 1, topK: 0, repeatPenalty: 1 });
           assert(JSON.stringify(tokenIds) === JSON.stringify(expected.slice(0, 6).map(s => s.token)), `${name}: SDK tokens ${tokenIds}`);
@@ -182,6 +217,7 @@ self.onmessage = async () => {
         result.cases.push({ name, reference: type === F16 ? 'llama.cpp' : 'same values as f32', stepsCompared, maxAbsoluteError });
       }
     } finally { flare.dispose(); }
+    assert(result.errors.length === 0, `GPU errors: ${result.errors}`);
     result.passed = true;
   } catch (error) { result.failure = String(error); }
   postMessage(result);

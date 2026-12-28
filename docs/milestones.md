@@ -27,7 +27,7 @@ without a baseline we couldn't show that it worked.
 | # | Milestone | Issues | Size | Status |
 |---|---|---|---|---|
 | 1 | Installable browser release | [#447], [#532], [#522] | S | On npm; **next:** clean baseline |
-| 2 | 4-bit models work wherever we say they do | [#441], [#529] (owner decision) | M | Done, except the owner's decision on Q4_0 |
+| 2 | 4-bit models work wherever we say they do | [#441], [#529] | M | Done |
 | 3 | Live, fast multi-turn chat | [#519], [#525] | L | Done |
 | 5 | Easy model discovery | [#449] | S | Done |
 | 4 | Fast time to first token on browser GPUs | [#510], [#507] | L | Started |
@@ -63,7 +63,7 @@ worker SDK that the README documents.
 before download, on every backend.
 
 - **Scope:** reference-check and benchmark a real Q4_K_M model ([#441]); settle
-  browser Q4_0 ([#529], if the owner accepts it).
+  browser Q4_0 ([#529]).
 - **Non-goals:** new quantization formats; Q2/Q3/IQ kernels; Qwen3 on GPU.
 - **Exit criteria:**
   - [x] Llama-3.2-1B Q4_K_M matches pinned llama.cpp output on native CPU,
@@ -73,12 +73,11 @@ before download, on every backend.
         F32, F16, Q8_0, Q5_0, Q4_K, Q6_K and mixed files.
   - [x] Q4_K_M prefill is no longer about 4× slower than Q8_0 on native CPU:
         #582 reaches 80–90% of its speed on an M1 Max.
-  - [ ] Q4_0 passes the same browser test, or stays refused by owner decision.
+  - [x] Q4_0 passes the same browser test, on the CPU and WebGPU.
 - **Depends on:** nothing. The 4-bit block layouts (#568, #571) and tensor type
   IDs (#578) are fixed.
 - **Risks:** the Q4_1 kernel is scalar on WASM, so it may run but
   be slow.
-- **Owner only:** decide whether [#529] (external author) is approved work.
 
 ## 3. Live, fast multi-turn chat
 
@@ -158,16 +157,14 @@ llama.cpp comparison shows that a gap remains.
 | [#447] npm package | Done | 0.4.0 is on npm, published by the workflow with OIDC (#564, #586). The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
 | [#436] AMX | Not started | Only Accelerate `cblas_sgemv` is used |
-| [#529] browser Q4_0 (external) | Needs owner's decision | Preflight still refuses it. A requantized SmolLM2-135M loaded and generated in the WASM build under Node; browser behaviour and speed are untested |
+| [#529] browser Q4_0 (external) | Done | Preflight accepts it. Browser CI covers it on CPU and WebGPU, and four real models match llama.cpp in Chromium on WebGPU ([experiment 21](experiments.md)) |
 | [#517] (external) | No work requested | A thank-you note |
 
 ## Proposed, needs owner approval
 
 No issue by the owner covers these.
 
-1. **Enable browser Q4_0 (S).** Remove the preflight refusal and add a browser
-   test; report speed before recommending it. `flare-loader/src/inspect.rs`,
-   `flare-web/tests/browser/`. Resolves [#529].
+1. **Enable browser Q4_0 (S).** Approved and done ([#529]).
 2. **Widen the native engine (M).** Contexts up to 4,096 tokens and token counting
    are done (#579). `NativeEngine` is still limited to Qwen3 and greedy output,
    with no JSON or tool constraints or context reuse, although core supports
@@ -186,7 +183,7 @@ Re-ranked on 2026-12-25, after the real weights of all five new models were run.
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
 | 1 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
-| 2 | Q4_0 in browsers for other models | [#529] | S | Preflight refuses these files, but the CPU and GPU now have fast kernels for them. Needs the owner's decision | A released Q4_0 file of another model matches llama.cpp in Chromium, CPU and GPU, with speed recorded |
+| 2 | Faster Q4_0 prompts on the browser CPU | [#529] | S | Q4_0 loads now, but the CPU takes 10.1 s for a 128-token prompt on Llama-3.2-1B, against 4.3 s for Q8_0 and 4.7 s for Q4_K_M | Ten rounds in turns show Q4_0 near Q4_K_M, with the same tokens |
 
 Where the new models run. "Tested" means that a small test model matches llama.cpp:
 
@@ -222,6 +219,7 @@ Each needs at least 10 rounds, with old and new in turns, and a 95% interval.
 | 4-bit in a page | Do the Node results hold in Chromium? | Done: yes. Q4_K_M decodes at 0.81× of Q8_0 on the CPU and 0.86× on the GPU, with a third less memory; on the GPU its first token is 1.31× sooner |
 | Q4_0 in WASM | Does a SIMD kernel make Gemma 4 usable on the CPU? | Done: first token 4.9× sooner, decode 4.4× faster, ten rounds |
 | Gemma 4 on the GPU | How much faster than the CPU in Chromium? | Done: first token 29× sooner, decode 6.5× faster, ten rounds |
+| Q4_0 for other models | Do they work in Chromium, and how fast? | Done: 913 of 913 tokens match on the GPU, which decodes 4.6× to 9.5× faster than the CPU, ten rounds |
 | Reuse in a page | Does the Node result hold in Chromium? | Done: yes. First token 5.7× to 19× sooner on the CPU, 3.3× to 9.3× on the GPU |
 
 [#436]: https://github.com/sauravpanda/flarellm/issues/436

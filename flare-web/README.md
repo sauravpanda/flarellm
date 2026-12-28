@@ -197,8 +197,8 @@ Qwen3 supports its exact NFC and Split→ByteLevel pipeline; see the
 [Qwen3 quick start and limits](../QWEN3.md). Llama 3's Split→ByteLevel pipeline is supported too. Other explicit pre-tokenizer pipelines fail at load; missing/null pipelines
 retain legacy whole-chunk BPE. Encoding does not insert BOS/EOS automatically.
 See [tokenizer support and fixture provenance](../flare-core/tests/fixtures/tokenizer/README.md).
-The embedded GGUF tokenizer is unchanged. Q4_0 files are refused before download
-(#529); use Q8_0 or Q4_K_M. The [support matrix](../README.md#support-matrix) lists
+The embedded GGUF tokenizer is unchanged. Q4_0 files load too. They suit
+WebGPU; on the CPU, Q8_0 and Q4_K_M read prompts about twice as fast. The [support matrix](../README.md#support-matrix) lists
 what is tested.
 
 The generated bindings contain no `eval`. Earlier builds imported `eval`

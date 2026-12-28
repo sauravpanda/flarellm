@@ -22,8 +22,8 @@ means not started or not delivered. The audit edits no issues.
 | Quick start and demo use the supported SDK, UI responsive | Done | #535 `demo/index.html` imports `Flare`. The README quick start (#522) must be built from source until a release |
 
 **Can #520 be closed?** Yes. Every box has an implementation and tests on
-`main`. Known model and format limits are tracked elsewhere: #529 (browser
-Q4_0) and publication (#447). One caveat: the real-answer
+`main`. Known model and format limits are tracked elsewhere, such as
+publication (#447). One caveat: the real-answer
 end-to-end check is manual, not CI. If the box requires CI with a real model,
 keep #520 open or move that requirement into #532 §3.
 
@@ -70,7 +70,7 @@ keep #520 open or move that requirement into #532 §3.
 | #523 compatibility inspection, memory preflight, resilient loading, cache integrity | Done | #547: `Flare.inspectModel`, the `preflight`/`contextLength`/`manifest`/`evict` options, and `ModelManager` (resumable, SHA-256 verified, atomic OPFS cache) |
 | Fetch/cache in workers; document actual loading and the incremental API | Partial | Worker access done (#535, `FlareProgressiveLoader` uses `js_sys::global`). Docs now state that the full GGUF is buffered before parsing (flare-web/README.md, README). **No API supports incremental loading into the engine** |
 | #522 tested model/quant/backend/browser matrix and executable setup | Partial | README support matrix and build-from-source quick start are on `main` (#546), and cover 4-bit and Qwen3-1.7B. Remaining: a quick start from the published package. The quick start uses `npm pack`, because the published 0.2.21 package lacks the SDK (#447) |
-| Account for #529 before advertising browser Q4_0 | Done | Preflight refuses browser Q4_0 before downloading (#547), and the README matrix marks it **Unsupported**. #529 (external author) is still open; a Q4_0 SmolLM2-135M has since loaded and generated in the WASM build under Node, but no browser test exists |
+| Account for #529 before advertising browser Q4_0 | Done | Browser Q4_0 loads since 2026-12-27: browser CI covers it on CPU and WebGPU, and four real models match llama.cpp in Chromium on WebGPU ([experiment 21](experiments.md#21-q4_0-files-of-other-models-in-the-browser)) |
 
 ### Release acceptance (summary)
 
@@ -88,7 +88,6 @@ Still needed before #532 can close:
    memory, and measure physical-GPU WebGPU.
 4. Task quality that meets the #531 rubric (the example exists, #548; the pinned
    135M model does not meet the bar, see #524).
-5. A decision on #529: fix it, or keep refusing Q4_0 at preflight.
 
 ## Model coverage after the 0.3.0 work
 
@@ -103,6 +102,6 @@ official Q4_K_M weights match llama.cpp in Chromium, apart from near-ties. The s
 for the official Gemma 4 E2B Q4_0, on the CPU and GPU.
 Q4_K_M is checked against llama.cpp on a fixture in native, browser and software-GPU
 CI, and on Llama-3.2-1B natively (#577). Qwen3 up to 1.7B runs with Q4_0 and Q4_K_M
-on native CPU (#568); 4-bit Qwen3 is untested in the browser. Qwen3.5 text models
+on native CPU (#568), and 0.6B Q4_0 in Chromium. Qwen3.5 text models
 run on CPU and WebGPU, native and browser, and match llama.cpp on a fixture. The
 released 0.8B Q8_0 matches it in Chromium.

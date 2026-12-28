@@ -39,7 +39,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Llama family incl. SmolLM2 (Q8_0/F32) | Tested ¹ | Experimental: kernels tested ² | Tested ³ | Tested, decode only ⁴ |
 | Qwen3 dense ≤0.6B (Q8_0/F32) | Tested ⁵ | Experimental: Q8_0 ⁶ | Tested ⁵ | Experimental: Q8_0 ⁶ |
-| Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_K_M experimental: untested; Q4_0 refused ¹⁷ | Untested ⁶ |
+| Qwen3 dense ≤1.7B (Q4_K_M, Q4_0) | Experimental ¹⁷ | Untested ⁶ | Q4_0 0.6B run in Chromium ²²; Q4_K_M ¹⁷ | Q4_0 0.6B run in Chromium ²²; Q4_K_M ¹⁷ |
 | Granite 4.2 dense (Q8_0/F32; Q4_K_M in browsers) | Tested ¹⁵ | Experimental: fixture only ¹⁵ | Tested ¹⁵ | Experimental ¹⁵ |
 | Qwen2.5 dense (Q8_0/F32) | Tested ¹⁶ | Unsupported: CPU fallback ¹⁶ | Tested, fixture only ¹⁶ | Unsupported: rejected ¹⁶ |
 | Liquid LFM3 text (Q8_0/F32; browser also Q4_K_M) | Tested, fixture only ¹⁸ | Tested, fixture only ¹⁸ | Tested; official 1.7B run in Chromium ¹⁸ | Tested; official 1.7B run in Chromium ¹⁸ |
@@ -57,7 +57,7 @@ via wgpu. Native GPU uses wgpu over Vulkan, Metal or DX12.
 |---|---|---|---|---|
 | Q8_0 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested, decode only ⁴ |
 | F32 | Tested ¹ | Experimental: kernel ² | Tested ³ | Tested ⁴ |
-| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | **Unsupported**: refused at preflight ([#529](../../issues/529)), except Gemma 4 ²¹ | **Unsupported**: refused at preflight ([#529](../../issues/529)), except Gemma 4 ²¹ |
+| Q4_0 | Experimental ¹¹ | Experimental: kernel ¹² | Tested; four real models run in Chromium ²² | Tested; four real models run in Chromium ²² |
 | Q4_K_M (Q4_K + Q6_K) | Tested ¹³ | Tested, fixture only ¹³ | Tested, fixture only ¹³ | Tested, fixture only, decode only ¹³ |
 | F16 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
 | Q5_0 | Experimental ¹¹ | Experimental: kernel ¹² | Tested, fixture only ¹⁴ | Experimental: untested ¹⁴ |
@@ -123,12 +123,9 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     them, converts other quantized formats to Q8_0, and runs F16/BF16 layers as
     f32 (4 bytes per weight). `flare-loader/tests/layer_formats.rs` checks Q5_0
     and F16 on every load path against f32, natively. Browser CI runs F32, Q8_0
-    and Q4_K_M, and in `layer-formats.mjs` F16 (against llama.cpp logits), Q5_0
+    and Q4_K_M, and in `layer-formats.mjs` F16 (against llama.cpp logits), Q4_0 and Q5_0
     (against the same values as f32) and mixes of each with Q8_0. SDK preflight
-    accepts these as supported, marks other decodable formats experimental, and refuses Q4_0
-    before downloading because of a reported trap during CPU warmup
-    ([#529](../../issues/529)). A Q4_0 SmolLM2-135M has since loaded and generated in
-    the WASM build under Node, but not yet in a browser, so the refusal stays.
+    accepts these as supported, and marks other decodable formats experimental.
     This matrix counts only tested paths, so preflight acceptance alone is not "Tested".
 15. `flare-loader/tests/granite.rs` checks a Granite-convention fixture
     (attention scale 1/head_dim) against 16 steps of pinned llama.cpp logits
@@ -156,8 +153,8 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     and it must generate deterministically in `NativeEngine` (`flare-native/tests/q4.rs`).
     It is not compared with llama.cpp. Real Qwen3-0.6B Q4_0 and Q4_K_M and Qwen3-1.7B
     Q4_K_M are opt-in native tests (`QWEN3_Q4_GGUF`) that compare greedy text with
-    llama.cpp. 1.7B is the limit of `NativeEngine`. No 4-bit Qwen3 has been run in a
-    browser: preflight accepts Q4_K_M and refuses Q4_0 ¹⁴.
+    llama.cpp. 1.7B is the limit of `NativeEngine`. In Chromium, 0.6B has
+    been run as Q4_0 ²² and timed as Q4_K_M ([experiment 13](docs/experiments.md)).
 18. `flare-loader/tests/lfm3.rs` checks random LFM3-convention fixtures in F32
     and Q8_0 (short convolutions, full and sliding attention, partial RoPE)
     against 16 steps of pinned llama.cpp logits, with prompts beyond the sliding
@@ -212,6 +209,12 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     logits, on the CPU and on WebGPU. `flare-gpu/tests/gemma4_fixture.rs` compares
     WebGPU with both fixtures in software-GPU CI. The default browser context is 512 tokens. See the [survey](docs/model-survey.md#gemma-4-e2b-in-the-browser) and
     [the fixture README](flare-loader/tests/fixtures/gemma4/README.md).
+22. Browser CI re-encodes the Llama fixture as Q4_0 and compares every logit with the
+    same values as f32, on WASM CPU (within 0.08) and WebGPU (within 0.005). In Chromium
+    on one Mac, Q4_0 files converted from Q8_0 match llama.cpp on WebGPU for all 913
+    tokens compared (SmolLM2-360M, Qwen3-0.6B, Llama-3.2-1B, Qwen3.5-0.8B); on the CPU
+    some near-ties differ, as they do for Q8_0. The CPU reads Q4_0 prompts about
+    half as fast as Q8_0 or Q4_K_M ([experiment 21](docs/experiments.md#21-q4_0-files-of-other-models-in-the-browser)).
 
 ### Browsers and platforms
 
@@ -435,7 +438,7 @@ console.log(report.architecture, report.quantization.dominant,
 
 const flare = await Flare.init({
   contextLength: report.recommendation?.contextLength ?? undefined, // cap the KV cache
-  preflight: true,   // default: refuse models that cannot run (e.g. browser Q4_0, #529) or fit in WASM memory
+  preflight: true,   // default: refuse models that cannot run (e.g. Q5_1 layers) or fit in WASM memory
   manifest: { size: 138_000_000, sha256: '…' }, // optional: verified before caching
   cache: true,
   evict: true,       // evict least-recently-used cached models when quota is short
@@ -655,7 +658,7 @@ the open issues are in [`docs/milestones.md`](docs/milestones.md).
 - [ ] Mistral, Phi-3, Gemma 2, MoE and BitNet. Code exists without reference tests ([#448](../../issues/448))
 - [x] Qwen3.5 text models on CPU and WebGPU, native and browser, with the released 0.8B weights checked in Chromium ([survey](docs/model-survey.md))
 - [x] Gemma 4 E2B text models on CPU and WebGPU, native and browser, with the official Q4_0 weights checked in Chromium ([survey](docs/model-survey.md#gemma-4-e2b-in-the-browser))
-- [ ] Browser Q4_0 weights. Preflight refuses them, except for Gemma 4 ([#529](../../issues/529))
+- [x] Browser Q4_0 weights ([#529](../../issues/529))
 - [ ] Clean browser performance baseline. Runs on an Apple M1 Max are recorded, but the machine was busy ([BENCHMARKS.md](BENCHMARKS.md), [#532](../../issues/532))
 - [x] Publish the SDK in an npm release (0.4.0, [#447](../../issues/447))
 
