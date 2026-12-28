@@ -1,4 +1,4 @@
-//! Cache-blocked quantized GEMM for batched prefill: Q8_0 here, Q4_K and Q6_K
+//! Cache-blocked quantized GEMM for batched prefill: Q8_0 and Q4_0 here, Q4_K and Q6_K
 //! in `gemm/kquant.rs`.
 //!
 //! Prefill multiplies one weight matrix by every prompt token. Running it as
@@ -30,6 +30,7 @@ pub use kquant::{gemm_q4k, gemm_q6k};
 
 const QK: usize = 32;
 const BLOCK_BYTES: usize = 34;
+const Q4_0_BLOCK_BYTES: usize = 18;
 /// Tokens per microkernel call.
 pub const TG: usize = 4;
 /// Smallest batch routed to the GEMM; smaller batches use the matvec tiles.
@@ -196,8 +197,72 @@ fn gemm_q8_0_with(
     let panel = (PANEL_BYTES / row_bytes.max(1)).clamp(2, 64) & !1;
     let out = OutPtr(output.as_mut_ptr());
     run_grid(rows, acts, panel, |r, g| {
-        run_task(kernel, weight, rows, acts, out, r, g, panel)
+        run_task(kernel, weight, 0, rows, acts, out, r, g, panel)
     });
+}
+
+/// As [`gemm_q8_0`], for a Q4_0 weight (`blocks` 18-byte blocks per row).
+///
+/// A Q4_0 block is a Q8_0 block with its quants in nibbles, so each panel is
+/// unpacked to Q8_0 once and multiplied by every token of the task.
+pub fn gemm_q4_0(weight: &[u8], rows: usize, acts: &PackedActivations, output: &mut [f32]) {
+    let q4_row_bytes = acts.blocks * Q4_0_BLOCK_BYTES;
+    if weight.len() < rows * q4_row_bytes || output.len() < acts.batch * rows || acts.batch == 0 {
+        debug_assert!(false, "gemm_q4_0: inconsistent shapes");
+        return;
+    }
+    gemm_q4_0_with(Kernel::detect(), weight, rows, acts, output);
+}
+
+/// [`gemm_q4_0`] with a given microkernel (tests force each available one).
+fn gemm_q4_0_with(
+    kernel: Kernel,
+    weight: &[u8],
+    rows: usize,
+    acts: &PackedActivations,
+    output: &mut [f32],
+) {
+    let q4_row_bytes = acts.blocks * Q4_0_BLOCK_BYTES;
+    let row_bytes = acts.blocks * BLOCK_BYTES;
+    let panel = (PANEL_BYTES / row_bytes.max(1)).clamp(2, 64) & !1;
+    let out = OutPtr(output.as_mut_ptr());
+    run_grid(rows, acts, panel, |r, g| {
+        let mut unpacked = vec![0u8; panel * row_bytes];
+        for first in r.clone().step_by(panel) {
+            let end = (first + panel).min(r.end);
+            unpack_q4_0(
+                &weight[first * q4_row_bytes..end * q4_row_bytes],
+                &mut unpacked,
+            );
+            run_task(
+                kernel,
+                &unpacked,
+                first,
+                rows,
+                acts,
+                out,
+                first..end,
+                g.clone(),
+                panel,
+            );
+        }
+    });
+}
+
+/// Rewrites Q4_0 blocks as Q8_0 blocks with the same scales and values.
+// Clippy 1.100 suggests `as_chunks`, which needs Rust 1.88; the MSRV is 1.85.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+fn unpack_q4_0(q4: &[u8], q8: &mut [u8]) {
+    let blocks = q4.chunks_exact(Q4_0_BLOCK_BYTES);
+    for (src, dst) in blocks.zip(q8.chunks_exact_mut(BLOCK_BYTES)) {
+        let (scale, quants) = dst.split_at_mut(2);
+        scale.copy_from_slice(&src[..2]);
+        let (low, high) = quants.split_at_mut(QK / 2);
+        for ((&q, l), h) in src[2..].iter().zip(low).zip(high) {
+            *l = (q & 0x0F).wrapping_sub(8);
+            *h = (q >> 4).wrapping_sub(8);
+        }
+    }
 }
 
 /// Splits `rows × token groups` into tasks of whole `panel`s × up to
@@ -316,11 +381,13 @@ impl Kernel {
     }
 }
 
-/// One task: rows `rows_range` × token groups `groups_range`.
+/// One task: rows `rows_range` × token groups `groups_range`. `weight` starts
+/// at row `first_row`.
 #[allow(clippy::too_many_arguments)]
 fn run_task(
     kernel: Kernel,
     weight: &[u8],
+    first_row: usize,
     rows: usize,
     acts: &PackedActivations,
     out: OutPtr,
@@ -331,13 +398,14 @@ fn run_task(
     let blocks = acts.blocks;
     let row_bytes = blocks * BLOCK_BYTES;
     let mut wscales = vec![0.0f32; panel * blocks];
+    let row = |r: usize| &weight[(r - first_row) * row_bytes..(r - first_row + 1) * row_bytes];
     let mut p0 = rows_range.start;
     while p0 < rows_range.end {
         let p1 = (p0 + panel).min(rows_range.end);
         // Weight scales of the panel, converted once and reused for every
         // token of the task.
         for r in p0..p1 {
-            let rb = &weight[r * row_bytes..(r + 1) * row_bytes];
+            let rb = row(r);
             let dst = &mut wscales[(r - p0) * blocks..(r - p0 + 1) * blocks];
             for (b, s) in dst.iter_mut().enumerate() {
                 let o = b * BLOCK_BYTES;
@@ -350,10 +418,10 @@ fn run_task(
             while r < p1 {
                 let two = r + 1 < p1;
                 let ws0 = &wscales[(r - p0) * blocks..(r - p0 + 1) * blocks];
-                let w0 = &weight[r * row_bytes..(r + 1) * row_bytes];
+                let w0 = row(r);
                 let res = if two {
                     let ws1 = &wscales[(r + 1 - p0) * blocks..(r + 2 - p0) * blocks];
-                    let w1 = &weight[(r + 1) * row_bytes..(r + 2) * row_bytes];
+                    let w1 = row(r + 1);
                     tile_2x4(kernel, w0, w1, ws0, ws1, acts, g)
                 } else {
                     [tile_1x4(kernel, w0, ws0, acts, g), [0.0; TG]]
@@ -362,7 +430,7 @@ fn run_task(
                     for (t, &v) in row_vals.iter().enumerate().take(valid) {
                         let idx = (g * TG + t) * rows + r + i;
                         // SAFETY: `idx < batch * rows <= output.len()` (checked
-                        // in `gemm_q8_0`), and only this task writes rows
+                        // in `gemm_q8_0` and `gemm_q4_0`), and only this task writes rows
                         // `rows_range` of tokens `groups_range`.
                         unsafe { out.write(idx, v) };
                     }
@@ -878,6 +946,57 @@ mod tests {
                 assert!(
                     (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
                     "{kernel:?} rows {rows} cols {cols} batch {batch} idx {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q4_0_unpacks_to_the_same_values() {
+        // Weight j is the low nibble of byte j, weight j + 16 the high one.
+        let mut q4 = vec![0x34, 0x12];
+        q4.extend((0..16u8).map(|j| j | (15 - j) << 4));
+        let mut q8 = [0u8; BLOCK_BYTES];
+        unpack_q4_0(&q4, &mut q8);
+        assert_eq!(q8[..2], [0x34, 0x12]);
+        for j in 0..16 {
+            assert_eq!(q8[2 + j] as i8, j as i8 - 8);
+            assert_eq!(q8[18 + j] as i8, 7 - j as i8);
+        }
+    }
+
+    #[test]
+    fn q4_0_is_bit_identical_to_its_q8_0_form() {
+        // Panels hold 2 to 64 rows; the last shape takes the parallel path.
+        for (rows, cols, batch) in [
+            (1, 32, 1),
+            (3, 64, 5),
+            (67, 96, 7),
+            (191, 576, 13),
+            (31, 8192, 6),
+            (1024, 1024, 130),
+        ] {
+            let blocks = rows * cols / QK;
+            let noise = pseudo(blocks * Q4_0_BLOCK_BYTES, 9);
+            let mut q4: Vec<u8> = noise.iter().map(|v| (v * 127.0) as i8 as u8).collect();
+            for (b, block) in q4.chunks_mut(Q4_0_BLOCK_BYTES).enumerate() {
+                // f16 scales from 0.002 to 0.03, of both signs.
+                let scale = (0x1400 + b * 37 % 0x1000 + ((b % 2) << 15)) as u16;
+                block[..2].copy_from_slice(&scale.to_le_bytes());
+            }
+            let mut q8 = vec![0u8; blocks * BLOCK_BYTES];
+            unpack_q4_0(&q4, &mut q8);
+            let acts = PackedActivations::new(&pseudo(batch * cols, 11), batch, cols);
+            for kernel in Kernel::available() {
+                let mut want = vec![f32::NAN; batch * rows];
+                let mut got = want.clone();
+                gemm_q8_0_with(kernel, &q8, rows, &acts, &mut want);
+                gemm_q4_0_with(kernel, &q4, rows, &acts, &mut got);
+                assert!(want.iter().all(|v| v.is_finite()));
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert!(
+                    bits(&got) == bits(&want),
+                    "{kernel:?} {rows}x{cols}x{batch}"
                 );
             }
         }

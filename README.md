@@ -214,7 +214,7 @@ Recent small models and what each would need are surveyed in [docs/model-survey.
     on one Mac, Q4_0 files converted from Q8_0 match llama.cpp on WebGPU for all 913
     tokens compared (SmolLM2-360M, Qwen3-0.6B, Llama-3.2-1B, Qwen3.5-0.8B); on the CPU
     some near-ties differ, as they do for Q8_0. The CPU reads Q4_0 prompts about
-    half as fast as Q8_0 or Q4_K_M ([experiment 21](docs/experiments.md#21-q4_0-files-of-other-models-in-the-browser)).
+    as fast as Q8_0 and Q4_K_M ([experiments 21 and 22](docs/experiments.md#22-faster-q4_0-prompts-on-the-cpu)).
 
 ### Browsers and platforms
 
