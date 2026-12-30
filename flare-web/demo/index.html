@@ -62,17 +62,29 @@ const MODELS = [
     url: hf('bartowski/SmolLM2-360M-Instruct-GGUF', '7be6f65f1db715fe5dc5a4634c0d459b4eed42ec', 'SmolLM2-360M-Instruct-Q8_0.gguf'),
     tokenizerUrl: hf('HuggingFaceTB/SmolLM2-360M-Instruct', 'a10cc1512eabd3dde888204e902eca88bddb4951', 'tokenizer.json'),
     tokenizerSha256: '9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c' },
-  { name: 'Qwen3 0.6B', about: 'The most capable here. Needs about 3 GB of free memory.',
+  { name: 'Qwen3 0.6B', about: 'More capable than SmolLM2. Needs about 3 GB of free memory.',
     format: 'Qwen3 · Q8_0', bytes: 639446688, sha256: '9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031', contextLength: 1024,
     url: hf('Qwen/Qwen3-0.6B-GGUF', '23749fefcc72300e3a2ad315e1317431b06b590a', 'Qwen3-0.6B-Q8_0.gguf'),
     tokenizerUrl: hf('Qwen/Qwen3-0.6B', 'c1899de289a04d12100db370d81485cdf75e47ca', 'tokenizer.json'),
     tokenizerSha256: 'aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4' },
+  { name: 'Qwen3.5 0.8B', about: 'The newest small model here, and quick on a GPU. Needs about 2 GB of free memory.', gpu: true,
+    format: 'Qwen3.5 · Q8_0', bytes: 811843840, sha256: '0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c', contextLength: 1024,
+    url: hf('unsloth/Qwen3.5-0.8B-GGUF', '6ab461498e2023f6e3c1baea90a8f0fe38ab64d0', 'Qwen3.5-0.8B-Q8_0.gguf'),
+    tokenizerUrl: hf('Qwen/Qwen3.5-0.8B', '2fc06364715b967f1860aea9cf38778875588b17', 'tokenizer.json'),
+    tokenizerSha256: '5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42' },
+  { name: 'Granite 4.2 3B', about: 'The most capable here, for computers with a good GPU. Needs about 5 GB of free memory.', gpu: true,
+    slowCpu: 'No GPU found. On the CPU, expect to wait 15 seconds or more for each reply to start.',
+    format: 'Granite · Q4_K_M', bytes: 2244011552, sha256: 'e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5', contextLength: 1024,
+    url: hf('ibm-granite/granite-4.2-3b-GGUF', 'c40945d71cd90f249a56985e8155551a9188dc30', 'granite-4.2-3b-Q4_K_M.gguf'),
+    tokenizerUrl: hf('ibm-granite/granite-4.2-3b', '4e9c275e232f10211ec88644d106a1f6a1b60e06', 'tokenizer.json'),
+    tokenizerSha256: '883975314d58743726347caaf2c32ac89afd5ad57222cffbc4f052f2ab27b2d7' },
 ];
 const $ = id => document.getElementById(id);
-const mb = bytes => `${Math.round(bytes / 1e6)} MB`;
+const mb = bytes => bytes < 1e9 ? `${Math.round(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 const sizeOf = bytes => bytes < 200e6 ? 'small' : bytes < 500e6 ? 'medium' : 'large';
 const store = new ModelManager();
 const cached = new Set();
+const hasGpu = await navigator.gpu?.requestAdapter().then(Boolean, () => false) ?? false;
 let flare, ready = false, busy = false, history = [], maxTokens = 256;
 
 function element(tag, text, className) {
@@ -88,8 +100,9 @@ function drawGallery() {
     const button = element('button', cached.has(m.url) ? 'Load' : 'Download and load', m === MODELS[0] ? 'primary' : '');
     button.disabled = busy;
     button.setAttribute('aria-label', `${button.textContent} ${m.name}`);
-    button.onclick = () => load({ ...m, backend: 'cpu', manifest: { size: m.bytes, sha256: m.sha256 } });
+    button.onclick = () => load({ ...m, backend: m.gpu && hasGpu ? 'webgpu' : 'cpu', manifest: { size: m.bytes, sha256: m.sha256 } });
     card.append(element('h3', m.name), element('small', `${m.format} · ${mb(m.bytes)}`), element('p', m.about),
+      ...(m.gpu ? [element('small', hasGpu ? 'Runs on your GPU' : m.slowCpu ?? 'No GPU found: runs on the CPU, more slowly')] : []),
       element('small', cached.has(m.url) ? 'Downloaded' : 'Not downloaded', cached.has(m.url) ? 'cached' : ''), button);
     return card;
   }));
@@ -135,7 +148,7 @@ async function load({ name = 'Model', url, tokenizerUrl, tokenizerSha256, backen
     const loaded = await flare.loadModel(url);
     maxTokens = Math.min(256, Math.floor(loaded.contextLength / 2)); // leave room for the prompt
     ready = true;
-    $('status').textContent = `${name} is ready.`;
+    $('status').textContent = `${name} is ready on the ${backend === 'webgpu' ? 'GPU' : 'CPU'}.`;
   } catch (error) { fail(error); } finally {
     busy = false; $('progress').hidden = true;
     await refreshCache(); update();
