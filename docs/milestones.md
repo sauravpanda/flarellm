@@ -131,7 +131,7 @@ reprocess the whole conversation.
 - **Exit criteria:**
   - [x] Every listed model is pinned to a revision and SHA-256, and passes preflight.
   - [x] Cached models are marked and load without downloading again.
-  - [x] The deployed page works, including its links (all three models answer in
+  - [x] The deployed page works, including its links (the first three models answer in
         Chromium).
 - **Depends on:** milestones 1 and 2.
 - **Risks:** the 1B models in the issue may not fit in browser memory.
@@ -153,7 +153,7 @@ llama.cpp comparison shows that a gap remains.
 | [#519] server SSE | Done | #575: tokens are sent as they are generated, with backpressure and cancellation |
 | [#510] GPU prefill | Implemented | The whole prompt runs on the GPU with one readback (`flare-gpu/src/backend/prefill.rs`), in browsers too. Remaining: the before/after comparison on an idle machine; the numbers so far are provisional |
 | [#507] duplicate prefill | Done | `forward_prefill_at` in `flare-core/src/model.rs` is the only CPU body; the async variants share it |
-| [#449] gallery | Live | Three models with size filter, cached mark and delete ([demo](https://sauravpanda.github.io/flarellm/)). Not done: download-time estimate, Qwen2.5 and Llama models |
+| [#449] gallery | Live | Five models with size filter, cached mark and delete; Qwen3.5 0.8B and Granite 4.2 3B use the GPU ([demo](https://sauravpanda.github.io/flarellm/)). Not done: download-time estimate, Qwen2.5 and Llama models |
 | [#447] npm package | Done | 0.4.0 is on npm, published by the workflow with OIDC (#564, #586). The `@aspect/flare` name and `NPM_TOKEN` step are obsolete |
 | [#441] Q4_K | Done | #577 verified Llama-3.2-1B Q4_K_M against llama.cpp and recorded speed and quality; #582 made prefill about 3.7× faster. The speed runs are provisional, from a busy machine |
 | [#436] AMX | Not started | Only Accelerate `cblas_sgemv` is used |

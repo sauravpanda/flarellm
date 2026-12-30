@@ -1,14 +1,16 @@
 // Test the assembled demo site in Chromium, without using the network.
 //   node demo.mjs SITE [CONSUMER]     CONSUMER holds fixture.gguf and tokenizer.json
 //   DEMO_MODEL_DIR=dir node demo.mjs SITE     also runs the pinned SmolLM2-135M
+//   DEMO_GPU_MODEL_DIR=dir node demo.mjs SITE     also runs Qwen3.5 and Granite on this machine's GPU
 import assert from 'node:assert/strict';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import { chromium } from 'playwright';
 
 const site = resolve(process.argv[2]), consumer = process.argv[3] && resolve(process.argv[3]);
-const modelDir = process.env.DEMO_MODEL_DIR;
+const modelDir = process.env.DEMO_MODEL_DIR, gpuModelDir = process.env.DEMO_GPU_MODEL_DIR;
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 const send = (response, file) => {
   if (!existsSync(file) || !statSync(file).isFile()) { response.writeHead(404); response.end(); return; }
@@ -20,6 +22,7 @@ const server = createServer((request, response) => {
   const path = normalize(decodeURIComponent(new URL(request.url, 'http://x').pathname));
   if (path.startsWith('/models/') && consumer) return send(response, join(consumer, path.slice(8)));
   if (path.startsWith('/pinned/') && modelDir) return send(response, join(modelDir, path.slice(8)));
+  if (path.startsWith('/gpu/') && gpuModelDir) return send(response, join(gpuModelDir, path.slice(5)));
   // Same prefix as GitHub Pages, so an absolute path would fail here too.
   if (path.startsWith('/flarellm/')) return send(response, join(site, path.slice(10) || 'index.html'));
   response.writeHead(404); response.end();
@@ -47,13 +50,28 @@ try {
 
   const cards = page.locator('#gallery li');
   await cards.first().waitFor();
-  assert.equal(await cards.count(), 3);
+  assert.equal(await cards.count(), 5);
   assert.match(await cards.first().textContent(), /SmolLM2 135M.*145 MB.*Not downloaded/s);
-  for (const [size, count] of [['small', 1], ['medium', 1], ['large', 1], ['', 3]]) {
+  for (const [size, count] of [['small', 1], ['medium', 1], ['large', 3], ['', 5]]) {
     await page.selectOption('#size', size);
     assert.equal(await cards.count(), count, `size filter ${size || 'all'}`);
   }
-  ok('gallery lists three models, smallest first, and filters by size');
+  assert.match(await cards.nth(4).textContent(), /Granite 4\.2 3B.*2\.2 GB/s);
+  ok('gallery lists five models, smallest first, and filters by size');
+
+  for (const [adapter, text] of [[false, 'No GPU found'], [true, 'Runs on your GPU']]) {
+    const other = await browser.newContext();
+    await other.addInitScript(found => Object.defineProperty(navigator, 'gpu',
+      { value: { requestAdapter: async () => found ? {} : null } }), adapter);
+    const view = await other.newPage();
+    await view.goto(home);
+    const card = view.locator('#gallery li');
+    await card.first().waitFor();
+    for (const index of [3, 4]) assert((await card.nth(index).textContent()).includes(text), `card ${index}: ${text}`);
+    assert(!/GPU/.test(await card.first().textContent()));
+    await other.close();
+  }
+  ok('the GPU models say whether this device has one');
 
   for (const path of ['', 'routing.html']) {
     await page.goto(home + path);
@@ -117,6 +135,40 @@ try {
     await page.click('#clear');
     await page.waitForFunction(() => document.querySelector('#gallery li').textContent.includes('Not downloaded'));
     ok('a downloaded model is marked, loads without the network and can be deleted');
+  }
+  if (gpuModelDir) {
+    // A profile on disk, because private windows have too little storage.
+    const profile = mkdtempSync(join(tmpdir(), 'flare-demo-'));
+    const real = await chromium.launchPersistentContext(profile, { channel: 'chromium',
+      args: ['--enable-unsafe-webgpu', '--use-angle=metal', '--enable-features=Vulkan,WebGPU'] });
+    try {
+      await real.route(url => new URL(url).origin !== origin, route => {
+        const url = route.request().url(), model = /granite/i.test(url) ? 'granite' : 'qwen35';
+        const file = url.endsWith('.gguf') ? url.split('/').pop() : `${model}-tokenizer.json`;
+        return route.fulfill({ status: 302, headers: { location: `${origin}/gpu/${file}`, 'access-control-allow-origin': '*' } });
+      });
+      const view = await real.newPage();
+      view.on('pageerror', error => errors.push(error.message));
+      await view.goto(home);
+      for (const name of ['Qwen3.5 0.8B', 'Granite 4.2 3B']) {
+        const card = view.locator('#gallery li', { hasText: name });
+        await card.getByRole('button').click();
+        await view.waitForFunction(() => !document.querySelector('#load').disabled, null, { timeout: 180000 });
+        assert.equal(await view.textContent('#status'), `${name} is ready on the GPU.`);
+        assert.match(await card.textContent(), /Downloaded/);
+        const answers = [];
+        for (const message of ['What is the capital of France?', 'Name one river there.']) {
+          await view.fill('#prompt', message);
+          await view.click('#send');
+          await view.waitForFunction(() => !document.querySelector('#load').disabled, null, { timeout: 120000 });
+          assert.match(await view.textContent('#status'), /Done|length limit/);
+          answers.push([await view.locator('#chat p').last().textContent(), await view.textContent('#timings')]);
+        }
+        assert.match(answers[0][0], /Paris/);
+        console.log(name, JSON.stringify(answers));
+      }
+      ok('Qwen3.5 and Granite answer on the GPU');
+    } finally { await real.close(); rmSync(profile, { recursive: true, force: true }); }
   }
   assert.deepEqual(errors, []);
 } finally { await browser.close(); server.close(); }

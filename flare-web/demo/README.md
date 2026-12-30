@@ -16,7 +16,9 @@ run in the SDK worker. Cancelling a reply keeps the model loaded.
 See [the SDK guide](../README.md) for model compatibility limits and supported
 options. `advanced.html` preserves the previous experimental low-level demo.
 
-All listed models are Apache-2.0 and run on the CPU. See
+All listed models are Apache-2.0. Qwen3.5 0.8B and Granite 4.2 3B run on the GPU when
+the browser has WebGPU; everything else runs on the CPU. Granite is a 2.2 GB download and
+is slow without a GPU. See
 [Qwen3 support](../../QWEN3.md) for its memory needs and measured results.
 
 `.github/scripts/assemble_demo_site.mjs` builds the GitHub Pages site, and
@@ -28,4 +30,6 @@ DEMO_MODEL_DIR=/path/to/models node flare-web/tests/browser/demo.mjs /tmp/flare-
 ```
 
 `DEMO_MODEL_DIR` holds `SmolLM2-135M-Instruct-Q8_0.gguf` and
-`smollm2-135m-instruct-tokenizer.json`, the pinned files.
+`smollm2-135m-instruct-tokenizer.json`, the pinned files. `DEMO_GPU_MODEL_DIR` runs the
+two GPU models on this machine; it holds their pinned GGUF files plus
+`qwen35-tokenizer.json` and `granite-tokenizer.json`.
