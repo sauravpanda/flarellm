@@ -47,8 +47,20 @@ button{cursor:pointer;margin:.3rem .3rem .3rem 0}button:disabled{cursor:default;
 <small id="timings"></small>
 <p class="muted">These are small models. They make mistakes, so check anything that matters. Cancelling a reply keeps the model loaded; cancelling a download stops it.</p>
 
+<h2>3. Test your device</h2>
+<p>See how fast this device runs SmolLM2 135M (145 MB), on the CPU and then on the GPU if the browser can use one.
+It usually takes under a minute after the download. It closes the loaded model and its chat.</p>
+<button id="test">Test my device</button>
+<div id="report" hidden>
+<label>Your result<textarea id="result" rows="13" readonly></textarea></label>
+<button id="copy">Copy result</button>
+<p class="muted">Nothing is sent. To help us, copy the result and paste it into a <a href="https://github.com/sauravpanda/flarellm/issues/new?title=Device%20test%20result" target="_blank" rel="noopener">GitHub issue</a>.
+Issues are public, and the result describes your browser and device, so read it first.</p>
+</div>
+
 <script type="module">
 import { Flare, ModelManager } from '../dist/index.js';
+import { wasmManifest } from '../pkg/flare_web_manifest.js';
 const hf = (repository, revision, file) => `https://huggingface.co/${repository}/resolve/${revision}/${file}`;
 // Revisions, sizes and checksums are pinned: the SDK verifies each file before caching it.
 const MODELS = [
@@ -84,7 +96,7 @@ const mb = bytes => bytes < 1e9 ? `${Math.round(bytes / 1e6)} MB` : `${(bytes / 
 const sizeOf = bytes => bytes < 200e6 ? 'small' : bytes < 500e6 ? 'medium' : 'large';
 const store = new ModelManager();
 const cached = new Set();
-const hasGpu = await navigator.gpu?.requestAdapter().then(Boolean, () => false) ?? false;
+const gpu = await navigator.gpu?.requestAdapter().catch(() => null) ?? null, hasGpu = gpu !== null;
 let flare, ready = false, busy = false, history = [], maxTokens = 256;
 
 function element(tag, text, className) {
@@ -117,7 +129,7 @@ async function refreshCache() {
   drawGallery();
 }
 function update() {
-  $('load').disabled = $('clear').disabled = busy;
+  $('load').disabled = $('clear').disabled = $('test').disabled = busy;
   $('send').disabled = busy || !ready;
   $('cancel').disabled = !busy;
   $('reset').disabled = busy || history.length === 0;
@@ -132,9 +144,10 @@ function say(who, text) {
   $('chat').append(element('strong', who), body);
   return body;
 }
-async function load({ name = 'Model', url, tokenizerUrl, tokenizerSha256, backend, contextLength, manifest }) {
-  flare?.dispose(); flare = undefined; ready = false; busy = true;
-  clearChat(); update();
+function closeModel() { flare?.dispose(); flare = undefined; ready = false; }
+/** Replace the current model. */
+async function openModel({ name = 'Model', url, tokenizerUrl, tokenizerSha256, backend, contextLength, manifest }) {
+  closeModel();
   $('status').textContent = `Preparing ${name}…`;
   try {
     flare = await Flare.init({ backend, tokenizerUrl, tokenizerSha256, contextLength, manifest, cache: true,
@@ -145,12 +158,70 @@ async function load({ name = 'Model', url, tokenizerUrl, tokenizerSha256, backen
         $('status').textContent = loaded === total ? `Starting ${name}…`
           : `${source === 'cache' ? 'Reading' : 'Downloading'} ${name}: ${mb(loaded)}${total ? ` of ${mb(total)}` : ''}`;
       } });
-    const loaded = await flare.loadModel(url);
+    return await flare.loadModel(url);
+  } finally { $('progress').hidden = true; }
+}
+async function load(model) {
+  busy = true; clearChat(); update();
+  try {
+    const loaded = await openModel(model);
     maxTokens = Math.min(256, Math.floor(loaded.contextLength / 2)); // leave room for the prompt
     ready = true;
-    $('status').textContent = `${name} is ready on the ${backend === 'webgpu' ? 'GPU' : 'CPU'}.`;
+    $('status').textContent = `${model.name ?? 'Model'} is ready on the ${model.backend === 'webgpu' ? 'GPU' : 'CPU'}.`;
   } catch (error) { fail(error); } finally {
-    busy = false; $('progress').hidden = true;
+    busy = false;
+    await refreshCache(); update();
+  }
+}
+// The device test. Results are only comparable with the same version, so change it with any of these.
+const TEST = { version: 1, runs: 5, maxTokens: 32, model: MODELS[0], prompt: 'The harbour town had two lighthouses. '
+  + 'The older one, built of grey stone, stood on the northern cliff and burned oil for eighty years. '
+  + 'The newer one, a white iron tower, was raised on the breakwater after three fishing boats were lost in a single winter. '
+  + 'For forty years one keeper looked after both. Every evening she walked the two miles between them, whatever the weather, '
+  + 'and wrote the hour, the wind and the passing ships in a green notebook. Write a long story about her.' };
+const median = values => [...values].sort((a, b) => a - b)[values.length >> 1];
+async function measure(backend, label) {
+  await openModel({ ...TEST.model, backend, manifest: { size: TEST.model.bytes, sha256: TEST.model.sha256 } });
+  const results = [];
+  for (let run = 0; run <= TEST.runs; run++) {
+    $('status').textContent = run ? `Testing the ${label}: run ${run} of ${TEST.runs}…` : `Warming up the ${label}…`;
+    const result = await flare.chat({ messages: [{ role: 'user', content: TEST.prompt }],
+      maxTokens: TEST.maxTokens, temperature: 0, reuseContext: false });
+    if (run) results.push(result); // the first run includes one-time setup
+  }
+  const list = key => results.map(({ timings }) => timings[key] ?? 0); // null after an empty reply
+  const first = list('ttftMs'), speed = list('decodeTokensPerSecond');
+  return [`${label}: first word ${Math.round(median(first))} ms, writing ${median(speed).toFixed(1)} tokens/s`,
+    `  first word, ms: ${first.map(Math.round).join(', ')}`,
+    `  tokens/s: ${speed.map(value => value.toFixed(1)).join(', ')}`,
+    `  ${results[0].timings.promptTokens} prompt tokens, ${results[0].tokenIds.length} written: ${JSON.stringify(results[0].text.slice(0, 80))}`];
+}
+async function testDevice() {
+  busy = true; clearChat(); update(); $('report').hidden = true;
+  $('status').scrollIntoView({ block: 'center' });
+  let hidden = document.hidden;
+  const watch = () => { hidden ||= document.hidden; };
+  document.addEventListener('visibilitychange', watch);
+  const { vendor, architecture, description } = gpu?.info ?? {};
+  const lines = [`Flare device test, version ${TEST.version}`, `Date: ${new Date().toISOString().slice(0, 10)}`];
+  const device = [`Browser: ${navigator.userAgent}`, `Processor threads: ${navigator.hardwareConcurrency ?? 'unknown'}`,
+    `Memory: ${navigator.deviceMemory ? `${navigator.deviceMemory} GB (browsers round this and cap it)` : 'not reported'}`,
+    `GPU: ${gpu ? [vendor, architecture, description].filter(Boolean).join(' ') || 'found, not named' : 'none found'}`,
+    `Model: ${TEST.model.name} ${TEST.model.format}, engine ${wasmManifest.sha256.slice(0, 8)}`];
+  try {
+    for (const [backend, label] of [['cpu', 'CPU'], ...(gpu ? [['webgpu', 'GPU']] : [])]) {
+      try { lines.push(...await measure(backend, label)); } catch (error) {
+        if (error.code === 'ABORTED') throw error;
+        lines.push(`${label}: failed, ${error.code ?? error.name}: ${error.message}`); // worth reporting too
+      }
+    }
+    if (hidden) lines.push('The page was in the background for part of the test, so it may be slower than usual.');
+    $('result').value = [...lines, ...device].join('\n'); $('report').hidden = false;
+    $('test').scrollIntoView();
+    $('status').textContent = 'Device test finished. The result is below.';
+  } catch (error) { fail(error); } finally {
+    document.removeEventListener('visibilitychange', watch);
+    closeModel(); busy = false;
     await refreshCache(); update();
   }
 }
@@ -179,6 +250,11 @@ async function send() {
 $('size').onchange = drawGallery;
 $('load').onclick = () => load({ url: $('model').value, tokenizerUrl: $('tokenizer').value || undefined, backend: $('backend').value });
 $('send').onclick = send;
+$('test').onclick = testDevice;
+$('copy').onclick = async () => {
+  $('result').select(); // still selected if the browser refuses to copy
+  $('copy').textContent = await navigator.clipboard.writeText($('result').value).then(() => 'Copied', () => 'Press Ctrl or ⌘ + C');
+};
 $('cancel').onclick = () => flare?.cancel();
 $('reset').onclick = () => { clearChat(); $('status').textContent = 'New chat.'; update(); };
 $('clear').onclick = async () => {

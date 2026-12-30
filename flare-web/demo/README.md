@@ -31,5 +31,10 @@ DEMO_MODEL_DIR=/path/to/models node flare-web/tests/browser/demo.mjs /tmp/flare-
 
 `DEMO_MODEL_DIR` holds `SmolLM2-135M-Instruct-Q8_0.gguf` and
 `smollm2-135m-instruct-tokenizer.json`, the pinned files. `DEMO_GPU_MODEL_DIR` runs the
-two GPU models on this machine; it holds their pinned GGUF files plus
-`qwen35-tokenizer.json` and `granite-tokenizer.json`.
+two GPU models and the device test on this machine; it holds the pinned GGUF files of
+SmolLM2 135M, Qwen3.5 and Granite plus `smollm2-tokenizer.json`, `qwen-tokenizer.json`
+and `granite-tokenizer.json`.
+
+"Test my device" runs SmolLM2 135M with a fixed prompt, five times on the CPU and then on
+the GPU if there is one, and shows the medians and every run as text to copy. It sends
+nothing. Only compare results with the same test version.
