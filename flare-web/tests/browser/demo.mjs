@@ -1,7 +1,7 @@
 // Test the assembled demo site in Chromium, without using the network.
 //   node demo.mjs SITE [CONSUMER]     CONSUMER holds fixture.gguf and tokenizer.json
 //   DEMO_MODEL_DIR=dir node demo.mjs SITE     also runs the pinned SmolLM2-135M
-//   DEMO_GPU_MODEL_DIR=dir node demo.mjs SITE     also runs Qwen3.5 and Granite on this machine's GPU
+//   DEMO_GPU_MODEL_DIR=dir node demo.mjs SITE     also runs Qwen3.5, Granite and the device test on this machine's GPU
 import assert from 'node:assert/strict';
 import { createReadStream, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -89,6 +89,11 @@ try {
     await page.waitForFunction(() => /:/.test(document.querySelector('#status').textContent) && !document.querySelector('#load').disabled);
     assert(await page.locator('#send').isDisabled());
     ok('a failed download shows an error and the page recovers');
+    await page.click('#test');
+    await status('Device test finished');
+    assert.match(await page.inputValue('#result'), /^Flare device test, version 1\n.*\nCPU: failed, [A-Z]+: /s);
+    assert(!(await page.locator('#test').isDisabled()));
+    ok('a device test that cannot run says why');
   }
   if (consumer) {
     await page.locator('summary').click();
@@ -132,6 +137,23 @@ try {
     await cards.first().getByRole('button').click();
     await status('is ready');
     assert.equal(downloads, before, 'the cached model should not be downloaded again');
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await page.click('#test');
+    await status('Device test finished');
+    const result = await page.inputValue('#result');
+    assert.match(result, /CPU: first word \d+ ms, writing [\d.]+ tokens\/s/);
+    await page.click('#copy');
+    await page.waitForFunction(() => document.querySelector('#copy').textContent === 'Copied');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), result);
+    assert(await page.locator('#send').isDisabled());
+    await page.click('#test');
+    await status('run 1');
+    await page.click('#cancel');
+    await status('Cancelled');
+    assert(await page.locator('#report').isHidden());
+    assert.equal(downloads, before);
+    console.log(result);
+    ok('the device test measures the CPU, copies its result and can be cancelled');
     await page.click('#clear');
     await page.waitForFunction(() => document.querySelector('#gallery li').textContent.includes('Not downloaded'));
     ok('a downloaded model is marked, loads without the network and can be deleted');
@@ -143,7 +165,7 @@ try {
       args: ['--enable-unsafe-webgpu', '--use-angle=metal', '--enable-features=Vulkan,WebGPU'] });
     try {
       await real.route(url => new URL(url).origin !== origin, route => {
-        const url = route.request().url(), model = /granite/i.test(url) ? 'granite' : 'qwen35';
+        const url = route.request().url(), model = url.match(/granite|qwen|smollm2/i)[0].toLowerCase();
         const file = url.endsWith('.gguf') ? url.split('/').pop() : `${model}-tokenizer.json`;
         return route.fulfill({ status: 302, headers: { location: `${origin}/gpu/${file}`, 'access-control-allow-origin': '*' } });
       });
@@ -168,6 +190,12 @@ try {
         console.log(name, JSON.stringify(answers));
       }
       ok('Qwen3.5 and Granite answer on the GPU');
+      await view.click('#test');
+      await view.waitForFunction(() => !document.querySelector('#load').disabled, null, { timeout: 120000 });
+      const result = await view.inputValue('#result');
+      console.log(result);
+      for (const label of ['CPU', 'GPU']) assert.match(result, new RegExp(`^${label}: first word \\d+ ms`, 'm'));
+      ok('the device test measures the CPU and the GPU');
     } finally { await real.close(); rmSync(profile, { recursive: true, force: true }); }
   }
   assert.deepEqual(errors, []);

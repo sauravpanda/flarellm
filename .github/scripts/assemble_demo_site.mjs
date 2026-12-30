@@ -14,7 +14,7 @@ mkdirSync(join(site, 'pkg'), { recursive: true });
 for (const page of ['index.html', 'routing.html']) {
   const html = readFileSync(join(web, 'demo', page), 'utf8');
   assert(html.includes('../dist/index.js'), `${page} no longer imports ../dist/index.js`);
-  writeFileSync(join(site, page), html.replaceAll('../dist/', './dist/'));
+  writeFileSync(join(site, page), html.replaceAll('../dist/', './dist/').replaceAll('../pkg/', './pkg/'));
 }
 // Deep links show the demo instead of the GitHub Pages 404 page.
 cpSync(join(site, 'index.html'), join(site, '404.html'));

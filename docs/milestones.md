@@ -183,6 +183,7 @@ Re-ranked on 2026-12-25, after the real weights of all five new models were run.
 | Rank | Item | Issue | Size | Why now | Done when |
 |---|---|---|---|---|---|
 | 1 | Clean baseline | [#532] | S | Every absolute speed we quote is provisional | `baseline.json` is `clean`; needs an idle machine |
+| 2 | Results from other devices | none | S | Every speed we quote comes from one M1 Max | The demo has a device test with a result to copy; collect results from a phone, a Windows PC and a newer Mac |
 
 Where the new models run. "Tested" means that a small test model matches llama.cpp:
 
